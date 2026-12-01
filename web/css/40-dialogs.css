@@ -4,7 +4,7 @@
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgb(8 10 14 / 0.72);
+  background: var(--overlay);
   backdrop-filter: blur(2px);
   z-index: 25;
 }
@@ -16,10 +16,10 @@
 .prompt-card {
   width: min(420px, calc(100vw - 32px));
   padding: 20px;
-  background: #171b24;
-  border: 1px solid #2a3042;
+  background: var(--card);
+  border: 1px solid var(--card-line);
   border-radius: 10px;
-  box-shadow: 0 18px 60px rgb(0 0 0 / 0.5);
+  box-shadow: 0 18px 60px var(--shadow);
 }
 
 .prompt-card h1 {
@@ -31,9 +31,9 @@
 #prompt-input {
   width: 100%;
   padding: 9px 10px;
-  border: 1px solid #2f3648;
+  border: 1px solid var(--field-line);
   border-radius: 7px;
-  background: #0f1115;
+  background: var(--field);
   color: var(--fg);
   font: inherit;
   font-size: 13px;
@@ -63,8 +63,8 @@
 }
 
 #prompt-ok {
-  background: #232a36;
-  border-color: #333b4b;
+  background: var(--strong-btn);
+  border-color: var(--strong-btn-line);
 }
 
 #prompt-message {
@@ -86,7 +86,7 @@
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgb(8 10 14 / 0.82);
+  background: var(--overlay-strong);
   backdrop-filter: blur(3px);
   z-index: 30;
 }
@@ -98,10 +98,10 @@
 .login-card {
   width: min(360px, calc(100vw - 32px));
   padding: 24px;
-  background: #171b24;
-  border: 1px solid #2a3042;
+  background: var(--card);
+  border: 1px solid var(--card-line);
   border-radius: 10px;
-  box-shadow: 0 18px 60px rgb(0 0 0 / 0.5);
+  box-shadow: 0 18px 60px var(--shadow);
 }
 
 .login-card h1 {
@@ -119,9 +119,9 @@
 #login-password {
   width: 100%;
   padding: 9px 10px;
-  border: 1px solid #2f3648;
+  border: 1px solid var(--field-line);
   border-radius: 7px;
-  background: #0f1115;
+  background: var(--field);
   color: var(--fg);
   font: inherit;
   font-size: 13px;
@@ -142,13 +142,13 @@
 #login-submit {
   width: 100%;
   padding: 9px 14px;
-  background: #232a36;
-  border-color: #333b4b;
+  background: var(--strong-btn);
+  border-color: var(--strong-btn-line);
 }
 
 .login-card .ttl {
   margin: 10px 0 0;
-  color: #5f6880;
+  color: var(--muted);
   font-size: 11px;
   text-align: center;
 }

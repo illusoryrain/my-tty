@@ -16,7 +16,7 @@
 #upload-progress .bar {
   flex: 1 1 auto;
   height: 4px;
-  background: #252b38;
+  background: var(--line);
   border-radius: 2px;
   overflow: hidden;
 }

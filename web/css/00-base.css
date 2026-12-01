@@ -17,6 +17,83 @@
   --accent: #8ea3c0;
   --ok: #9db38f;
   --err: #c98a92;
+
+  --btn: #1d2230;
+  --btn-hover: #262d3f;
+  --field: #0f1115;
+  --field-line: #2f3648;
+  --card: #171b24;
+  --card-line: #2a3042;
+  --hover: #232a3b;
+  --active: #222a3a;
+  --strong-btn: #232a36;
+  --strong-btn-line: #333b4b;
+
+  --tab: #1a1f2b;
+  --tab-active: #272f40;
+  --tab-active-line: #3a4356;
+
+  --muted: #5f6880;
+  --scroll: #333a48;
+  --dot: #4a5268;
+  --guide: #252b38;
+  --row-selected: #222b3c;
+  --row-hover: #1c2231;
+  --drop-target: #222c3f;
+
+  --pane-line: #2b3342;
+  --pane-bar: rgb(20 24 33 / 0.92);
+  --pane-bar-line: #2a3244;
+  --overlay: rgb(8 10 14 / 0.72);
+  --overlay-strong: rgb(8 10 14 / 0.82);
+  --shadow: rgb(0 0 0 / 0.45);
+  --shadow-soft: rgb(0 0 0 / 0.35);
+  --term-bg: #101319;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f5f2;
+  --bar: #eeece7;
+  --panel: #fbfaf8;
+  --line: #d9d5cd;
+  --fg: #33373c;
+  --dim: #666b72;
+  --accent: #5b7185;
+  --ok: #5f7a5c;
+  --err: #966262;
+
+  --btn: #f0ede7;
+  --btn-hover: #e6e2db;
+  --field: #fbfaf8;
+  --field-line: #d9d5cd;
+  --card: #fbfaf8;
+  --card-line: #d9d5cd;
+  --hover: #e6e2db;
+  --active: #dde4ea;
+  --strong-btn: #f0ede7;
+  --strong-btn-line: #c9c3b8;
+
+  --tab: #f3f1ec;
+  --tab-active: #fbfaf8;
+  --tab-active-line: #c9c3b8;
+
+  --muted: #6f747b;
+  --scroll: #c9c3b8;
+  --dot: #a9a49a;
+  --guide: #e3dfd7;
+  --row-selected: #dde4ea;
+  --row-hover: #ebe8e2;
+  --drop-target: #dbe4eb;
+
+  --pane-line: #c9c3b8;
+  --pane-bar: rgb(251 250 248 / 0.94);
+  --pane-bar-line: #d9d5cd;
+  --overlay: rgb(51 55 60 / 0.28);
+  --overlay-strong: rgb(51 55 60 / 0.38);
+  --shadow: rgb(51 55 60 / 0.18);
+  --shadow-soft: rgb(51 55 60 / 0.12);
+  --term-bg: #fbfaf8;
 }
 
 * {
@@ -36,7 +113,7 @@ body {
 button {
   appearance: none;
   border: 1px solid var(--line);
-  background: #1d2230;
+  background: var(--btn);
   color: var(--fg);
   font: inherit;
   font-size: 12px;
@@ -46,7 +123,7 @@ button {
 }
 
 button:hover {
-  background: #262d3f;
+  background: var(--btn-hover);
 }
 
 button:disabled {
@@ -207,7 +284,7 @@ button:focus-visible {
     height: 8px;
     margin: 2px 0 6px;
     border-radius: 50%;
-    background: #4a5268;
+    background: var(--dot);
     font-size: 0;
   }
 
@@ -232,7 +309,7 @@ button:focus-visible {
     min-width: 0;
   }
 
-  #bar #logout {
+  #bar #toggle-theme {
     margin-top: auto;
   }
 }
@@ -287,13 +364,13 @@ button:focus-visible {
   max-width: 190px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #1a1f2b;
+  background: var(--tab);
   overflow: hidden;
 }
 
 .tab.active {
-  background: #272f40;
-  border-color: #3a4356;
+  background: var(--tab-active);
+  border-color: var(--tab-active-line);
 }
 
 .tab-label {
@@ -344,10 +421,10 @@ button:focus-visible {
   max-height: min(60vh, 420px);
   overflow-y: auto;
   padding: 4px;
-  background: #171b24;
-  border: 1px solid #2a3042;
+  background: var(--card);
+  border: 1px solid var(--card-line);
   border-radius: 8px;
-  box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+  box-shadow: 0 12px 32px var(--shadow);
 }
 
 #tab-menu[hidden] {
@@ -376,7 +453,7 @@ button:focus-visible {
 
 #tab-menu .menu-label:hover,
 #tab-menu .menu-label.active {
-  background: #222a3a;
+  background: var(--active);
   color: var(--fg);
 }
 

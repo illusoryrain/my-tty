@@ -54,6 +54,8 @@
   document.getElementById("find-close").addEventListener("click", closeFind);
 
   interruptBtn.addEventListener("click", () => sendKey("ctrlc"));
+  themeBtn.addEventListener("click", () => setTheme(theme === "light" ? "dark" : "light"));
+  setTheme(theme, false);
   fontDecBtn.addEventListener("click", () => setFontSize(fontsize - 1));
   fontIncBtn.addEventListener("click", () => setFontSize(fontsize + 1));
 
@@ -197,29 +199,3 @@
     hintEl.textContent = "";
     filesEl.hidden = true;
   }
-
-  // 低饱和配色：与页面外壳共用同一组中性色，避免终端里突然跳出高饱和色块。
-  const terminalTheme = {
-    background: "#101319",
-    foreground: "#c8cdd8",
-    cursor: "#8ea3c0",
-    cursorAccent: "#101319",
-    selectionBackground: "#2b3444",
-    black: "#191d25",
-    red: "#c18d92",
-    green: "#9fb392",
-    yellow: "#c2b18c",
-    blue: "#8ba1bf",
-    magenta: "#b09eb4",
-    cyan: "#8fafb2",
-    white: "#c2c7d1",
-    brightBlack: "#4a5262",
-    brightRed: "#d0a0a5",
-    brightGreen: "#b2c5a6",
-    brightYellow: "#d3c39f",
-    brightBlue: "#a3b7d1",
-    brightMagenta: "#c2b1c5",
-    brightCyan: "#a2c0c2",
-    brightWhite: "#e0e4ec",
-  };
-

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light dark" />
     <title>my-tty</title>
     <!-- 字体是 font-display: block，提前发起请求缩短首屏空白；href 必须与 style.css 里的一致。 -->
     <link rel="preload" href="/vendor/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin />
@@ -22,6 +22,7 @@
         <button id="font-inc" class="icon" type="button" title="放大字号">A+</button>
         <button id="toggle-files" type="button" title="文件" aria-label="文件"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9z"/><path d="M9.5 2.5v3h3"/><path d="M5.5 8.5h5M5.5 11h5"/></svg></button>
         <button id="add-pane" type="button" title="新建分屏" aria-label="新建分屏"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1"/><path d="M8 3.5v9"/></svg></button>
+        <button id="toggle-theme" type="button" title="切换主题" aria-label="切换主题" aria-pressed="true"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none"/></svg></button>
         <button id="logout" type="button" title="注销" aria-label="注销"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 3.5h-3v9h3"/><path d="M9 5.5 11.5 8 9 10.5"/><path d="M5.5 8h6"/></svg></button>
       </header>
 

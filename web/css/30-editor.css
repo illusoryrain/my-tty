@@ -71,7 +71,7 @@
   overflow: hidden;
   border-right: 1px solid var(--line);
   background: var(--bg);
-  color: #5f6880;
+  color: var(--muted);
   font: inherit;
   font-size: 13px;
   line-height: 1.5;
@@ -88,7 +88,7 @@
   border: 0;
   outline: none;
   padding: 12px 14px;
-  background: #0f1115;
+  background: var(--field);
   color: var(--fg);
   font: inherit;
   font-size: 13px;
@@ -131,7 +131,7 @@
     left: 0;
     z-index: 5;
     flex-basis: min(320px, 88vw);
-    box-shadow: 12px 0 32px rgb(0 0 0 / 0.45);
+    box-shadow: 12px 0 32px var(--shadow);
   }
 
   #files-resize {

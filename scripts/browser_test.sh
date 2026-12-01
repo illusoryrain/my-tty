@@ -64,6 +64,7 @@ run_test() {
 }
 
 run_test ui
+run_test theme
 run_test tabs
 run_test features
 run_test mobile_input

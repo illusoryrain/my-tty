@@ -58,11 +58,11 @@
 }
 
 #crumb button:hover {
-  background: #232a3b;
+  background: var(--hover);
 }
 
 #crumb .sep {
-  color: #4a5268;
+  color: var(--dot);
 }
 
 #crumb button.active {
@@ -91,18 +91,18 @@ button.icon {
 #files-cwd-sync {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 55%, var(--line));
-  background: color-mix(in srgb, var(--ok) 18%, #1d2230);
+  background: color-mix(in srgb, var(--ok) 18%, var(--btn));
 }
 
 #files-cwd-sync:hover {
-  background: color-mix(in srgb, var(--ok) 28%, #1d2230);
+  background: color-mix(in srgb, var(--ok) 28%, var(--btn));
 }
 
 #files-cwd-sync.off,
 #files-cwd-sync.off:hover {
   color: var(--dim);
   border-color: var(--line);
-  background: #1d2230;
+  background: var(--btn);
   opacity: 0.55;
 }
 
@@ -118,7 +118,7 @@ button.icon {
   min-height: 0;
   /* 和终端 .xterm-viewport 保持同一种细滚动条。 */
   scrollbar-width: thin;
-  scrollbar-color: #333a48 transparent;
+  scrollbar-color: var(--scroll) transparent;
 }
 
 #file-list ul {
@@ -195,7 +195,7 @@ button.icon {
 }
 
 #file-list .entry.selected {
-  background-color: #222b3c;
+  background-color: var(--row-selected);
 }
 
 #file-list .entry.selected .name {
@@ -213,14 +213,14 @@ button.icon {
   padding: 2px 4px;
   border-radius: 4px;
   /* 拍平后的树用背景画每一层祖先的竖导引线（原来靠嵌套 ul 的左边框）。 */
-  background-image: repeating-linear-gradient(to right, #252b38 0 1px, transparent 1px 17px);
+  background-image: repeating-linear-gradient(to right, var(--guide) 0 1px, transparent 1px 17px);
   background-position: 13px 0;
   background-size: max(0px, calc(var(--indent, 13px) - 13px)) 100%;
   background-repeat: no-repeat;
 }
 
 #file-list .entry:hover {
-  background-color: #1c2231;
+  background-color: var(--row-hover);
 }
 
 #file-list .entry .name {
@@ -244,7 +244,7 @@ button.icon {
   flex: 0 0 auto;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  color: #5f6880;
+  color: var(--muted);
   font-size: 11px;
 }
 

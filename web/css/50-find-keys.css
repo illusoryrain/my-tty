@@ -17,7 +17,7 @@
 #find-input {
   width: min(260px, 40vw);
   padding: 4px 8px;
-  border: 1px solid #2f3648;
+  border: 1px solid var(--field-line);
   border-radius: 5px;
   background: var(--bg);
   color: var(--fg);

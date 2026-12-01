@@ -64,7 +64,7 @@
   .splitter.h::after {
     content: "";
     position: absolute;
-    background: #4a5268;
+    background: var(--dot);
     border-radius: 2px;
     pointer-events: none;
   }

@@ -23,6 +23,7 @@
   const statusEl = document.getElementById("status");
   const hintEl = document.getElementById("hint");
 
+  const themeBtn = document.getElementById("toggle-theme");
   const logoutBtn = document.getElementById("logout");
   const loginOverlay = document.getElementById("login-overlay");
   const loginForm = document.getElementById("login-form");
@@ -74,6 +75,80 @@
       } catch (_) {}
     },
   };
+
+  // 浅色是默认主题；只有明确选过深色才记住深色。
+  const terminalThemes = {
+    light: {
+      background: "#fbfaf8",
+      foreground: "#33373c",
+      cursor: "#5b7185",
+      cursorAccent: "#fbfaf8",
+      selectionBackground: "#dbe4eb",
+      black: "#2b2f34",
+      red: "#9a5a5a",
+      green: "#587552",
+      yellow: "#7a643b",
+      blue: "#526b82",
+      magenta: "#755a75",
+      cyan: "#4f7373",
+      // 浅色终端里 white/brightWhite 必须压暗：TUI 常用白色前景和
+      // bright 系列做语法/状态高亮，保留浅色会直接在浅底上消失。
+      white: "#7a8087",
+      brightBlack: "#666b72",
+      brightRed: "#8f4f4f",
+      brightGreen: "#4f6b4a",
+      brightYellow: "#6f5b35",
+      brightBlue: "#4a627a",
+      brightMagenta: "#6a4f6a",
+      brightCyan: "#446666",
+      brightWhite: "#555a60",
+    },
+    dark: {
+      background: "#101319",
+      foreground: "#c8cdd8",
+      cursor: "#8ea3c0",
+      cursorAccent: "#101319",
+      selectionBackground: "#2b3444",
+      black: "#191d25",
+      red: "#c18d92",
+      green: "#9fb392",
+      yellow: "#c2b18c",
+      blue: "#8ba1bf",
+      magenta: "#b09eb4",
+      cyan: "#8fafb2",
+      white: "#c2c7d1",
+      brightBlack: "#4a5262",
+      brightRed: "#d0a0a5",
+      brightGreen: "#b2c5a6",
+      brightYellow: "#d3c39f",
+      brightBlue: "#a3b7d1",
+      brightMagenta: "#c2b1c5",
+      brightCyan: "#a2c0c2",
+      brightWhite: "#e0e4ec",
+    },
+  };
+  let theme = store.get("myttty.theme") === "dark" ? "dark" : "light";
+  let terminalTheme = terminalThemes[theme];
+  const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+  document.documentElement.dataset.theme = theme;
+
+  function setTheme(next, persist = true) {
+    theme = next === "dark" ? "dark" : "light";
+    terminalTheme = terminalThemes[theme];
+    document.documentElement.dataset.theme = theme;
+    if (schemeMeta) schemeMeta.content = theme;
+    for (const tab of tabs) {
+      for (const pane of tab.panes) {
+        if (pane.term) pane.term.options.theme = terminalTheme;
+      }
+    }
+    if (themeBtn) {
+      const light = theme === "light";
+      themeBtn.title = light ? "切换主题：当前浅色" : "切换主题：当前深色";
+      themeBtn.setAttribute("aria-pressed", light ? "true" : "false");
+    }
+    if (persist) store.set("myttty.theme", theme);
+  }
 
   // 每个标签页有自己的 pane 数组；`panes` 始终指向当前标签页的数组。
   const tabs = [];
