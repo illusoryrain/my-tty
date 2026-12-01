@@ -76,7 +76,7 @@
     },
   };
 
-  // 浅色是默认主题；只有明确选过深色才记住深色。
+  // 深色是默认主题；只有明确选过浅色才记住浅色。
   const terminalThemes = {
     light: {
       background: "#fbfaf8",
@@ -125,7 +125,7 @@
       brightWhite: "#f0f6fc",
     },
   };
-  let theme = store.get("myttty.theme") === "dark" ? "dark" : "light";
+  let theme = store.get("myttty.theme") === "light" ? "light" : "dark";
   let terminalTheme = terminalThemes[theme];
   const schemeMeta = document.querySelector('meta[name="color-scheme"]');
   document.documentElement.dataset.theme = theme;
