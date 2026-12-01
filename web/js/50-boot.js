@@ -185,6 +185,14 @@
     }
   });
 
+  // Win+V 等系统面板关闭后，焦点可能落在 body；回到页面时把焦点还给当前终端，
+  // 否则之后的 paste 没有 xterm 元素可接收。
+  window.addEventListener("focus", () => {
+    if (!loginOverlay.hidden || !promptOverlay.hidden || !activePane) return;
+    const el = document.activeElement;
+    if (!el || el === document.body || el === document.documentElement) activePane.term.focus();
+  });
+
   if (window.matchMedia && window.matchMedia("(max-width: 820px)").matches) {
     hintEl.textContent = "";
     filesEl.hidden = true;

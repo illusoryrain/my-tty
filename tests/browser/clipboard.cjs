@@ -102,6 +102,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert((await termText()).includes("PASTE_INSERT_TOKEN"), "Shift+Insert pastes");
   await page.keyboard.press("Control+U");
 
+  // Win+V 面板关闭后事件可能落在 body；document 兜底必须把文本送进当前终端。
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "PASTE_BODY_TOKEN");
+    document.body.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await page.waitForTimeout(400);
+  assert((await termText()).includes("PASTE_BODY_TOKEN"), "body-target paste reaches terminal");
+  await page.keyboard.press("Control+U");
+
   // 浏览器没有 Clipboard API 时走 textarea 兜底；复制后必须把焦点还给终端。
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
