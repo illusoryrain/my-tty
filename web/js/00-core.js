@@ -76,6 +76,60 @@
     },
   };
 
+  // 256 色输出不能继续用 xterm 的固定高饱和色，否则同一个“绿色”在
+  // 16 色和 256 色下会变成两种颜色。按主题降低饱和度生成 240 个扩展色。
+  function rgbToHsl(r, g, b) {
+    r /= 255;
+    g /= 255;
+    b /= 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const l = (max + min) / 2;
+    if (max === min) return [0, 0, l];
+    const d = max - min;
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    let h;
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    return [h / 6, s, l];
+  }
+
+  function hslToHex(h, s, l) {
+    const hue = (p, q, t) => {
+      if (t < 0) t += 1;
+      if (t > 1) t -= 1;
+      if (t < 1 / 6) return p + (q - p) * 6 * t;
+      if (t < 1 / 2) return q;
+      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+      return p;
+    };
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    const channels = [hue(p, q, h + 1 / 3), hue(p, q, h), hue(p, q, h - 1 / 3)];
+    return "#" + channels.map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
+  }
+
+  function mutedColor(r, g, b, saturation, maxLightness) {
+    const [h, s, l] = rgbToHsl(r, g, b);
+    return hslToHex(h, s * saturation, maxLightness === undefined ? l : Math.min(l, maxLightness));
+  }
+
+  function buildExtendedAnsi(saturation, maxLightness) {
+    const levels = [0, 95, 135, 175, 215, 255];
+    const out = [];
+    for (const r of levels) {
+      for (const g of levels) {
+        for (const b of levels) out.push(mutedColor(r, g, b, saturation, maxLightness));
+      }
+    }
+    for (let i = 0; i < 24; i++) {
+      const v = 8 + i * 10;
+      out.push(mutedColor(v, v, v, saturation, maxLightness));
+    }
+    return out;
+  }
+
   // 浅色是默认主题；只有明确选过深色才记住深色。
   const terminalThemes = {
     light: {
@@ -102,6 +156,7 @@
       brightMagenta: "#6a4f6a",
       brightCyan: "#446666",
       brightWhite: "#555a60",
+      extendedAnsi: buildExtendedAnsi(0.42, 0.58),
     },
     dark: {
       background: "#101319",
@@ -109,22 +164,23 @@
       cursor: "#8ea3c0",
       cursorAccent: "#101319",
       selectionBackground: "#2b3444",
-      black: "#191d25",
-      red: "#c18d92",
-      green: "#9fb392",
-      yellow: "#c2b18c",
-      blue: "#8ba1bf",
-      magenta: "#b09eb4",
-      cyan: "#8fafb2",
+      black: "#1b1f27",
+      red: "#c47a7a",
+      green: "#86ad72",
+      yellow: "#c2aa76",
+      blue: "#7e9bc4",
+      magenta: "#b08bb0",
+      cyan: "#7fb0b0",
       white: "#c2c7d1",
-      brightBlack: "#4a5262",
-      brightRed: "#d0a0a5",
-      brightGreen: "#b2c5a6",
-      brightYellow: "#d3c39f",
-      brightBlue: "#a3b7d1",
-      brightMagenta: "#c2b1c5",
-      brightCyan: "#a2c0c2",
+      brightBlack: "#5c6472",
+      brightRed: "#d99a9a",
+      brightGreen: "#9ec48a",
+      brightYellow: "#d6bf8a",
+      brightBlue: "#98b4d9",
+      brightMagenta: "#c9a3c9",
+      brightCyan: "#97c7c7",
       brightWhite: "#e0e4ec",
+      extendedAnsi: buildExtendedAnsi(0.45),
     },
   };
   let theme = store.get("myttty.theme") === "dark" ? "dark" : "light";
@@ -139,7 +195,9 @@
     if (schemeMeta) schemeMeta.content = theme;
     for (const tab of tabs) {
       for (const pane of tab.panes) {
-        if (pane.term) pane.term.options.theme = terminalTheme;
+        if (!pane.term) continue;
+        pane.term.options.theme = terminalTheme;
+        pane.term.options.minimumContrastRatio = theme === "light" ? 4.5 : 1;
       }
     }
     if (themeBtn) {

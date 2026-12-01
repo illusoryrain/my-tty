@@ -13,7 +13,7 @@ const assert = (c, m) => { if (!c) throw new Error("ASSERT: " + m); };
   page.on("console", (m) => { if (m.type() === "error" && !m.text().includes("401")) errors.push(m.text()); });
   page.on("pageerror", (e) => errors.push(String(e)));
 
-  await page.goto(BASE + "/");
+  await page.goto(BASE + "/?debug=1");
   await page.waitForSelector("#login-overlay:not([hidden])");
   await page.fill("#login-password", PASSWORD);
   await page.click("#login-submit");
@@ -27,6 +27,10 @@ const assert = (c, m) => { if (!c) throw new Error("ASSERT: " + m); };
   assert((await theme()) === "light", "default theme is light");
   assert((await bodyBg()) === "rgb(246, 245, 242)", "light page background");
   assert((await termBg()) === "rgb(251, 250, 248)", "light terminal background");
+
+  const extended = await page.evaluate(() => window.__myttyDebug.panes[0].term.options.theme.extendedAnsi);
+  assert(Array.isArray(extended) && extended.length === 240, "extended ANSI palette is installed");
+  assert(extended[6] !== "#00af00", "256-color green is muted to match the theme");
 
   await page.click("#toggle-theme");
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");

@@ -28,6 +28,7 @@
       scrollback: 5000,
       allowProposedApi: false,
       macOptionIsMeta: true,
+      minimumContrastRatio: theme === "light" ? 4.5 : 1,
       theme: terminalTheme,
     });
     const fit = new FitAddon.FitAddon();
