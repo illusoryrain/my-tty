@@ -1,0 +1,37 @@
+
+#find-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+#find-bar[hidden] {
+  display: none;
+}
+
+#find-input {
+  width: min(260px, 40vw);
+  padding: 4px 8px;
+  border: 1px solid var(--field-line);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+#find-input:focus {
+  border-color: var(--accent);
+}
+
+#find-count {
+  min-width: 46px;
+  color: var(--dim);
+  font-size: 11px;
+}

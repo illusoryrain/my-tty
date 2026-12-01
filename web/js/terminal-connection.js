@@ -1,0 +1,352 @@
+import { loginOverlay, promptOverlay, store, wsBase } from "./app-state.js";
+import { showLogin, started, stopAuthKeepalive } from "./authentication.js";
+import { api, notice } from "./file-api.js";
+import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
+import { takeCtrlSticky } from "./mobile-key-bar.js";
+import { fitPane } from "./pane-layout.js";
+import { activeTab, tabs } from "./tab-bar.js";
+import { activePane, markAuthStopped, saveSessions, setPaneStatus, updateSummary } from "./terminal-pane.js";
+
+// WebSocket 连接、输出队列、心跳与重连。
+export function connectPane(pane) {
+  if (!pane.el.isConnected) return;
+  if (pane.retryTimer) {
+    clearTimeout(pane.retryTimer);
+    pane.retryTimer = null;
+  }
+  const current = pane.ws;
+  if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  setPaneStatus(pane, "连接中…", "pending");
+  pane.reconnect = () => connectPane(pane);
+
+  // 浏览器会在同源 WebSocket 握手里自动带 HttpOnly Cookie，把票据从 URL
+  // 里去掉，代理日志和网络抓包就看不到任何可用凭据。
+  let url = `${wsBase}?offset=${pane.offset}`;
+  if (pane.sessionId) url += `&session=${encodeURIComponent(pane.sessionId)}`;
+
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch (err) {
+    scheduleReconnect(pane);
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  pane.ws = ws;
+
+  ws.onopen = () => {
+    if (pane.ws !== ws) return;
+    pane.alive = true;
+    pane.opens += 1;
+    pane.authStopped = false;
+    pane.dropping = false;
+    pane.retryAttempt = 0;
+    pane.retryable = true;
+    startHeartbeat(pane);
+    setPaneStatus(pane, "已连接", "ok");
+    fitPane(pane);
+    // 自动重连不能抢焦点/切活动分屏；只有本来就是当前分屏、且没有弹窗时才恢复焦点。
+    if (pane.tab === activeTab && activePane === pane && promptOverlay.hidden && loginOverlay.hidden) {
+      pane.term.focus();
+    }
+    updateSummary();
+  };
+  ws.onmessage = (event) => {
+    if (pane.ws !== ws) return;
+    pane.lastRx = Date.now();
+    if (typeof event.data !== "string") {
+      // 已经决定丢弃队列并重连时，后续帧不能再计入 offset，
+      // 否则服务端回放会从错误的位置开始，丢掉的字节就补不回来了。
+      if (pane.dropping) return;
+      const bytes = new Uint8Array(event.data);
+      pane.offset += bytes.byteLength;
+      queueOutput(pane, bytes);
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch (_) {
+      return;
+    }
+    if (msg.t === "ready") {
+      // 服务端会在回放前给出权威起点；换会话（如服务端重启）时重置偏移。
+      if (typeof msg.offset === "number") pane.offset = msg.offset;
+      if (msg.session && msg.session !== pane.sessionId) {
+        const replaced = !!pane.sessionId;
+        pane.sessionId = msg.session;
+        saveSessions();
+        if (replaced) setPaneStatus(pane, "已连接 · 原会话已失效", "pending");
+      }
+      sendResize(pane);
+    } else if (msg.t === "cwd") {
+      if (typeof msg.path === "string") {
+        pane.cwd = msg.path;
+        if (cwdSyncEnabled && pane === activePane) syncFilesToCwd(msg.path);
+      }
+    } else if (msg.t === "gap") {
+      notice(`缓冲区已满，丢弃了 ${msg.lost} 字节历史输出`, true);
+    } else if (msg.t === "exit") {
+      pane.sessionId = "";
+      pane.offset = 0;
+      pane.retryable = false;
+      saveSessions();
+      setPaneStatus(pane, "Shell 已退出（点击重连）", "error");
+    } else if (msg.t === "error") {
+      // 会话数满了再自动重连只会一直撞墙，交给用户点。
+      if (msg.reason === "too_many_sessions") pane.retryable = false;
+      setPaneStatus(
+        msg.reason === "too_many_sessions"
+          ? "会话数已满（点击重试）"
+          : msg.reason === "session_busy"
+            ? "会话正忙（点击重试）"
+            : "会话异常（点击重连）",
+        "error"
+      );
+    }
+  };
+  ws.onclose = async (event) => {
+    if (pane.ws !== ws) return; // 已经有新连接接管这个 pane，别动它的心跳
+    stopHeartbeat(pane);
+    pane.ws = null;
+    pane.alive = false;
+    updateSummary();
+    // 4001 = 服务端说“另一个窗口接管了这个会话”。这时不能自动重连，
+    // 否则两个页面会互相踢来踢去。
+    if (event && event.code === 4001) {
+      pane.retryable = false;
+      setPaneStatus(pane, "已被其他窗口接管（点击重连）", "error");
+      return;
+    }
+    if (!pane.el.isConnected || !started) return;
+    // WebSocket 握手 401 在浏览器里只会变成 1006；用状态接口区分“掉线”和
+    // “登录过期”，避免过期后无限重连。
+    try {
+      const res = await fetch("/api/auth/status", { cache: "no-store" });
+      if (pane.ws && pane.ws !== ws) return;
+      if (!started || !pane.el.isConnected) return;
+      if (res.status === 401) {
+        markAuthStopped();
+        stopAuthKeepalive();
+        showLogin("登录已失效，请重新登录");
+        return;
+      }
+    } catch (_) {}
+    // 状态请求是异步的；期间用户可能已经点了重连并建立了新连接，或者
+    // 已经注销/关闭了分屏。旧连接的收尾不能改动新连接/已移除的分屏。
+    if (pane.ws && pane.ws !== ws) return;
+    if (!started || !pane.el.isConnected) return;
+    if (pane.retryable) {
+      scheduleReconnect(pane);
+    } else if (pane.status.textContent === "连接中…" || pane.status.textContent === "已连接") {
+      setPaneStatus(pane, "已断开（点击重连）", "error");
+    }
+  };
+  ws.onerror = () => {
+    if (pane.ws !== ws) return;
+    if (!pane.alive) setPaneStatus(pane, "连接被拒绝", "error");
+  };
+}
+
+// 刷屏（cat 大文件、编译日志）时服务端每次 PTY 读取就是一帧；逐帧 term.write
+// 会让 xterm 排起成千上万个小任务。这里同一时间只让一批在 xterm 里解析，
+// 期间到达的帧在完成回调里合并成一次 write。顺序不变，也不丢字节。
+// 单次 write 的上限：刷屏时待写帧可能很多，按块合并，避免一次分配几 MB
+// 的连续缓冲；xterm 内部仍会按自己的节奏解析。
+const MAX_WRITE_BATCH = 256 * 1024;
+// 后台标签不解析输出；队列超过这个量就断开重连，靠服务端环形缓冲回放，
+// 避免低端设备被一条刷屏命令拖到 OOM。
+const MAX_OUT_QUEUE = 8 * 1024 * 1024;
+
+function queueOutput(pane, bytes) {
+  if (pane.outQueued + bytes.byteLength > MAX_OUT_QUEUE) {
+    // offset 已经在 onmessage 里按收到顺序前进；把还没交给 xterm 的部分退回去，
+    // 重连后从服务端环形缓冲重新回放。正在 write 的那一块不计入 outQueued，
+    // 它会正常显示，所以也不能退回。
+    pane.offset = Math.max(0, pane.offset - pane.outQueued - bytes.byteLength);
+    pane.outQueue = [];
+    pane.outQueued = 0;
+    pane.dropping = true;
+    setPaneStatus(pane, "输出过快，正在重连", "pending");
+    try {
+      pane.ws?.close();
+    } catch (_) {}
+    return;
+  }
+  pane.outQueue.push(bytes);
+  pane.outQueued += bytes.byteLength;
+  if (pane.tab === activeTab && !document.hidden && !pane.outWriting) flushOutput(pane);
+}
+
+export function flushOutput(pane) {
+  // 同一时刻只允许一个 write 在 xterm 里排队；完成回调会再触发下一批。
+  // 切标签/回到前台时可以直接调用，不必关心是否已有 write 在途。
+  if (pane.outWriting) return;
+  if (pane.tab !== activeTab || document.hidden) return;
+  if (pane.outQueue.length === 0 || !pane.el.isConnected) {
+    pane.outQueue = [];
+    pane.outQueued = 0;
+    return;
+  }
+  let take = 0;
+  let bytes = 0;
+  while (take < pane.outQueue.length) {
+    const size = pane.outQueue[take].byteLength;
+    if (take > 0 && bytes + size > MAX_WRITE_BATCH) break;
+    bytes += size;
+    take += 1;
+  }
+  let chunk;
+  if (take === 1) {
+    chunk = pane.outQueue[0];
+  } else {
+    chunk = new Uint8Array(bytes);
+    let at = 0;
+    for (let i = 0; i < take; i += 1) {
+      chunk.set(pane.outQueue[i], at);
+      at += pane.outQueue[i].byteLength;
+    }
+  }
+  pane.outQueue.splice(0, take);
+  pane.outQueued -= bytes;
+  pane.outWriting = true;
+  pane.term.write(chunk, () => {
+    pane.outWriting = false;
+    flushOutput(pane);
+  });
+}
+
+// 半开连接（手机锁屏、掉 Wi-Fi、笔记本睡眠）不会触发 onclose，只能靠心跳发现。
+const HEARTBEAT_MS = 20000;
+const STALE_MS = 55000;
+
+export function sendPing(pane) {
+  const ws = pane.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({ t: "ping" }));
+  } catch (_) {}
+}
+
+function startHeartbeat(pane) {
+  stopHeartbeat(pane);
+  pane.lastRx = Date.now();
+  pane.hbTimer = setInterval(() => {
+    const ws = pane.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    // 后台标签页的定时器会被浏览器限流；这时不做超时判断，
+    // 否则在后台放一会儿就会被误判成掉线。
+    if (document.hidden) return;
+    if (Date.now() - pane.lastRx > STALE_MS) {
+      // 发得出去、但一个心跳应答都收不到：连接已经是半开的，主动关掉重连。
+      try {
+        ws.close();
+      } catch (_) {}
+      return;
+    }
+    sendPing(pane);
+  }, HEARTBEAT_MS);
+}
+
+export function stopHeartbeat(pane) {
+  if (pane.hbTimer) {
+    clearInterval(pane.hbTimer);
+    pane.hbTimer = null;
+  }
+}
+
+function scheduleReconnect(pane) {
+  if (!pane.el.isConnected || !started || !pane.retryable || pane.retryTimer) return;
+  const attempt = pane.retryAttempt || 0;
+  pane.retryAttempt = attempt + 1;
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
+  setPaneStatus(pane, "已断开，正在重连…", "pending");
+  pane.retryTimer = setTimeout(() => {
+    pane.retryTimer = null;
+    if (!pane.el.isConnected || !started || !pane.retryable) return;
+    const ws = pane.ws;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    connectPane(pane);
+  }, delay);
+}
+
+/// 网络恢复或页面回到前台时，正在退避等待的分屏立即重连，而不是等完
+/// 剩下的（最长 30 秒）退避时间。被接管/shell 已退出的分屏不自动重连。
+export function reconnectWaitingPanes() {
+  if (!started) return;
+  for (const tab of tabs) {
+    for (const pane of tab.panes) {
+      if (pane.alive || !pane.retryable || !pane.el.isConnected) continue;
+      const ws = pane.ws;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) continue;
+      if (pane.retryTimer) {
+        clearTimeout(pane.retryTimer);
+        pane.retryTimer = null;
+      }
+      pane.retryAttempt = 0;
+      connectPane(pane);
+    }
+  }
+}
+
+window.addEventListener("online", reconnectWaitingPanes);
+
+/// 登录成功后把因为 401 停下来的分屏全部重新拉起来。
+export function retryDeadPanes() {
+  for (const tab of tabs) {
+    for (const pane of tab.panes) {
+      if (pane.alive || !pane.el.isConnected || !pane.authStopped) continue;
+      pane.authStopped = false;
+      pane.retryable = true;
+      pane.retryAttempt = 0;
+      if (pane.retryTimer) {
+        clearTimeout(pane.retryTimer);
+        pane.retryTimer = null;
+      }
+      connectPane(pane);
+    }
+  }
+}
+
+export function requestCwd(pane) {
+  const ws = pane.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({ t: "cwd" }));
+  } catch (_) {}
+}
+
+const textEncoder = new TextEncoder();
+
+export function sendInput(pane, data) {
+  if (data.length === 1 && takeCtrlSticky()) {
+    const code = data.toUpperCase().charCodeAt(0);
+    if (code >= 64 && code <= 95) data = String.fromCharCode(code - 64);
+  }
+  const ws = pane.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const bytes = textEncoder.encode(data);
+  const CHUNK = 8192;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    try {
+      ws.send(bytes.subarray(i, i + CHUNK));
+    } catch (_) {
+      return;
+    }
+  }
+  // 用户执行完一条命令（回车）后主动对一次 cwd：pwd/cd 都能立刻同步文件树，
+  // 不需要等服务端 500ms 的轮询。
+  if (data.includes("\r") || data.includes("\n")) {
+    setTimeout(() => requestCwd(pane), 100);
+  }
+}
+
+export function sendResize(pane) {
+  const ws = pane.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({ t: "resize", cols: pane.term.cols, rows: pane.term.rows }));
+  } catch (_) {}
+}

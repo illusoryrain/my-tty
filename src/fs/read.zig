@@ -1,16 +1,13 @@
 const std = @import("std");
+const content_hash = @import("../content_hash.zig");
 const http = std.http;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
-const linux = std.os.linux;
-const posix = std.posix;
-const util = @import("../util.zig");
 const limits = @import("limits.zig");
 const paths = @import("paths.zig");
-const respond = @import("respond.zig");
-const metadata = @import("metadata.zig");
-const query = @import("query.zig");
+const respond = @import("api_response.zig");
+const query = @import("query_param.zig");
 
 pub fn read(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     const rel = paths.normalized(arena, try query.param(arena, request, "path")) catch
@@ -33,7 +30,7 @@ pub fn read(io: Io, arena: Allocator, request: *http.Server.Request) !void {
         return respond.fail(request, arena, .unsupported_media_type, "binary_file");
 
     const Payload = struct { path: []const u8, content: []const u8, size: u64, version: []const u8 };
-    const version = util.contentVersion(bytes);
+    const version = content_hash.contentVersion(bytes);
     return respond.respondJson(request, arena, .ok, Payload{
         .path = rel,
         .content = bytes,

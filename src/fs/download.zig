@@ -3,14 +3,9 @@ const http = std.http;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
-const linux = std.os.linux;
-const posix = std.posix;
-const util = @import("../util.zig");
-const limits = @import("limits.zig");
 const paths = @import("paths.zig");
-const respond = @import("respond.zig");
-const metadata = @import("metadata.zig");
-const query = @import("query.zig");
+const respond = @import("api_response.zig");
+const query = @import("query_param.zig");
 
 pub fn download(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     const rel = paths.normalized(arena, try query.param(arena, request, "path")) catch

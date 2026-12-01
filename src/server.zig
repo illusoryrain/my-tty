@@ -1,7 +1,7 @@
 //! 监听、accept 循环、维护线程与退出流程。
 //!
 //! 只用 std.http.Server；一条连接一个线程，静态资源全部来自内存。
-//! 单条连接的处理在 `http/connection.zig`，路由在 `http/route.zig`。
+//! 单条连接的处理在 `http/connection.zig`，路由在 `http/router.zig`。
 //! 这里没有任何 TLS 代码。
 
 const std = @import("std");
@@ -11,11 +11,11 @@ const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const posix = std.posix;
 
-const assets = @import("assets.zig");
+const assets = @import("embedded_assets.zig");
 const auth = @import("auth.zig");
 const config = @import("config.zig");
-const session = @import("session.zig");
-const conn = @import("http/conn.zig");
+const session = @import("session_manager.zig");
+const conn = @import("http/connection_pool.zig");
 const connection = @import("http/connection.zig");
 
 var shutting_down = std.atomic.Value(bool).init(false);

@@ -1,0 +1,521 @@
+//! PTY 会话状态与前端 Attachment：环形输出缓冲、pump、cwd 同步和发送队列。
+//! Manager 只负责生命周期；这些状态由本文件持有，避免把连接队列和会话回收混在一起。
+
+const std = @import("std");
+const http = std.http;
+const net = std.Io.net;
+const Io = std.Io;
+const posix = std.posix;
+const Allocator = std.mem.Allocator;
+const ids = @import("term/protocol_ids.zig");
+const parseSessionId = ids.parseSessionId;
+const parseOffset = ids.parseOffset;
+
+pub const Attachment = struct {
+    io: Io,
+    gpa: Allocator,
+    ws: *http.Server.WebSocket,
+    stream: *const net.Stream,
+    session: ?*Session = null,
+    /// 建立这条 WebSocket 时绑定的登录会话；登录会话注销/过期后由 Manager 关闭。
+    auth_session: [16]u8 = @splat(0),
+    /// 直接写 socket 时用（attach 失败的错误帧）；正常输出走队列。
+    send_mutex: Io.Mutex = .init,
+    /// pump/attach 与连接线程会并发读写，必须是原子量。
+    alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+
+    /// 每个前端一条写线程。pump 只把输出放进队列，绝不在持有 session 锁时
+    /// 阻塞在慢客户端上；队列有硬上限，超过就断开，避免无限占内存。
+    out_mutex: Io.Mutex = .init,
+    out_cond: Io.Condition = .init,
+    out_queue: std.ArrayList(Frame) = .empty,
+    out_bytes: usize = 0,
+    out_closed: bool = false,
+    writer: ?std.Thread = null,
+
+    const max_out_bytes: usize = 1024 * 1024;
+    /// 字节数管不住空帧：一条 0 字节 ping 只占队列项。限制帧数，避免慢客户端
+    /// 用海量 ping 把内存堆到几百 MB。
+    const max_out_frames: usize = 1024;
+    const Frame = struct {
+        data: []u8,
+        op: http.Server.WebSocket.Opcode,
+    };
+
+    pub fn startWriter(self: *Attachment) !void {
+        self.writer = try std.Thread.spawn(.{}, writerLoop, .{self});
+    }
+
+    pub fn stopWriter(self: *Attachment) void {
+        self.out_mutex.lockUncancelable(self.io);
+        self.out_closed = true;
+        self.out_cond.broadcast(self.io);
+        self.out_mutex.unlock(self.io);
+        // 唤醒可能卡在慢客户端写操作里的 writer，否则 join 会一直等。
+        self.stream.shutdown(self.io, .both) catch {};
+        if (self.writer) |thread| {
+            thread.join();
+            self.writer = null;
+        }
+        // 队列本身也要释放：每个连接一条，只 clearRetainingCapacity 会永久
+        // 留下这块容量（空 ping 还会不断扩容）。
+        self.deinitQueue();
+    }
+
+    pub fn dropQueued(self: *Attachment) void {
+        self.out_mutex.lockUncancelable(self.io);
+        defer self.out_mutex.unlock(self.io);
+        for (self.out_queue.items) |frame| self.gpa.free(frame.data);
+        self.out_queue.clearRetainingCapacity();
+        self.out_bytes = 0;
+    }
+
+    fn deinitQueue(self: *Attachment) void {
+        self.out_mutex.lockUncancelable(self.io);
+        defer self.out_mutex.unlock(self.io);
+        for (self.out_queue.items) |frame| self.gpa.free(frame.data);
+        self.out_queue.deinit(self.gpa);
+        self.out_queue = .empty;
+        self.out_bytes = 0;
+    }
+
+    pub fn sendRaw(self: *Attachment, data: []const u8, op: http.Server.WebSocket.Opcode) !void {
+        if (!self.alive.load(.acquire)) return error.Closed;
+        self.out_mutex.lockUncancelable(self.io);
+        defer self.out_mutex.unlock(self.io);
+        if (self.out_closed) return error.Closed;
+        if (self.out_queue.items.len >= max_out_frames) return error.QueueFull;
+        if (self.out_bytes + data.len > max_out_bytes) return error.QueueFull;
+        const copy = self.gpa.dupe(u8, data) catch return error.OutOfMemory;
+        self.out_queue.append(self.gpa, .{ .data = copy, .op = op }) catch {
+            self.gpa.free(copy);
+            return error.OutOfMemory;
+        };
+        self.out_bytes += copy.len;
+        self.out_cond.signal(self.io);
+    }
+
+    pub fn sendText(self: *Attachment, data: []const u8) !void {
+        return self.sendRaw(data, .text);
+    }
+
+    fn writerLoop(self: *Attachment) void {
+        while (true) {
+            self.out_mutex.lockUncancelable(self.io);
+            while (self.out_queue.items.len == 0 and !self.out_closed) {
+                self.out_cond.waitUncancelable(self.io, &self.out_mutex);
+            }
+            if (self.out_queue.items.len == 0 and self.out_closed) {
+                self.out_mutex.unlock(self.io);
+                return;
+            }
+            const frame = self.out_queue.orderedRemove(0);
+            self.out_bytes -= frame.data.len;
+            self.out_mutex.unlock(self.io);
+
+            self.send_mutex.lockUncancelable(self.io);
+            self.ws.writeMessage(frame.data, frame.op) catch {
+                self.send_mutex.unlock(self.io);
+                self.alive.store(false, .release);
+                self.stream.shutdown(self.io, .both) catch {};
+                self.gpa.free(frame.data);
+                return;
+            };
+            self.send_mutex.unlock(self.io);
+            const closing = frame.op == .connection_close;
+            self.gpa.free(frame.data);
+            if (closing) {
+                self.stream.shutdown(self.io, .both) catch {};
+                return;
+            }
+        }
+    }
+};
+
+/// 会话被新前端接管时发给旧前端的 WebSocket 关闭码。
+///
+/// 浏览器拿到这个码就知道“不是我掉线，是别的窗口接管了”，因此不会自动重连；
+/// 否则两个页面会互相把对方踢下线，来回争抢同一个 shell。
+const taken_over_close = [2]u8{ 0x0F, 0xA1 }; // 4001
+
+pub fn sendTakenOver(att: *Attachment) bool {
+    // 只入队，不在这里写 socket：attach 持有 manager/session 锁，任何阻塞写
+    // 都会把整个接管路径卡死。写线程空闲时会发出 4001；如果它正卡在慢客户端
+    // 的写操作里，sweep 会在 2 秒后强制关闭连接，旧页面最多按 1006 处理。
+    att.dropQueued();
+    att.sendRaw(&taken_over_close, .connection_close) catch return false;
+    return true;
+}
+
+pub const Session = struct {
+    io: Io,
+    gpa: Allocator,
+    id: [16]u8,
+    /// 创建这个 shell 的登录会话；注销/过期后整个 shell 一起结束。
+    auth_session: [16]u8 = @splat(0),
+    master: posix.fd_t,
+    child: posix.pid_t,
+    pump_thread: ?std.Thread = null,
+    mutex: Io.Mutex = .init,
+    buf: []u8,
+    /// 允许增长到的上限；0 表示固定容量（测试用栈缓冲）。
+    buf_max: usize = 0,
+    /// buf 中有效数据的起点（环形）。
+    start: usize = 0,
+    len: usize = 0,
+    /// 缓冲区里最旧字节的绝对偏移。
+    start_abs: u64 = 0,
+    /// 从创建到现在累计输出的字节数。
+    total: u64 = 0,
+    attachment: ?*Attachment = null,
+    /// 仍可能持有本 Session 指针的 Attachment 数量（包括被顶掉的旧前端）。
+    /// 只有它为 0 时才可以释放 Session。
+    attachments: u32 = 0,
+    /// 已决定销毁，但还有旧 Attachment 未 detach；最后一个 ref 负责真正回收。
+    closing: bool = false,
+    /// destroy 时置位，让 pump 的 poll 循环尽快退出。
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    closed: bool = false,
+    closed_ns: i96 = 0,
+    last_activity_ns: i96 = 0,
+    /// shell 最近一次被观测到的 cwd（绝对路径）。
+    cwd: [std.fs.max_path_bytes]u8 = undefined,
+    cwd_len: usize = 0,
+    cwd_valid: bool = false,
+
+    fn now(self: *Session) i96 {
+        return Io.Clock.awake.now(self.io).nanoseconds;
+    }
+
+    fn appendLocked(self: *Session, data: []const u8) void {
+        self.total += data.len;
+
+        // 空闲会话只占 64 KiB；输出多了再翻倍到 512 KiB，避免一开始就全量常驻。
+        const needed = self.len + data.len;
+        if (needed > self.buf.len and self.buf.len < self.buf_max) {
+            var want = self.buf.len;
+            while (want < needed and want < self.buf_max) want *= 2;
+            if (want > self.buf_max) want = self.buf_max;
+            if (want > self.buf.len) _ = self.growLocked(want);
+        }
+
+        if (data.len >= self.buf.len) {
+            // 单次输出比整个缓冲还大，只保留最后 buf.len 字节。
+            const tail = data[data.len - self.buf.len ..];
+            @memcpy(self.buf, tail);
+            self.start = 0;
+            self.len = self.buf.len;
+            self.start_abs = self.total - self.buf.len;
+            return;
+        }
+
+        const overflow = if (self.len + data.len > self.buf.len)
+            self.len + data.len - self.buf.len
+        else
+            0;
+        if (overflow > 0) {
+            self.start = (self.start + overflow) % self.buf.len;
+            self.len -= overflow;
+            self.start_abs += overflow;
+        }
+
+        const write_at = (self.start + self.len) % self.buf.len;
+        const first = @min(data.len, self.buf.len - write_at);
+        @memcpy(self.buf[write_at..][0..first], data[0..first]);
+        if (first < data.len) {
+            @memcpy(self.buf[0 .. data.len - first], data[first..]);
+        }
+        self.len += data.len;
+    }
+
+    /// 扩容并把环形内容按顺序搬成线性布局（start = 0）。失败时保持原缓冲。
+    fn growLocked(self: *Session, want: usize) bool {
+        const gpa = self.gpa;
+        const new_buf = gpa.alloc(u8, want) catch return false;
+        const first = @min(self.len, self.buf.len - self.start);
+        @memcpy(new_buf[0..first], self.buf[self.start..][0..first]);
+        if (self.len > first) @memcpy(new_buf[first..self.len], self.buf[0 .. self.len - first]);
+        gpa.free(self.buf);
+        self.buf = new_buf;
+        self.start = 0;
+        return true;
+    }
+
+    /// 发送环形缓冲的一段；数据可能在物理上分成两段。
+    pub fn sendRing(self: *Session, att: *Attachment, index: usize, count: usize) !void {
+        if (count == 0) return;
+        const begin = (self.start + index) % self.buf.len;
+        const first = @min(count, self.buf.len - begin);
+        try att.sendRaw(self.buf[begin..][0..first], .binary);
+        if (first < count) {
+            try att.sendRaw(self.buf[0 .. count - first], .binary);
+        }
+    }
+};
+
+fn readProcCwd(io: Io, child: posix.pid_t, buf: []u8) ?usize {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/cwd", .{child}) catch return null;
+    return std.Io.Dir.readLinkAbsolute(io, path, buf) catch null;
+}
+
+/// 把 shell 的绝对 cwd 转成相对 `/` 的路径；文件面板固定以 `/` 为根。
+fn relativeCwd(abs_raw: []const u8) ?[]const u8 {
+    var abs = abs_raw;
+    while (abs.len > 1 and abs[abs.len - 1] == '/') abs = abs[0 .. abs.len - 1];
+
+    if (abs.len == 1 and abs[0] == '/') return "";
+    if (abs.len > 1 and abs[0] == '/') return abs[1..];
+    return null;
+}
+
+pub fn sendCwd(att: *Attachment, abs_raw: []const u8) !void {
+    const rel = relativeCwd(abs_raw) orelse return;
+    // JSON 会把每个控制字节转义成 6 个字符（`\u00XX`），按 6 倍预留，
+    // 否则合法的控制字符目录名会让序列化失败并误关整个终端连接。
+    var buf: [std.fs.max_path_bytes * 6 + 64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const Payload = struct {
+        t: []const u8 = "cwd",
+        path: []const u8,
+    };
+    std.json.Stringify.value(Payload{ .path = rel }, .{}, &w) catch return error.WriteFailed;
+    try att.sendText(w.buffered());
+}
+
+/// 读取 shell 的 /proc/<pid>/cwd，变了才发；force 用于客户端主动请求。
+pub fn refreshCwd(s: *Session, force: bool) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = readProcCwd(s.io, s.child, &buf) orelse return;
+    const abs = buf[0..n];
+    if (!std.unicode.utf8ValidateSlice(abs)) return;
+
+    s.mutex.lockUncancelable(s.io);
+    defer s.mutex.unlock(s.io);
+
+    const changed = !s.cwd_valid or !std.mem.eql(u8, s.cwd[0..s.cwd_len], abs);
+    if (changed) {
+        if (abs.len > s.cwd.len) return;
+        @memcpy(s.cwd[0..abs.len], abs);
+        s.cwd_len = abs.len;
+        s.cwd_valid = true;
+    }
+    if (!changed and !force) return;
+
+    const att = s.attachment orelse return;
+    if (!att.alive.load(.acquire)) return;
+    sendCwd(att, abs) catch {
+        att.alive.store(false, .release);
+        att.stream.shutdown(s.io, .both) catch {};
+    };
+}
+
+pub fn pump(s: *Session) void {
+    var read_buf: [8192]u8 = undefined;
+    var fds = [_]posix.pollfd{.{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 }};
+    // 500ms 一跳保证 stop 时的响应；cwd 每两跳查一次，空闲 /proc 读取减半。
+    var idle_ticks: u8 = 0;
+    var last_cwd_ns: i96 = 0;
+    while (!s.stopping.load(.acquire)) {
+        fds[0].revents = 0;
+        const ready = posix.poll(&fds, 500) catch break;
+        if (ready == 0) {
+            idle_ticks +%= 1;
+            if (idle_ticks % 2 == 1) refreshCwd(s, false);
+            continue;
+        }
+        idle_ticks = 0;
+        if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) == 0) continue;
+        const n = posix.read(s.master, &read_buf) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => break,
+        };
+        if (n == 0) break;
+
+        const io = s.io;
+        s.mutex.lockUncancelable(io);
+        s.appendLocked(read_buf[0..n]);
+        // 只有还挂着前端时才用输出刷新活动时间：断线后后台程序继续输出
+        // 也不应该让会话永远不过期。
+        if (s.attachment != null) s.last_activity_ns = s.now();
+        if (s.attachment) |att| {
+            if (att.alive.load(.acquire)) {
+                att.sendRaw(read_buf[0..n], .binary) catch {
+                    att.alive.store(false, .release);
+                    att.stream.shutdown(io, .both) catch {};
+                };
+            }
+        }
+        s.mutex.unlock(io);
+
+        // `cd` 的提示符就是最后一块输出，没必要等下一次 500ms 空闲心跳才发现 cwd
+        // 变了。输出后最多每 100ms 查一次，持续刷屏时每秒也只多读 10 次 /proc。
+        const now_ns = Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns - last_cwd_ns >= 100 * std.time.ns_per_ms) {
+            last_cwd_ns = now_ns;
+            refreshCwd(s, false);
+        }
+    }
+
+    const io = s.io;
+    s.mutex.lockUncancelable(io);
+    s.closed = true;
+    s.closed_ns = s.now();
+    if (!s.stopping.load(.acquire)) {
+        if (s.attachment) |att| {
+            if (att.alive.load(.acquire)) {
+                att.sendText("{\"t\":\"exit\"}") catch {};
+                att.sendRaw("", .connection_close) catch {};
+                att.stream.shutdown(io, .both) catch {};
+            }
+        }
+    }
+    s.mutex.unlock(io);
+}
+
+test "cwd relative to /" {
+    try std.testing.expectEqualStrings("srv/work", relativeCwd("/srv/work").?);
+    try std.testing.expectEqualStrings("srv/work", relativeCwd("/srv/work/").?);
+    try std.testing.expectEqualStrings("", relativeCwd("/").?);
+    try std.testing.expect(relativeCwd("srv/work") == null);
+}
+
+test "ring buffer replay offsets" {
+    // 不启动真实 PTY：手工构造一个 Session 测环形逻辑。
+    var buf: [16]u8 = undefined;
+    var s: Session = .{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .id = @splat(0),
+        .master = -1,
+        .child = -1,
+        .buf = &buf,
+    };
+    s.appendLocked("abcdefghij");
+    try std.testing.expectEqual(@as(usize, 10), s.len);
+    try std.testing.expectEqual(@as(u64, 0), s.start_abs);
+    s.appendLocked("klmnopqrst");
+    // 16 字节容量，保留最后 16 字节。
+    try std.testing.expectEqual(@as(usize, 16), s.len);
+    try std.testing.expectEqual(@as(u64, 4), s.start_abs);
+    try std.testing.expectEqual(@as(u64, 20), s.total);
+}
+
+test "ring buffer keeps the newest bytes for arbitrary appends" {
+    var storage: [37]u8 = undefined;
+    var s: Session = .{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .id = @splat(0),
+        .master = -1,
+        .child = -1,
+        .buf = &storage,
+    };
+
+    var reference: std.ArrayList(u8) = .empty;
+    defer reference.deinit(std.testing.allocator);
+
+    var seed: u64 = 0x9e3779b97f4a7c15;
+    var step: usize = 0;
+    while (step < 300) : (step += 1) {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const len = 1 + @as(usize, @intCast((seed >> 40) % 60));
+        var tmp: [64]u8 = undefined;
+        for (tmp[0..len]) |*b| {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407;
+            b.* = @truncate(seed >> 33);
+        }
+
+        s.appendLocked(tmp[0..len]);
+        try reference.appendSlice(std.testing.allocator, tmp[0..len]);
+
+        const keep = @min(reference.items.len, storage.len);
+        try std.testing.expectEqual(keep, s.len);
+        try std.testing.expectEqual(reference.items.len, s.total);
+        try std.testing.expectEqual(reference.items.len - keep, s.start_abs);
+
+        var got: [storage.len]u8 = undefined;
+        for (0..s.len) |i| got[i] = s.buf[(s.start + i) % s.buf.len];
+        try std.testing.expectEqualSlices(
+            u8,
+            reference.items[reference.items.len - keep ..],
+            got[0..s.len],
+        );
+    }
+}
+
+test "ring buffer grows on demand up to its cap" {
+    var s: Session = .{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .id = @splat(0),
+        .master = -1,
+        .child = -1,
+        .buf = try std.testing.allocator.alloc(u8, 4),
+        .buf_max = 16,
+    };
+    defer std.testing.allocator.free(s.buf);
+
+    s.appendLocked("ab");
+    try std.testing.expectEqual(@as(usize, 4), s.buf.len);
+    s.appendLocked("cdef");
+    try std.testing.expectEqual(@as(usize, 8), s.buf.len);
+    s.appendLocked("ghijklmn");
+    try std.testing.expectEqual(@as(usize, 16), s.buf.len);
+    try std.testing.expectEqual(@as(u64, 14), s.total);
+    try std.testing.expectEqual(@as(usize, 14), s.len);
+    try std.testing.expectEqual(@as(u64, 0), s.start_abs);
+
+    var got: [16]u8 = undefined;
+    for (0..s.len) |i| got[i] = s.buf[(s.start + i) % s.buf.len];
+    try std.testing.expectEqualStrings("abcdefghijklmn", got[0..s.len]);
+
+    s.appendLocked("op");
+    s.appendLocked("qr");
+    try std.testing.expectEqual(@as(usize, 16), s.buf.len);
+    try std.testing.expectEqual(@as(u64, 2), s.start_abs);
+    for (0..s.len) |i| got[i] = s.buf[(s.start + i) % s.buf.len];
+    try std.testing.expectEqualStrings("cdefghijklmnopqr", got[0..s.len]);
+}
+
+test "session id parsing rejects junk" {
+    try std.testing.expect(parseSessionId("0123456789abcdef0123456789abcdef") != null);
+    try std.testing.expect(parseSessionId(null) == null);
+    try std.testing.expect(parseSessionId("0123456789abcdef") == null);
+    try std.testing.expect(parseSessionId("0123456789abcdef0123456789abcdeg") == null);
+    try std.testing.expectEqual(@as(u64, 123), parseOffset("123"));
+    try std.testing.expectEqual(@as(u64, 0), parseOffset("nope"));
+    try std.testing.expectEqual(@as(u64, 0), parseOffset(null));
+}
+
+fn testAttachment() Attachment {
+    return .{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .ws = undefined,
+        .stream = undefined,
+    };
+}
+
+test "output queue is bounded by frame count as well as bytes" {
+    var att = testAttachment();
+    defer att.deinitQueue();
+
+    var i: usize = 0;
+    while (i < Attachment.max_out_frames) : (i += 1) try att.sendRaw("", .pong);
+    try std.testing.expectError(error.QueueFull, att.sendRaw("", .pong));
+    try std.testing.expectEqual(@as(usize, 0), att.out_bytes);
+    try std.testing.expectEqual(Attachment.max_out_frames, att.out_queue.items.len);
+}
+
+test "cwd control bytes fit the escaped json buffer" {
+    var att = testAttachment();
+    defer att.deinitQueue();
+
+    var path: [2001]u8 = undefined;
+    path[0] = '/';
+    @memset(path[1..], 1);
+    try sendCwd(&att, &path);
+    try std.testing.expectEqual(@as(usize, 1), att.out_queue.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, att.out_queue.items[0].data, "\\u0001") != null);
+}

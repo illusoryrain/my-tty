@@ -1,13 +1,13 @@
 const std = @import("std");
+const http_request = @import("../http_request.zig");
 const http = std.http;
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const auth = @import("../auth.zig");
 const config = @import("../config.zig");
-const session = @import("../session.zig");
-const util = @import("../util.zig");
+const session = @import("../session_manager.zig");
 const peer_mod = @import("peer.zig");
-const respond = @import("respond.zig");
+const respond = @import("reply.zig");
 
 const LoginRequest = struct {
     password: []const u8 = "",
@@ -38,7 +38,7 @@ pub fn handleLogin(
     const body = reader.allocRemaining(gpa, .limited(4096)) catch
         return respond.respondClose(request, "{\"error\":\"bad_body\"}\n", .bad_request);
     defer gpa.free(body);
-    if (!util.bodyComplete(request))
+    if (!http_request.bodyComplete(request))
         return respond.respondClose(request, "{\"error\":\"bad_body\"}\n", .bad_request);
 
     var parsed = std.json.parseFromSlice(LoginRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch
@@ -128,7 +128,7 @@ pub fn authorized(auth_state: *auth.Auth, request: *const http.Server.Request) b
 /// 会一直留到 30 秒过期，代理日志泄漏时仍可被复用。
 /// 返回绑定的登录会话 id；已建立的连接由 manager 定期复查这个 id。
 pub fn wsAuthorized(auth_state: *auth.Auth, request: *const http.Server.Request) ?[16]u8 {
-    if (util.queryParam(request.head.target, "ticket")) |ticket| {
+    if (http_request.queryParam(request.head.target, "ticket")) |ticket| {
         if (auth_state.consumeTicket(ticket)) |session_id| return session_id;
     }
     const cookie = auth.cookieFromRequest(request) orelse return null;

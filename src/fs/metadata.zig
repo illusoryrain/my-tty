@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const linux = std.os.linux;
 const posix = std.posix;
-const respond = @import("respond.zig");
+const respond = @import("api_response.zig");
 
 const Xattr = struct {
     name: [:0]const u8,

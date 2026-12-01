@@ -43,9 +43,10 @@ release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，避�
 参数自行构建。
 
 前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip（整体约 730 KiB → 218 KiB，字体本身已是压缩格式），并生成
-本进程唯一的 ETag。页面里对脚本、样式、字体的引用会带上内容哈希（`/app.js?v=…`），
+本进程唯一的 ETag。入口脚本、样式和字体的引用会带上内容哈希（`/app.js?v=…`），
 这类 URL 以 `immutable` 强缓存一年，打开页面不再逐个发 304 校验；内容一变 URL 就变。
-页面本身和不带版本号的 URL 仍用 `no-cache` + ETag 校验，命中回 304，重启后自动失效。
+前端 JS 是原生 ES module，模块之间按裸路径引用，仍然用 `no-cache` + ETag 校验。
+页面本身和不带版本号的 URL 也走 `no-cache` + ETag，命中回 304，重启后自动失效。
 大于 1 KiB 的 JSON API 响应同样按需 gzip（大目录列表、文本读取收益最大），
 客户端不支持时自动回退明文。
 
@@ -327,7 +328,7 @@ composed `insertText`，无条件清标记会让字符变成两个（`ls` → `l
 ```sh
 zig test src/tests.zig        # 配置、认证/会话、PTY 环境、协议、文件边界
 ./scripts/smoke.sh            # 真实进程：认证、文件/上传/归档、WS+PTY、优雅退出
-./scripts/browser_test.sh     # 浏览器回归（先 npm --prefix tests/browser ci 并装 chromium）
+./scripts/browser-test.sh     # 浏览器回归（先 npm --prefix tests/browser ci 并装 chromium）
 ./scripts/build-release.sh    # ReleaseSafe + strip，约 1.4 MiB
 ```
 

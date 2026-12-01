@@ -2,7 +2,7 @@ const std = @import("std");
 const http = std.http;
 const net = std.Io.net;
 const Io = std.Io;
-const conn = @import("conn.zig");
+const conn = @import("connection_pool.zig");
 
 const AuthLogSlot = struct {
     addr: u32 = 0,

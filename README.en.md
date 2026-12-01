@@ -46,11 +46,13 @@ target above if you need one.
 
 Frontend assets are embedded at compile time, pre-compressed to gzip at startup
 (about 730 KiB -> 218 KiB overall; the font is already compressed), and tagged with a per-process ETag.
-References to scripts, stylesheets, and the font inside the page carry a content
-hash (`/app.js?v=…`); those URLs are cached for a year as `immutable`, so opening
-the page no longer revalidates every file, and any content change changes the
-URL. The page itself and unversioned URLs still revalidate with `no-cache`, get
-a 304 on a hit, and automatically pick up new files after a restart. JSON API responses above 1 KiB are gzipped on demand as
+References to the entry script, stylesheets, and the font inside the page carry a
+content hash (`/app.js?v=…`); those URLs are cached for a year as `immutable`, so
+opening the page no longer revalidates every file, and any content change changes
+the URL. Frontend JS is native ES modules: modules import each other by bare path
+and revalidate with `no-cache` + ETag. The page itself and unversioned URLs also
+revalidate with `no-cache`, get a 304 on a hit, and automatically pick up new
+files after a restart. JSON API responses above 1 KiB are gzipped on demand as
 well (big directory listings and text file reads benefit most) and fall back to
 plain text when the client does not accept it.
 
@@ -395,7 +397,7 @@ created, keeping TUI borders and blocks continuous.
 ```sh
 zig test src/tests.zig        # config, auth/sessions, PTY env, protocol, file paths
 ./scripts/smoke.sh            # real process: auth, files/upload/archive, WS+PTY, graceful shutdown
-./scripts/browser_test.sh     # browser regression (npm --prefix tests/browser ci + chromium first)
+./scripts/browser-test.sh     # browser regression (npm --prefix tests/browser ci + chromium first)
 ./scripts/build-release.sh    # ReleaseSafe + strip, ~1.4 MiB
 ```
 

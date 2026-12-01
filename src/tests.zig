@@ -11,8 +11,11 @@ const std = @import("std");
 test {
     _ = @import("config.zig");
     _ = @import("pty.zig");
-    _ = @import("session.zig");
-    _ = @import("util.zig");
+    _ = @import("session_manager.zig");
+    _ = @import("session_state.zig");
+    _ = @import("http_request.zig");
+    _ = @import("compression.zig");
+    _ = @import("content_hash.zig");
     _ = @import("auth.zig");
     _ = @import("fs/api.zig");
     _ = @import("fs/paths.zig");

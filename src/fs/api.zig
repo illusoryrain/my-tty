@@ -1,18 +1,18 @@
 const std = @import("std");
+const http_request = @import("../http_request.zig");
 const http = std.http;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const util = @import("../util.zig");
-const respond = @import("respond.zig");
+const respond = @import("api_response.zig");
 const list = @import("list.zig");
 const read = @import("read.zig");
 const write = @import("write.zig");
-const ops = @import("ops.zig");
+const ops = @import("file_operations.zig");
 const upload = @import("upload.zig");
 const archive = @import("archive.zig");
 const download = @import("download.zig");
 const paths = @import("paths.zig");
-const query = @import("query.zig");
+const query = @import("query_param.zig");
 
 pub fn handle(io: Io, gpa: Allocator, request: *http.Server.Request) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -28,7 +28,7 @@ pub fn handle(io: Io, gpa: Allocator, request: *http.Server.Request) !void {
 
 fn handleRequest(io: Io, gpa: Allocator, arena: Allocator, request: *http.Server.Request) !void {
     const target = request.head.target;
-    const path = util.pathOnly(target);
+    const path = http_request.pathOnly(target);
 
     if (std.mem.eql(u8, path, "/api/fs/list")) {
         if (request.head.method != .GET) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");

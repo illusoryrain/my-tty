@@ -15,7 +15,8 @@ pub const max_sessions = 256;
 
 pub const Auth = struct {
     io: Io,
-    password: []const u8,
+    /// 只保留密码的 SHA-256，启动后不再持有明文。
+    password_hash: [32]u8,
     ttl_days: u32,
     idle_hours: u32,
     /// 上一次命中的槽位；单用户/单浏览器时把常见的查找变成一次比较。
@@ -49,9 +50,11 @@ pub const Auth = struct {
     };
 
     pub fn init(io: Io, password: []const u8, ttl_days: u32, idle_hours: u32) Auth {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(password, &hash, .{});
         return .{
             .io = io,
-            .password = password,
+            .password_hash = hash,
             .ttl_days = ttl_days,
             .idle_hours = idle_hours,
         };
@@ -71,18 +74,12 @@ pub const Auth = struct {
         return Io.Clock.awake.now(self.io).nanoseconds;
     }
 
-    /// 先做定长哈希再比较，避免长度不同时提前返回泄露密码长度。
-    fn passwordMatches(candidate: []const u8, expected: []const u8) bool {
-        var a: [32]u8 = undefined;
-        var b: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(candidate, &a, .{});
-        std.crypto.hash.sha2.Sha256.hash(expected, &b, .{});
-        return std.crypto.timing_safe.eql([32]u8, a, b);
-    }
-
     /// 密码正确时分配一个会话；返回 Cookie 值与绝对过期时间（Unix 秒）。
     pub fn login(self: *Auth, candidate: []const u8) ?Login {
-        if (!passwordMatches(candidate, self.password)) return null;
+        // 先做定长哈希再比较，避免长度不同时提前返回泄露密码长度。
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(candidate, &digest, .{});
+        if (!std.crypto.timing_safe.eql([32]u8, digest, self.password_hash)) return null;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

@@ -105,16 +105,7 @@ pub fn resolveWriteTarget(io: Io, alloc: Allocator, rel: []const u8) PathError![
 }
 pub fn resolveLeaf(io: Io, alloc: Allocator, rel: []const u8) PathError![]const u8 {
     if (rel.len == 0) return error.InvalidPath;
-    const slash = std.mem.lastIndexOfScalar(u8, rel, '/') orelse {
-        const parent = try resolveExisting(io, alloc, "");
-        return joinAbs(alloc, parent, rel);
-    };
-    const parent_rel = rel[0..slash];
-    const base = rel[slash + 1 ..];
-    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, ".."))
-        return error.InvalidPath;
-    const parent = try resolveExisting(io, alloc, parent_rel);
-    return joinAbs(alloc, parent, base);
+    return resolveNew(io, alloc, rel);
 }
 test "normalized rejects traversal and absolute paths" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

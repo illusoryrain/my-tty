@@ -46,7 +46,7 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
       - name: browser
-        run: ./scripts/browser_test.sh
+        run: ./scripts/browser-test.sh
 
   build:
     needs: test

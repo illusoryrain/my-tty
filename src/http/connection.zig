@@ -1,20 +1,19 @@
 const std = @import("std");
+const http_request = @import("../http_request.zig");
 const http = std.http;
 const net = std.Io.net;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const posix = std.posix;
 const auth = @import("../auth.zig");
 const config = @import("../config.zig");
-const session = @import("../session.zig");
+const session = @import("../session_manager.zig");
 const websocket = @import("../term/websocket.zig");
-const ids = @import("../term/ids.zig");
-const util = @import("../util.zig");
-const conn = @import("conn.zig");
+const ids = @import("../term/protocol_ids.zig");
+const conn = @import("connection_pool.zig");
 const peer_mod = @import("peer.zig");
-const respond = @import("respond.zig");
+const respond = @import("reply.zig");
 const auth_routes = @import("auth_routes.zig");
-const route = @import("route.zig");
+const route = @import("router.zig");
 
 pub fn main(
     io: Io,
@@ -64,8 +63,8 @@ pub fn main(
                     return;
                 };
                 // 终端可能空闲很久；上面已经 disarm，不再参与 HTTP 空闲清理。
-                const sid = ids.parseSessionId(util.queryParam(request.head.target, "session"));
-                const resume_offset = ids.parseOffset(util.queryParam(request.head.target, "offset"));
+                const sid = ids.parseSessionId(http_request.queryParam(request.head.target, "session"));
+                const resume_offset = ids.parseOffset(http_request.queryParam(request.head.target, "offset"));
                 var ws = request.respondWebSocket(.{ .key = key }) catch return;
                 var peer_buf: [64]u8 = undefined;
                 const peer_name = peer_mod.peerText(&peer_buf, peer_addr);

@@ -60,8 +60,9 @@ curl -fsSI "$BASE/" | grep -ci 'x-content-type-options: nosniff' >/dev/null
 pass headers
 
 echo "== gzip and cache =="
-cmp <(curl -fsS "$BASE/app.js") <(curl -fsS --compressed "$BASE/app.js")
-curl -fsSI -H 'Accept-Encoding: gzip' "$BASE/app.js" | grep -qi '^content-encoding: gzip'
+# /app.js 只是模块入口，体积太小不值得 gzip；压缩与解压用样式表验证。
+cmp <(curl -fsS "$BASE/style.css") <(curl -fsS --compressed "$BASE/style.css")
+curl -fsSI -H 'Accept-Encoding: gzip' "$BASE/style.css" | grep -qi '^content-encoding: gzip'
 ETAG=$(curl -fsSI "$BASE/app.js" | tr -d '\r' | awk 'tolower($1)=="etag:" {print $2}')
 [ -n "$ETAG" ]
 [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: $ETAG" "$BASE/app.js")" = "304" ]
@@ -308,15 +309,15 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" \
 pass "cross-origin websocket rejected"
 
 echo "== websocket + pty =="
-node scripts/ws_test.mjs "$BASE" "$PASSWORD" "MYTTY_RESULT_OK" "Linux" "/dev/pts/"
+node scripts/websocket-test.mjs "$BASE" "$PASSWORD" "MYTTY_RESULT_OK" "Linux" "/dev/pts/"
 pass "websocket + pty"
 
 echo "== session resume =="
-node scripts/session_test.mjs "$BASE" "$PASSWORD"
+node scripts/session-test.mjs "$BASE" "$PASSWORD"
 pass "session resume"
 
 echo "== http body boundaries =="
-node scripts/http_guard_test.mjs "$BASE" "$PASSWORD"
+node scripts/http-guard-test.mjs "$BASE" "$PASSWORD"
 pass "http body boundaries"
 
 echo "== logout =="
