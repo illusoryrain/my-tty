@@ -54,8 +54,6 @@
   document.getElementById("find-close").addEventListener("click", closeFind);
 
   interruptBtn.addEventListener("click", () => sendKey("ctrlc"));
-  themeBtn.addEventListener("click", () => setTheme(theme === "light" ? "dark" : "light"));
-  setTheme(theme, false);
   fontDecBtn.addEventListener("click", () => setFontSize(fontsize - 1));
   fontIncBtn.addEventListener("click", () => setFontSize(fontsize + 1));
 

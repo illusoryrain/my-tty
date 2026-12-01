@@ -10,6 +10,7 @@
 pub const index_html = @embedFile("index.html");
 pub const app_js =
     @embedFile("js/00-core.js") ++
+    @embedFile("js/05-theme.js") ++
     @embedFile("js/10-tabs.js") ++
     @embedFile("js/20-terminal.js") ++
     @embedFile("js/30-files.js") ++

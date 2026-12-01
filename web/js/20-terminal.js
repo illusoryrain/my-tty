@@ -28,8 +28,8 @@
       scrollback: 5000,
       allowProposedApi: false,
       macOptionIsMeta: true,
-      minimumContrastRatio: theme === "light" ? 4.5 : 1,
-      theme: terminalTheme,
+      minimumContrastRatio: currentMinContrast(),
+      theme: currentTerminalTheme(),
     });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
