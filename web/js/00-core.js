@@ -76,111 +76,53 @@
     },
   };
 
-  // 256 色输出不能继续用 xterm 的固定高饱和色，否则同一个“绿色”在
-  // 16 色和 256 色下会变成两种颜色。按主题降低饱和度生成 240 个扩展色。
-  function rgbToHsl(r, g, b) {
-    r /= 255;
-    g /= 255;
-    b /= 255;
-    const max = Math.max(r, g, b);
-    const min = Math.min(r, g, b);
-    const l = (max + min) / 2;
-    if (max === min) return [0, 0, l];
-    const d = max - min;
-    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-    let h;
-    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
-    else if (max === g) h = (b - r) / d + 2;
-    else h = (r - g) / d + 4;
-    return [h / 6, s, l];
-  }
-
-  function hslToHex(h, s, l) {
-    const hue = (p, q, t) => {
-      if (t < 0) t += 1;
-      if (t > 1) t -= 1;
-      if (t < 1 / 6) return p + (q - p) * 6 * t;
-      if (t < 1 / 2) return q;
-      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
-      return p;
-    };
-    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-    const p = 2 * l - q;
-    const channels = [hue(p, q, h + 1 / 3), hue(p, q, h), hue(p, q, h - 1 / 3)];
-    return "#" + channels.map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
-  }
-
-  function mutedColor(r, g, b, saturation, maxLightness) {
-    const [h, s, l] = rgbToHsl(r, g, b);
-    return hslToHex(h, s * saturation, maxLightness === undefined ? l : Math.min(l, maxLightness));
-  }
-
-  function buildExtendedAnsi(saturation, maxLightness) {
-    const levels = [0, 95, 135, 175, 215, 255];
-    const out = [];
-    for (const r of levels) {
-      for (const g of levels) {
-        for (const b of levels) out.push(mutedColor(r, g, b, saturation, maxLightness));
-      }
-    }
-    for (let i = 0; i < 24; i++) {
-      const v = 8 + i * 10;
-      out.push(mutedColor(v, v, v, saturation, maxLightness));
-    }
-    return out;
-  }
-
   // 浅色是默认主题；只有明确选过深色才记住深色。
   const terminalThemes = {
     light: {
       background: "#fbfaf8",
       foreground: "#33373c",
-      cursor: "#5b7185",
+      cursor: "#0969da",
       cursorAccent: "#fbfaf8",
       selectionBackground: "#dbe4eb",
-      black: "#2b2f34",
-      red: "#9a5a5a",
-      green: "#587552",
-      yellow: "#7a643b",
-      blue: "#526b82",
-      magenta: "#755a75",
-      cyan: "#4f7373",
-      // 浅色终端里 white/brightWhite 必须压暗：TUI 常用白色前景和
-      // bright 系列做语法/状态高亮，保留浅色会直接在浅底上消失。
-      white: "#7a8087",
-      brightBlack: "#666b72",
-      brightRed: "#8f4f4f",
-      brightGreen: "#4f6b4a",
-      brightYellow: "#6f5b35",
-      brightBlue: "#4a627a",
-      brightMagenta: "#6a4f6a",
-      brightCyan: "#446666",
-      brightWhite: "#555a60",
-      extendedAnsi: buildExtendedAnsi(0.42, 0.58),
+      black: "#24292f",
+      red: "#cf222e",
+      green: "#116329",
+      yellow: "#4d2d00",
+      blue: "#0969da",
+      magenta: "#8250df",
+      cyan: "#1b7c83",
+      white: "#6e7781",
+      brightBlack: "#57606a",
+      brightRed: "#a40e26",
+      brightGreen: "#1a7f37",
+      brightYellow: "#633c01",
+      brightBlue: "#218bff",
+      brightMagenta: "#a475f9",
+      brightCyan: "#3192aa",
+      brightWhite: "#8c959f",
     },
     dark: {
       background: "#101319",
       foreground: "#c8cdd8",
-      cursor: "#8ea3c0",
+      cursor: "#58a6ff",
       cursorAccent: "#101319",
       selectionBackground: "#2b3444",
-      black: "#1b1f27",
-      red: "#c47a7a",
-      green: "#86ad72",
-      yellow: "#c2aa76",
-      blue: "#7e9bc4",
-      magenta: "#b08bb0",
-      cyan: "#7fb0b0",
-      white: "#c2c7d1",
-      brightBlack: "#5c6472",
-      brightRed: "#d99a9a",
-      brightGreen: "#9ec48a",
-      brightYellow: "#d6bf8a",
-      brightBlue: "#98b4d9",
-      brightMagenta: "#c9a3c9",
-      brightCyan: "#97c7c7",
-      brightWhite: "#e0e4ec",
-      extendedAnsi: buildExtendedAnsi(0.45),
+      black: "#484f58",
+      red: "#ff7b72",
+      green: "#3fb950",
+      yellow: "#d29922",
+      blue: "#58a6ff",
+      magenta: "#bc8cff",
+      cyan: "#39c5cf",
+      white: "#b1bac4",
+      brightBlack: "#6e7681",
+      brightRed: "#ffa198",
+      brightGreen: "#56d364",
+      brightYellow: "#e3b341",
+      brightBlue: "#79c0ff",
+      brightMagenta: "#d2a8ff",
+      brightCyan: "#56d4dd",
+      brightWhite: "#f0f6fc",
     },
   };
   let theme = store.get("myttty.theme") === "dark" ? "dark" : "light";
