@@ -78,6 +78,10 @@ export function connectPane(pane) {
       if (msg.session && msg.session !== pane.sessionId) {
         const replaced = !!pane.sessionId;
         pane.sessionId = msg.session;
+        // 新会话意味着旧 PTY 已经没了。TUI 应用可能把终端留在备用屏幕
+        // （或残留滚动区域），新 shell 的提示符只写在顶部，底部会空一块。
+        // 这里直接重置终端状态，让新会话从正常的全屏缓冲开始。
+        pane.term.reset();
         saveSessions();
         if (replaced) setPaneStatus(pane, "已连接 · 原会话已失效", "pending");
       }
