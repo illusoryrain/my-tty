@@ -78,8 +78,6 @@ export function createPane(initialSession = "", tab = activeTab) {
     allowProposedApi: false,
     macOptionIsMeta: true,
     minimumContrastRatio: currentMinContrast(),
-    // xterm 的滚动条宽度（它也用于 overview ruler）。窄一点，和 app 其它滚动条一致。
-    overviewRuler: { width: 6 },
     theme: currentTerminalTheme(),
   });
   const search = new SearchAddon.SearchAddon();

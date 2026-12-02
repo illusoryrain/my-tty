@@ -173,6 +173,12 @@
   height: 0;
 }
 
+/* xterm 的滚动条宽度写死为 14px；这里统一改成 6px（slider 的 inline width 也一起改）。 */
+.pane-term .xterm-scrollable-element > .scrollbar.vertical,
+.pane-term .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  width: 6px !important;
+}
+
 .pane-term .xterm {
   background-color: var(--term-bg);
 }

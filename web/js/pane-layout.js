@@ -40,8 +40,13 @@ export function fitPane(pane) {
   positionPaneBar(pane);
 }
 
+const SCROLLBAR_WIDTH = 14;
+
 /// 终端只能按整格取行列。把取整后剩下的像素并进 pane 自身的 padding，
 /// 左右、上下各分一半，四条边就一样宽；不要把它们全留在右/下。
+///
+/// 右侧留出滚动条的宽度，滚动条不会盖住最后一列；左侧留同样宽，四边仍然
+/// 对称。普通缓冲区和 alternate 缓冲区用同一套尺寸，进出全屏 TUI 不跳动。
 function fitTerminal(pane) {
   const { term, termEl } = pane;
   const cell = term._core._renderService.dimensions.css.cell;
@@ -53,17 +58,19 @@ function fitTerminal(pane) {
   const width = termEl.clientWidth - 2 * padX;
   const height = termEl.clientHeight - 2 * padY;
 
-  const cols = Math.max(2, Math.floor(width / cell.width));
+  const bar = term.element && term.element.querySelector(".scrollbar.vertical");
+  const lane = bar ? bar.offsetWidth : SCROLLBAR_WIDTH;
+  const cols = Math.max(2, Math.floor((width - 2 * lane) / cell.width));
   const rows = Math.max(1, Math.floor(height / cell.height));
   if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);
 
-  const spareX = Math.max(0, width - cols * cell.width);
+  const spareX = Math.max(0, width - 2 * lane - cols * cell.width);
   const spareY = Math.max(0, height - rows * cell.height);
   termEl.style.padding =
     `${padY + Math.floor(spareY / 2)}px ` +
     `${padX + Math.ceil(spareX / 2)}px ` +
     `${padY + Math.ceil(spareY / 2)}px ` +
-    `${padX + Math.floor(spareX / 2)}px`;
+    `${padX + lane + Math.floor(spareX / 2)}px`;
 }
 
 const splitters = { v: null, h: null };
