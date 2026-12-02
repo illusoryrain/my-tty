@@ -6,22 +6,21 @@ import { currentDir, refreshFiles, revealTreeDir } from "./file-browser.js";
 // 下载、归档与上传进度。
 export let uploader = null; // { xhr, url, cancelled }
 
-export function downloadFile(path, name) {
+function download(url, name) {
   const a = document.createElement("a");
-  a.href = `/api/fs/download?path=${encodeURIComponent(path)}`;
+  a.href = url;
   a.download = name;
   document.body.appendChild(a);
   a.click();
   a.remove();
 }
 
+export function downloadFile(path, name) {
+  download(`/api/fs/download?path=${encodeURIComponent(path)}`, name);
+}
+
 export function downloadArchive(path, name) {
-  const a = document.createElement("a");
-  a.href = `/api/fs/archive?path=${encodeURIComponent(path)}`;
-  a.download = `${name}.tar`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  download(`/api/fs/archive?path=${encodeURIComponent(path)}`, `${name}.tar`);
 }
 
 const upload_limit = 64 * 1024 * 1024;

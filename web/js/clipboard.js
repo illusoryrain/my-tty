@@ -1,16 +1,7 @@
-import { loginOverlay, promptOverlay } from "./app-state.js";
-import { activePane } from "./terminal-pane.js";
-
+/// 同步写剪贴板，返回是否真的写成功。不经过异步 Clipboard API，避免
+/// 写失败时选区已经被清掉。
 export function copyText(text) {
-  if (!text) return Promise.resolve();
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    return navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
-  }
-  legacyCopy(text);
-  return Promise.resolve();
-}
-
-function legacyCopy(text) {
+  if (!text) return false;
   const previous = document.activeElement;
   const ta = document.createElement("textarea");
   ta.value = text;
@@ -19,28 +10,11 @@ function legacyCopy(text) {
   ta.style.opacity = "0";
   document.body.appendChild(ta);
   ta.select();
+  let ok = false;
   try {
-    document.execCommand("copy");
+    ok = document.execCommand("copy");
   } catch (_) {}
   ta.remove();
   if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+  return ok;
 }
-
-// Windows 剪贴板历史（Win+V）关闭面板后，paste 事件有时落在 body，
-// 而不是 xterm 的 textarea；xterm 只监听自己的元素，会完全收不到。
-// 这不是普通 Ctrl+V 的路径（那条仍由 xterm 处理），只在目标不是输入框/终端时兜底。
-document.addEventListener(
-  "paste",
-  (ev) => {
-    if (ev.defaultPrevented || !activePane) return;
-    if (!loginOverlay.hidden || !promptOverlay.hidden) return;
-    const target = ev.target;
-    if (target instanceof Element && target.closest(".xterm")) return;
-    if (target instanceof Element && target.closest("input, textarea, [contenteditable='true']")) return;
-    const text = ev.clipboardData && ev.clipboardData.getData("text/plain");
-    if (!text) return;
-    ev.preventDefault();
-    activePane.term.paste(text);
-  },
-  true
-);

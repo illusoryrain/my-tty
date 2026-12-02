@@ -134,31 +134,37 @@ fileList.addEventListener("drop", (ev) => {
   }
 });
 
-// 应用内文本输入弹窗；返回 null 表示取消。
-function askText(title, initial = "") {
+// 应用内弹窗：value 为 null 时是确认框，否则是文本输入框。
+// 文本输入返回输入值，取消返回 null；确认返回 true，取消返回 false。
+function showPrompt({ title, message = "", value = null, okLabel = "确定", danger = false }) {
   return new Promise((resolve) => {
     const previous = document.activeElement;
+    const isInput = value !== null;
+    const cancelValue = isInput ? null : false;
+
     promptTitle.textContent = title;
-    promptMessage.hidden = true;
-    promptInput.hidden = false;
-    promptOk.textContent = "确定";
-    promptOk.classList.remove("danger");
-    promptInput.value = initial;
+    promptMessage.textContent = message;
+    promptMessage.hidden = !message;
+    promptInput.hidden = !isInput;
+    promptOk.textContent = okLabel;
+    promptOk.classList.toggle("danger", danger);
+    promptInput.value = isInput ? value : "";
     promptError.textContent = "";
     promptOverlay.hidden = false;
-    promptInput.focus();
-    promptInput.select();
+    (isInput ? promptInput : promptOk).focus();
+    if (isInput) promptInput.select();
 
-    const finish = (value) => {
+    const finish = (result) => {
       promptOverlay.hidden = true;
       promptForm.removeEventListener("submit", onSubmit);
       promptForm.removeEventListener("keydown", onKey);
       promptCancel.removeEventListener("click", onCancel);
       if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-      resolve(value);
+      resolve(result);
     };
     const onSubmit = (event) => {
       event.preventDefault();
+      if (!isInput) return finish(true);
       if (!promptInput.value) {
         promptError.textContent = "名字不能为空";
         promptInput.focus();
@@ -166,12 +172,12 @@ function askText(title, initial = "") {
       }
       finish(promptInput.value);
     };
-    const onCancel = () => finish(null);
+    const onCancel = () => finish(cancelValue);
     const onKey = (event) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        finish(null);
+        finish(cancelValue);
       }
     };
 
@@ -181,50 +187,13 @@ function askText(title, initial = "") {
   });
 }
 
-// 应用内确认弹窗，替代原生 confirm()：风格一致，也不会被移动端/iframe 拦截。
-// 返回 true 表示确认。
+function askText(title, initial = "") {
+  return showPrompt({ title, value: initial });
+}
+
+// 替代原生 confirm()：风格一致，也不会被移动端/iframe 拦截。
 export function askConfirm(title, message, okLabel = "确定", danger = false) {
-  return new Promise((resolve) => {
-    const previous = document.activeElement;
-    promptTitle.textContent = title;
-    promptMessage.textContent = message;
-    promptMessage.hidden = !message;
-    promptInput.hidden = true;
-    promptError.textContent = "";
-    promptOk.textContent = okLabel;
-    promptOk.classList.toggle("danger", danger);
-    promptOverlay.hidden = false;
-    promptOk.focus();
-
-    const finish = (value) => {
-      promptOverlay.hidden = true;
-      promptInput.hidden = false;
-      promptMessage.hidden = true;
-      promptOk.textContent = "确定";
-      promptOk.classList.remove("danger");
-      promptForm.removeEventListener("submit", onSubmit);
-      promptForm.removeEventListener("keydown", onKey);
-      promptCancel.removeEventListener("click", onCancel);
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-      resolve(value);
-    };
-    const onSubmit = (event) => {
-      event.preventDefault();
-      finish(true);
-    };
-    const onCancel = () => finish(false);
-    const onKey = (event) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        finish(false);
-      }
-    };
-
-    promptForm.addEventListener("submit", onSubmit);
-    promptForm.addEventListener("keydown", onKey);
-    promptCancel.addEventListener("click", onCancel);
-  });
+  return showPrompt({ title, message, okLabel, danger });
 }
 
 export async function newFile() {

@@ -59,14 +59,15 @@ pub fn monotonicNs(io: Io) i96 {
     return Io.Clock.awake.now(io).nanoseconds;
 }
 
-fn addLocked(io: Io, fd: posix.fd_t) !void {
-    const ts = monotonicNs(io);
+fn slotLocked(io: Io, fd: posix.fd_t) !*ConnSlot {
     const gop = try conn_slots.getOrPut(conn_gpa, fd);
-    if (gop.found_existing) {
-        gop.value_ptr.last_ns = ts;
-    } else {
-        gop.value_ptr.* = .{ .last_ns = ts };
-    }
+    if (!gop.found_existing) gop.value_ptr.* = .{};
+    gop.value_ptr.last_ns = monotonicNs(io);
+    return gop.value_ptr;
+}
+
+fn addLocked(io: Io, fd: posix.fd_t) !void {
+    _ = try slotLocked(io, fd);
 }
 
 /// 登记一条已接受的连接。登记失败时调用方应关闭连接。
@@ -80,14 +81,8 @@ pub fn connAdd(io: Io, fd: posix.fd_t) !void {
 pub fn armIdle(io: Io, fd: posix.fd_t) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    const ts = monotonicNs(io);
-    const gop = conn_slots.getOrPut(conn_gpa, fd) catch return;
-    if (gop.found_existing) {
-        gop.value_ptr.waiting_head = true;
-        gop.value_ptr.last_ns = ts;
-    } else {
-        gop.value_ptr.* = .{ .waiting_head = true, .last_ns = ts };
-    }
+    const slot = slotLocked(io, fd) catch return;
+    slot.waiting_head = true;
 }
 
 /// 请求头已经收到：处理请求期间不再参与空闲清理。
@@ -102,14 +97,12 @@ pub fn connSetDeadline(io: Io, fd: posix.fd_t, seconds: i96) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
     if (conn_slots.getPtr(fd)) |s| {
-        s.deadline_ns = monotonicNs(io) + seconds * std.time.ns_per_s;
+        s.deadline_ns = if (seconds == 0) 0 else monotonicNs(io) + seconds * std.time.ns_per_s;
     }
 }
 
 pub fn connClearDeadline(io: Io, fd: posix.fd_t) void {
-    conn_mutex.lockUncancelable(io);
-    defer conn_mutex.unlock(io);
-    if (conn_slots.getPtr(fd)) |s| s.deadline_ns = 0;
+    connSetDeadline(io, fd, 0);
 }
 
 pub fn connRemove(io: Io, fd: posix.fd_t) void {

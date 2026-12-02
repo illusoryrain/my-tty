@@ -223,12 +223,16 @@ export function flushOutput(pane) {
 const HEARTBEAT_MS = 20000;
 const STALE_MS = 55000;
 
-export function sendPing(pane) {
+function sendControl(pane, msg) {
   const ws = pane.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   try {
-    ws.send(JSON.stringify({ t: "ping" }));
+    ws.send(JSON.stringify(msg));
   } catch (_) {}
+}
+
+export function sendPing(pane) {
+  sendControl(pane, { t: "ping" });
 }
 
 function startHeartbeat(pane) {
@@ -275,6 +279,15 @@ function scheduleReconnect(pane) {
 
 /// 网络恢复或页面回到前台时，正在退避等待的分屏立即重连，而不是等完
 /// 剩下的（最长 30 秒）退避时间。被接管/shell 已退出的分屏不自动重连。
+function resumePane(pane) {
+  pane.retryAttempt = 0;
+  if (pane.retryTimer) {
+    clearTimeout(pane.retryTimer);
+    pane.retryTimer = null;
+  }
+  connectPane(pane);
+}
+
 export function reconnectWaitingPanes() {
   if (!started) return;
   for (const tab of tabs) {
@@ -282,12 +295,7 @@ export function reconnectWaitingPanes() {
       if (pane.alive || !pane.retryable || !pane.el.isConnected) continue;
       const ws = pane.ws;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) continue;
-      if (pane.retryTimer) {
-        clearTimeout(pane.retryTimer);
-        pane.retryTimer = null;
-      }
-      pane.retryAttempt = 0;
-      connectPane(pane);
+      resumePane(pane);
     }
   }
 }
@@ -301,12 +309,7 @@ export function retryDeadPanes() {
       if (pane.alive || !pane.el.isConnected || !pane.authStopped) continue;
       pane.authStopped = false;
       pane.retryable = true;
-      pane.retryAttempt = 0;
-      if (pane.retryTimer) {
-        clearTimeout(pane.retryTimer);
-        pane.retryTimer = null;
-      }
-      connectPane(pane);
+      resumePane(pane);
     }
   }
 }

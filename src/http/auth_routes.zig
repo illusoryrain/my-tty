@@ -63,13 +63,7 @@ pub fn handleLogin(
     const json = std.fmt.bufPrint(&json_buf, "{{\"ok\":true,\"expires_at\":{d}}}", .{login.expires_at_s}) catch
         "{\"ok\":true}";
 
-    var headers: [8]http.Header = undefined;
-    const list = respond.buildHeaders(&headers, &.{
-        .{ .name = "content-type", .value = "application/json; charset=utf-8" },
-        .{ .name = "cache-control", .value = "no-store" },
-        .{ .name = "set-cookie", .value = cookie },
-    });
-    return request.respond(json, .{ .extra_headers = list });
+    return respondWithCookie(request, json, cookie);
 }
 
 pub fn handleLogout(
@@ -89,13 +83,17 @@ pub fn handleLogout(
     var cookie_buf: [256]u8 = undefined;
     const cookie = auth.setCookieValue(&cookie_buf, null, 0, auth.isSecureRequest(request, trust_forwarded));
 
+    return respondWithCookie(request, "{\"ok\":true}", cookie);
+}
+
+fn respondWithCookie(request: *http.Server.Request, body: []const u8, cookie: []const u8) !void {
     var headers: [8]http.Header = undefined;
     const list = respond.buildHeaders(&headers, &.{
         .{ .name = "content-type", .value = "application/json; charset=utf-8" },
         .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "set-cookie", .value = cookie },
     });
-    return request.respond("{\"ok\":true}", .{ .extra_headers = list });
+    return request.respond(body, .{ .extra_headers = list });
 }
 
 pub fn handleTicket(auth_state: *auth.Auth, request: *http.Server.Request) !void {

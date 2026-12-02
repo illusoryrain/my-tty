@@ -176,6 +176,3 @@ export function layout(tab = activeTab) {
   addPaneBtn.disabled = tab.panes.length >= MAX_PANES;
   updateSummary();
 }
-
-// xterm 的 attachCustomKeyEventHandler 返回 false 只是让 xterm 不再处理，
-// 不会阻止浏览器默认行为。Ctrl+Shift+C 在 Chrome/Edge 里是 DevTools 的

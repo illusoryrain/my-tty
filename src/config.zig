@@ -126,17 +126,12 @@ pub const Config = struct {
         if (env.get("MYTTY_PASSWORD")) |v| cfg.password = v;
         if (env.get("MYTTY_SESSION_TTL_DAYS")) |v| cfg.session_ttl_days = try parseCount(v);
         if (env.get("MYTTY_SESSION_IDLE_HOURS")) |v| cfg.session_idle_hours = try parseCount(v);
-        if (env.get("MYTTY_MAX_TCP_CONNECTIONS")) |v| {
+        // 新变量名优先，旧变量名只作兼容。
+        if (env.get("MYTTY_MAX_TCP_CONNECTIONS") orelse env.get("MYTTY_MAX_CONNECTIONS")) |v|
             cfg.max_tcp_connections = try parseCount(v);
-        } else if (env.get("MYTTY_MAX_CONNECTIONS")) |v| {
-            cfg.max_tcp_connections = try parseCount(v); // 兼容旧变量名
-        }
         if (env.get("MYTTY_PORT")) |v| cfg.port = try parsePort(v);
-        if (env.get("MYTTY_MAX_TERMINALS")) |v| {
+        if (env.get("MYTTY_MAX_TERMINALS") orelse env.get("MYTTY_MAX_SESSIONS")) |v|
             cfg.max_terminals = try parseCount(v);
-        } else if (env.get("MYTTY_MAX_SESSIONS")) |v| {
-            cfg.max_terminals = try parseCount(v); // 兼容旧变量名
-        }
         if (env.get("MYTTY_PTY_IDLE_MINUTES")) |v| cfg.pty_idle_minutes = try parseCount(v);
         if (env.get("MYTTY_SHELL")) |v| {
             cfg.shell = v;
@@ -164,16 +159,12 @@ pub const Config = struct {
                 cfg.session_ttl_days = try parseCount(v);
             } else if (optionValue(args, &i, "--session-idle-hours")) |v| {
                 cfg.session_idle_hours = try parseCount(v);
-            } else if (optionValue(args, &i, "--max-tcp-connections")) |v| {
+            } else if (optionValue(args, &i, "--max-tcp-connections") orelse optionValue(args, &i, "--max-connections")) |v| {
                 cfg.max_tcp_connections = try parseCount(v);
-            } else if (optionValue(args, &i, "--max-connections")) |v| {
-                cfg.max_tcp_connections = try parseCount(v); // 兼容旧参数名
             } else if (std.mem.eql(u8, arg, "--check-config")) {
                 // main 在启动前单独处理
-            } else if (optionValue(args, &i, "--max-terminals")) |v| {
+            } else if (optionValue(args, &i, "--max-terminals") orelse optionValue(args, &i, "--max-sessions")) |v| {
                 cfg.max_terminals = try parseCount(v);
-            } else if (optionValue(args, &i, "--max-sessions")) |v| {
-                cfg.max_terminals = try parseCount(v); // 兼容旧参数名
             } else if (optionValue(args, &i, "--pty-idle-minutes")) |v| {
                 cfg.pty_idle_minutes = try parseCount(v);
             } else {
@@ -235,16 +226,8 @@ fn loadConfigFile(
     if (file.password) |v| cfg.password = try alloc.dupe(u8, v);
     if (file.session_ttl_days) |v| cfg.session_ttl_days = v;
     if (file.session_idle_hours) |v| cfg.session_idle_hours = v;
-    if (file.max_tcp_connections) |v| {
-        cfg.max_tcp_connections = v;
-    } else if (file.max_connections) |v| {
-        cfg.max_tcp_connections = v; // 兼容旧字段名
-    }
-    if (file.max_terminals) |v| {
-        cfg.max_terminals = v;
-    } else if (file.max_sessions) |v| {
-        cfg.max_terminals = v; // 兼容旧字段名
-    }
+    if (file.max_tcp_connections orelse file.max_connections) |v| cfg.max_tcp_connections = v;
+    if (file.max_terminals orelse file.max_sessions) |v| cfg.max_terminals = v;
     if (file.pty_idle_minutes) |v| cfg.pty_idle_minutes = v;
     return file.shell != null;
 }

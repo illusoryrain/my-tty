@@ -530,30 +530,26 @@ function handleTermKey(event, pane) {
     return false;
   }
 
-  const explicitCopy =
-    (event.ctrlKey && event.shiftKey && event.code === "KeyC") ||
-    (event.ctrlKey && !event.shiftKey && event.code === "Insert");
-  if (explicitCopy) {
+  // 系统注入的快捷键可能没有 event.code，用 key/keyCode 兜底识别。
+  const key = event.key && event.key.toLowerCase();
+  const isC = event.code === "KeyC" || key === "c" || event.keyCode === 67;
+  const isInsert = event.code === "Insert" || key === "insert" || event.keyCode === 45;
+
+  // Ctrl+C / Ctrl+Insert / Ctrl+Shift+C 共用一个复制入口。
+  // Ctrl+C 无选区时交回 xterm，正常发送 SIGINT。
+  if (event.ctrlKey && !event.altKey && (isC || isInsert)) {
+    const explicit = isInsert || event.shiftKey;
+    const selection = pane.term.getSelection();
+    if (!explicit && !selection) return true;
     consumeKey(event);
-    copyText(pane.term.getSelection());
+    // 写成功才清选区；失败保留，下一次可以重试。
+    if (copyText(selection)) pane.term.clearSelection();
     return false;
   }
 
-  if (event.ctrlKey && !event.shiftKey && !event.altKey && event.code === "KeyC") {
-    const selection = pane.term.getSelection();
-    if (selection) {
-      consumeKey(event);
-      copyText(selection);
-      // 复制后清掉选区：这样下一次 Ctrl+C 就是中断，而不是重复复制。
-      pane.term.clearSelection();
-      return false;
-    }
-    // 没有选区：交回 xterm，正常发送 ^C。
-    return true;
-  }
-
-  if (event.ctrlKey && event.code === "KeyV") return false;
-  if (event.shiftKey && !event.ctrlKey && !event.altKey && event.code === "Insert") return false;
+  // 粘贴交回浏览器原生 paste；系统注入的 Ctrl+V 可能没有 code，也要识别。
+  if (event.ctrlKey && (event.code === "KeyV" || key === "v" || event.keyCode === 86)) return false;
+  if (event.shiftKey && !event.ctrlKey && !event.altKey && isInsert) return false;
 
   if (event.ctrlKey && event.shiftKey && event.code === "KeyF") {
     consumeKey(event);

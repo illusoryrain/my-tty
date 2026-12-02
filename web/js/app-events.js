@@ -193,12 +193,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-// Win+V 等系统面板关闭后，焦点可能落在 body；回到页面时把焦点还给当前终端，
-// 否则之后的 paste 没有 xterm 元素可接收。
+// Win+V 等系统面板关闭后焦点可能落在 body/按钮上。回到页面时，只要不是真实
+// 输入框或编辑器，就把焦点还给终端，让 Ctrl+V 由 xterm 的原生 paste 处理。
 window.addEventListener("focus", () => {
   if (!loginOverlay.hidden || !promptOverlay.hidden || !activePane) return;
   const el = document.activeElement;
-  if (!el || el === document.body || el === document.documentElement) activePane.term.focus();
+  if (el instanceof Element && el.closest("input, textarea, [contenteditable='true']")) return;
+  activePane.term.focus();
 });
 
 if (window.matchMedia && window.matchMedia("(max-width: 820px)").matches) {

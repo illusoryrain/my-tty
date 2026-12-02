@@ -532,6 +532,15 @@ pub const Manager = struct {
         return victim;
     }
 
+    /// 创建失败时按同一顺序回收：wake fd、缓冲区、会话、子进程、PTY。
+    fn abandonSpawn(self: *Manager, spawned: pty.Pty, s: ?*Session, buf: ?[]u8, wake_fd: posix.fd_t) void {
+        if (wake_fd >= 0) _ = linux.close(wake_fd);
+        if (buf) |b| self.gpa.free(b);
+        if (s) |session| self.gpa.destroy(session);
+        process.killChild(spawned.child);
+        _ = linux.close(spawned.master);
+    }
+
     fn createLocked(self: *Manager, auth_session: [16]u8) !*Session {
         const cap = self.cfg.max_terminals;
         if (cap != 0 and self.sessions.items.len >= cap) {
@@ -557,16 +566,11 @@ pub const Manager = struct {
         };
 
         const s = self.gpa.create(Session) catch {
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
-            process.killChild(spawned.child);
-            _ = linux.close(spawned.master);
+            self.abandonSpawn(spawned, null, null, wake_fd);
             return error.OutOfMemory;
         };
         const buf = self.gpa.alloc(u8, initial_ring_capacity) catch {
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
-            self.gpa.destroy(s);
-            process.killChild(spawned.child);
-            _ = linux.close(spawned.master);
+            self.abandonSpawn(spawned, s, null, wake_fd);
             return error.OutOfMemory;
         };
 
@@ -587,21 +591,13 @@ pub const Manager = struct {
         };
 
         self.sessions.append(self.gpa, s) catch |err| {
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
-            self.gpa.free(buf);
-            self.gpa.destroy(s);
-            process.killChild(spawned.child);
-            _ = linux.close(spawned.master);
+            self.abandonSpawn(spawned, s, buf, wake_fd);
             return err;
         };
 
         s.pump_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, pump, .{s}) catch |err| {
             _ = self.sessions.pop();
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
-            self.gpa.free(buf);
-            self.gpa.destroy(s);
-            process.killChild(spawned.child);
-            _ = linux.close(spawned.master);
+            self.abandonSpawn(spawned, s, buf, wake_fd);
             return err;
         };
 
