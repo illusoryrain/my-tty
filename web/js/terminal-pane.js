@@ -78,6 +78,8 @@ export function createPane(initialSession = "", tab = activeTab) {
     allowProposedApi: false,
     macOptionIsMeta: true,
     minimumContrastRatio: currentMinContrast(),
+    // xterm 的滚动条宽度（它也用于 overview ruler）。窄一点，和 app 其它滚动条一致。
+    overviewRuler: { width: 6 },
     theme: currentTerminalTheme(),
   });
   const search = new SearchAddon.SearchAddon();
@@ -292,12 +294,13 @@ export function createPane(initialSession = "", tab = activeTab) {
   term.attachCustomKeyEventHandler((event) => handleTermKey(event, pane));
   term.onData((data) => sendInput(pane, data));
   term.onResize(() => sendResize(pane));
-  // 进入/离开 alternate 缓冲区时可用宽度会变（滚动条轨道是否保留），重新量一次。
-  term.buffer.onBufferChange(() => fitPane(pane));
 
   el.addEventListener("mousedown", (ev) => {
     // 拖动悬浮状态栏时不要把焦点打到终端上（移动端会弹出软键盘）。
     if (ev.target.closest(".pane-bar")) return;
+    // padding 不是可聚焦元素，默认动作会在事件之后把焦点移到 body；先挡掉，
+    // 焦点才会留在终端里（xterm 自己也对 mousedown 做 preventDefault）。
+    ev.preventDefault();
     focusPane(pane);
   });
   termEl.addEventListener("focusin", () => focusPane(pane));

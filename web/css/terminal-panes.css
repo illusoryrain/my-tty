@@ -161,11 +161,16 @@
 .pane-term .xterm-viewport {
   /* xterm.css 默认把 viewport 底色写死为 #000；行数取整后底部会露出一条黑边。 */
   background-color: transparent !important;
+  /* 滚动条只用 xterm 自己画的那一条；原生 viewport 滚动条隐藏，避免两条同时出现。 */
+  scrollbar-width: none;
   /* xterm 的 viewport 只显式设置 overflow-y；按 CSS 规则 overflow-x 会变成
      auto。屏幕宽度哪怕多 1px 也会出现横向滚动条，把终端底部整体抬起来。 */
   overflow-x: hidden;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scroll) transparent;
+}
+
+.pane-term .xterm-viewport::-webkit-scrollbar {
+  width: 0;
+  height: 0;
 }
 
 .pane-term .xterm {
