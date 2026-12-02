@@ -5,7 +5,7 @@
   "password": "replace-with-a-long-random-password",
   "session_ttl_days": 7,
   "session_idle_hours": 24,
-  "max_connections": 0,
-  "max_sessions": 0,
+  "max_tcp_connections": 0,
+  "max_terminals": 0,
   "pty_idle_minutes": 30
 }

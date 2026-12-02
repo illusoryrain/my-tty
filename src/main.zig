@@ -31,8 +31,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (argsContain(args, "--check-config")) {
-        std.debug.print("配置检查通过: host={s} port={d} sessions={d}d/{d}h conns={d} pty_idle={d}m\n", .{
-            cfg.host, cfg.port, cfg.session_ttl_days, cfg.session_idle_hours, cfg.max_connections, cfg.pty_idle_minutes,
+        std.debug.print("配置检查通过: host={s} port={d} login={d}d/{d}h max_tcp_connections={d} max_terminals={d} pty_idle={d}m\n", .{
+            cfg.host, cfg.port, cfg.session_ttl_days, cfg.session_idle_hours, cfg.max_tcp_connections, cfg.max_terminals, cfg.pty_idle_minutes,
         });
         return;
     }

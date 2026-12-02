@@ -533,7 +533,7 @@ pub const Manager = struct {
     }
 
     fn createLocked(self: *Manager, auth_session: [16]u8) !*Session {
-        const cap = self.cfg.max_sessions;
+        const cap = self.cfg.max_terminals;
         if (cap != 0 and self.sessions.items.len >= cap) {
             if (self.evictOneLocked()) |victim| {
                 self.destroyLocked(victim);

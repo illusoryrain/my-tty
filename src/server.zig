@@ -64,13 +64,14 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
 
     const maint = std.Thread.spawn(.{ .stack_size = maint_stack }, maintenance, .{ io, &auth_state, &manager }) catch null;
 
-    std.debug.print("my-tty 监听 http://{s}:{d}  shell={s}  会话={d}天/{d}h  连接上限={d}(0=不限)  保持={d}分钟\n", .{
+    std.debug.print("my-tty 监听 http://{s}:{d}  shell={s}  登录={d}天/{d}h  TCP连接上限={d}  终端上限={d}  保持={d}分钟（0=不限）\n", .{
         cfg.host,
         cfg.port,
         cfg.shell,
         cfg.session_ttl_days,
         cfg.session_idle_hours,
-        cfg.max_connections,
+        cfg.max_tcp_connections,
+        cfg.max_terminals,
         cfg.pty_idle_minutes,
     });
 
@@ -87,7 +88,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
             }
         };
 
-        if (!conn.acquire(cfg.max_connections)) {
+        if (!conn.acquire(cfg.max_tcp_connections)) {
             stream.close(io);
             continue;
         }

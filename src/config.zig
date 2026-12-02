@@ -25,10 +25,10 @@ pub const Config = struct {
     session_ttl_days: u32 = 7,
     /// 会话空闲超时（小时）；0 表示只看绝对有效期。
     session_idle_hours: u32 = 24,
-    /// 最大并发 TCP 连接数；0 表示不限制，由部署层（ulimit/cgroup/反向代理）决定。
-    max_connections: u32 = 0,
-    /// 同时存在的终端会话上限；0 表示不限制，由部署层决定。
-    max_sessions: u32 = 0,
+    /// 最大并发 TCP 连接数（HTTP + WebSocket）；0 表示不限制。
+    max_tcp_connections: u32 = 0,
+    /// 同时存活的终端（PTY/shell）数；0 表示不限制。
+    max_terminals: u32 = 0,
     /// 前端断开后 shell 的保留时间（分钟）；0 表示断开即回收。
     pty_idle_minutes: u32 = 30,
     /// 子进程继承的环境变量。
@@ -63,9 +63,9 @@ pub const Config = struct {
         \\  --version            显示版本
         \\  --session-ttl-days <n>  登录有效期，默认 7 天
         \\  --session-idle-hours <n>  空闲超时，默认 24 小时（0 关闭）
-        \\  --max-connections <n>  最大并发连接，0 = 不限制（默认 0）
+        \\  --max-tcp-connections <n>  最大并发 TCP 连接，0 = 不限制（默认 0）
         \\  --check-config       只校验配置，然后退出
-        \\  --max-sessions <n>   同时存在的终端会话上限，0 = 不限制（默认 0）
+        \\  --max-terminals <n>  同时存活的终端数，0 = 不限制（默认 0）
         \\  --pty-idle-minutes <n>  断开后保留 shell 的分钟数（默认 30，0 关闭）
         \\  -h, --help           显示本帮助
         \\
@@ -77,14 +77,14 @@ pub const Config = struct {
         \\    "password": "replace-with-a-long-random-password",
         \\    "session_ttl_days": 7,
         \\    "session_idle_hours": 24,
-        \\    "max_connections": 0,
-        \\    "max_sessions": 0,
+        \\    "max_tcp_connections": 0,
+        \\    "max_terminals": 0,
         \\    "pty_idle_minutes": 30
         \\  }
         \\
         \\环境变量: MYTTY_CONFIG / MYTTY_HOST / MYTTY_PORT / MYTTY_SHELL /
         \\          MYTTY_PASSWORD / MYTTY_SESSION_TTL_DAYS / MYTTY_SESSION_IDLE_HOURS /
-        \\          MYTTY_MAX_CONNECTIONS / MYTTY_MAX_SESSIONS /
+        \\          MYTTY_MAX_TCP_CONNECTIONS / MYTTY_MAX_TERMINALS /
         \\          MYTTY_PTY_IDLE_MINUTES
         \\
         \\TLS 不在本程序范围内：请只监听回环地址，把明文 HTTP/WS 交给外部反向代理。
@@ -99,6 +99,9 @@ pub const Config = struct {
         password: ?[]const u8 = null,
         session_ttl_days: ?u32 = null,
         session_idle_hours: ?u32 = null,
+        max_tcp_connections: ?u32 = null,
+        max_terminals: ?u32 = null,
+        /// 兼容旧配置：改名前的字段名。
         max_connections: ?u32 = null,
         max_sessions: ?u32 = null,
         pty_idle_minutes: ?u32 = null,
@@ -123,9 +126,17 @@ pub const Config = struct {
         if (env.get("MYTTY_PASSWORD")) |v| cfg.password = v;
         if (env.get("MYTTY_SESSION_TTL_DAYS")) |v| cfg.session_ttl_days = try parseCount(v);
         if (env.get("MYTTY_SESSION_IDLE_HOURS")) |v| cfg.session_idle_hours = try parseCount(v);
-        if (env.get("MYTTY_MAX_CONNECTIONS")) |v| cfg.max_connections = try parseCount(v);
+        if (env.get("MYTTY_MAX_TCP_CONNECTIONS")) |v| {
+            cfg.max_tcp_connections = try parseCount(v);
+        } else if (env.get("MYTTY_MAX_CONNECTIONS")) |v| {
+            cfg.max_tcp_connections = try parseCount(v); // 兼容旧变量名
+        }
         if (env.get("MYTTY_PORT")) |v| cfg.port = try parsePort(v);
-        if (env.get("MYTTY_MAX_SESSIONS")) |v| cfg.max_sessions = try parseCount(v);
+        if (env.get("MYTTY_MAX_TERMINALS")) |v| {
+            cfg.max_terminals = try parseCount(v);
+        } else if (env.get("MYTTY_MAX_SESSIONS")) |v| {
+            cfg.max_terminals = try parseCount(v); // 兼容旧变量名
+        }
         if (env.get("MYTTY_PTY_IDLE_MINUTES")) |v| cfg.pty_idle_minutes = try parseCount(v);
         if (env.get("MYTTY_SHELL")) |v| {
             cfg.shell = v;
@@ -153,12 +164,16 @@ pub const Config = struct {
                 cfg.session_ttl_days = try parseCount(v);
             } else if (optionValue(args, &i, "--session-idle-hours")) |v| {
                 cfg.session_idle_hours = try parseCount(v);
+            } else if (optionValue(args, &i, "--max-tcp-connections")) |v| {
+                cfg.max_tcp_connections = try parseCount(v);
             } else if (optionValue(args, &i, "--max-connections")) |v| {
-                cfg.max_connections = try parseCount(v);
+                cfg.max_tcp_connections = try parseCount(v); // 兼容旧参数名
             } else if (std.mem.eql(u8, arg, "--check-config")) {
                 // main 在启动前单独处理
+            } else if (optionValue(args, &i, "--max-terminals")) |v| {
+                cfg.max_terminals = try parseCount(v);
             } else if (optionValue(args, &i, "--max-sessions")) |v| {
-                cfg.max_sessions = try parseCount(v);
+                cfg.max_terminals = try parseCount(v); // 兼容旧参数名
             } else if (optionValue(args, &i, "--pty-idle-minutes")) |v| {
                 cfg.pty_idle_minutes = try parseCount(v);
             } else {
@@ -220,8 +235,16 @@ fn loadConfigFile(
     if (file.password) |v| cfg.password = try alloc.dupe(u8, v);
     if (file.session_ttl_days) |v| cfg.session_ttl_days = v;
     if (file.session_idle_hours) |v| cfg.session_idle_hours = v;
-    if (file.max_connections) |v| cfg.max_connections = v;
-    if (file.max_sessions) |v| cfg.max_sessions = v;
+    if (file.max_tcp_connections) |v| {
+        cfg.max_tcp_connections = v;
+    } else if (file.max_connections) |v| {
+        cfg.max_tcp_connections = v; // 兼容旧字段名
+    }
+    if (file.max_terminals) |v| {
+        cfg.max_terminals = v;
+    } else if (file.max_sessions) |v| {
+        cfg.max_terminals = v; // 兼容旧字段名
+    }
     if (file.pty_idle_minutes) |v| cfg.pty_idle_minutes = v;
     return file.shell != null;
 }
@@ -276,11 +299,11 @@ test "constant time equality" {
     try std.testing.expect(!constantTimeEql("abc", "ab"));
 }
 
-test "connection and session caps are optional" {
+test "tcp connection and terminal caps are optional" {
     var cfg: Config = .{};
     try cfg.validate(); // 0 = 不限制
-    cfg.max_connections = std.math.maxInt(u32);
-    cfg.max_sessions = std.math.maxInt(u32);
+    cfg.max_tcp_connections = std.math.maxInt(u32);
+    cfg.max_terminals = std.math.maxInt(u32);
     try cfg.validate(); // 没有人为的上限
     cfg.session_idle_hours = 8761;
     try std.testing.expectError(error.InvalidSessionTtl, cfg.validate());

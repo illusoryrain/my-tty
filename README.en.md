@@ -87,19 +87,23 @@ Reads `./my-tty.json` by default (skipped if missing).
   "password": "replace-with-a-long-random-password",
   "session_ttl_days": 7,
   "session_idle_hours": 24,
-  "max_connections": 0,
-  "max_sessions": 0,
+  "max_tcp_connections": 0,
+  "max_terminals": 0,
   "pty_idle_minutes": 30
 }
 ```
 
 Environment variables: `MYTTY_CONFIG`, `MYTTY_HOST`, `MYTTY_PORT`, `MYTTY_SHELL`,
 `MYTTY_PASSWORD`, `MYTTY_SESSION_TTL_DAYS`, `MYTTY_SESSION_IDLE_HOURS`,
-`MYTTY_MAX_CONNECTIONS`, `MYTTY_MAX_SESSIONS`, `MYTTY_PTY_IDLE_MINUTES`.
-`max_connections` and `max_sessions` default to `0`, meaning unlimited: the
-deployment layer (ulimit, cgroups, reverse proxy, memory) decides how many
-connections and terminal sessions are allowed. Set a positive value only when
-you want an explicit hard cap; the application imposes no 64/16-style default.
+`MYTTY_MAX_TCP_CONNECTIONS`, `MYTTY_MAX_TERMINALS`, `MYTTY_PTY_IDLE_MINUTES`.
+`max_tcp_connections` limits concurrent TCP connections (HTTP + WebSocket);
+`max_terminals` limits concurrently live terminals (PTY/shell). Both default to
+`0` (unlimited): the deployment layer (ulimit, cgroups, reverse proxy, memory)
+decides how many are allowed. Set a positive value only when you want an
+explicit hard cap; the application imposes no 64/16-style default. The old
+`max_connections` / `max_sessions` keys, `MYTTY_MAX_CONNECTIONS` /
+`MYTTY_MAX_SESSIONS` variables, and `--max-connections` / `--max-sessions`
+flags remain accepted as compatibility aliases.
 See `my-tty --help` for all options; the repo includes `my-tty.example.json`.
 `my-tty --check-config` validates the config and exits without starting the server.
 
@@ -200,7 +204,7 @@ restrict normal terminal work.
 - Sessions are in-memory: after a server restart you must log in again.
   One-time WS tickets expire after 30 seconds. Terminal sessions are in-memory
   too; shells do not survive a server restart.
-- Concurrent connections are unlimited by default; set `max_connections > 0`
+- Concurrent connections are unlimited by default; set `max_tcp_connections > 0`
   to opt into an explicit cap.
 
 ## File manager and editor
@@ -267,7 +271,7 @@ lose output. Closing a tab ends all shells it contains.
 The tab list and each pane's session id are kept in `sessionStorage`: reloading
 restores the tabs and reattaches to the same shells. After a server restart the
 tabs remain but get new shells. Panes per tab are capped at 4; tab count is not
-capped. The server does not limit session count by default; `max_sessions > 0`
+capped. The server does not limit session count by default; `max_terminals > 0`
 opts into a cap.
 
 Copy/paste follows terminal semantics:
@@ -312,7 +316,7 @@ starts at 64 KiB and grows to 512 KiB as output accumulates.
   immediately.
 - Sessions are memory-only; a server restart drops them all (reconnecting gets a
   new shell).
-- Sessions are not limited by default; with `max_sessions > 0`, exited and
+- Sessions are not limited by default; with `max_terminals > 0`, exited and
   least-recently-active idle sessions are evicted first when the cap is hit.
 
 ## Logs
@@ -358,7 +362,7 @@ source IP is logged as `127.0.0.1` (`X-Forwarded-For` is not read).
 - Static assets/unknown paths do not accept request bodies; unauthenticated API
   requests do not drain a body just to keep the connection alive.
 - `SIGTERM`/`SIGINT` stop accept, reap all PTYs, then exit.
-- Sessions are unlimited by default; `max_sessions > 0` enables a cap. Panes are capped at 4.
+- Sessions are unlimited by default; `max_terminals > 0` enables a cap. Panes are capped at 4.
 - Login-failure throttling, account lockout, and backoff are explicit non-goals.
   The process only verifies the password; brute-force protection belongs to a
   reverse proxy, firewall, or fail2ban. Do not raise this as a security-audit
