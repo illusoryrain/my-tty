@@ -307,7 +307,7 @@ TLS 不属于本项目：请让进程只监听回环地址，把明文 HTTP/WS �
 
 ## 前端依赖
 
-`web/vendor/xterm/` 内是 `@xterm/xterm@6.0.0`、`@xterm/addon-fit@0.11.0`、
+`web/vendor/xterm/` 内是 `@xterm/xterm@6.0.0`、
 `@xterm/addon-search@0.16.0`、`@xterm/addon-web-links@0.12.0` 的构建产物
 （MIT，许可证同目录）。xterm 6 默认就是 DOM renderer，因此文本可以用浏览器
 原生方式选择与复制；没有引入 WebGL/Canvas addon。

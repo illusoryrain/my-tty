@@ -80,8 +80,6 @@ export function createPane(initialSession = "", tab = activeTab) {
     minimumContrastRatio: currentMinContrast(),
     theme: currentTerminalTheme(),
   });
-  const fit = new FitAddon.FitAddon();
-  term.loadAddon(fit);
   const search = new SearchAddon.SearchAddon();
   term.loadAddon(search);
   term.loadAddon(new WebLinksAddon.WebLinksAddon());
@@ -263,7 +261,6 @@ export function createPane(initialSession = "", tab = activeTab) {
     tab,
     termEl,
     term,
-    fit,
     search,
     bar,
     status,
@@ -295,6 +292,8 @@ export function createPane(initialSession = "", tab = activeTab) {
   term.attachCustomKeyEventHandler((event) => handleTermKey(event, pane));
   term.onData((data) => sendInput(pane, data));
   term.onResize(() => sendResize(pane));
+  // 进入/离开 alternate 缓冲区时可用宽度会变（滚动条轨道是否保留），重新量一次。
+  term.buffer.onBufferChange(() => fitPane(pane));
 
   el.addEventListener("mousedown", (ev) => {
     // 拖动悬浮状态栏时不要把焦点打到终端上（移动端会弹出软键盘）。

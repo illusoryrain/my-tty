@@ -32,12 +32,46 @@ export function fitPane(pane) {
   // 后台标签页 / 被隐藏的 pane 量不到尺寸，强行 fit 会把终端缩成 2x1。
   if (!pane.el.isConnected || pane.el.offsetParent === null) return;
   try {
-    pane.fit.fit();
+    fitTerminal(pane);
   } catch (_) {
     return;
   }
   sendResize(pane);
   positionPaneBar(pane);
+}
+
+const SCROLLBAR_WIDTH = 14;
+
+/// 终端只能按整格取行列。把取整后剩下的像素并进 pane 自身的 padding，
+/// 左右、上下各分一半，四条边就一样宽；不要把它们全留在右/下。
+function fitTerminal(pane) {
+  const { term, termEl } = pane;
+  const cell = term._core._renderService.dimensions.css.cell;
+  if (!cell.width || !cell.height) return;
+
+  const style = getComputedStyle(termEl);
+  const padX = parseFloat(style.getPropertyValue("--pane-pad-x")) || 0;
+  const padY = parseFloat(style.getPropertyValue("--pane-pad-y")) || 0;
+  const width = termEl.clientWidth - 2 * padX;
+  const height = termEl.clientHeight - 2 * padY;
+
+  // 普通缓冲区右侧是 xterm 的滚动条轨道；alternate 缓冲区没有回滚，
+  // 滚动条不可见，这条轨道还给终端，全屏 TUI 才能拿到完整宽度。
+  const bar = term.element && term.element.querySelector(".scrollbar.vertical");
+  const lane =
+    term.buffer.active.type === "alternate" ? 0 : (bar ? bar.offsetWidth : SCROLLBAR_WIDTH);
+
+  const cols = Math.max(2, Math.floor((width - lane) / cell.width));
+  const rows = Math.max(1, Math.floor(height / cell.height));
+  if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);
+
+  const spareX = Math.max(0, width - lane - cols * cell.width);
+  const spareY = Math.max(0, height - rows * cell.height);
+  termEl.style.padding =
+    `${padY + Math.floor(spareY / 2)}px ` +
+    `${padX + Math.ceil(spareX / 2)}px ` +
+    `${padY + Math.ceil(spareY / 2)}px ` +
+    `${padX + Math.floor(spareX / 2)}px`;
 }
 
 const splitters = { v: null, h: null };

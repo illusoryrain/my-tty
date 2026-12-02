@@ -5,11 +5,10 @@
 
 ## xterm.js 及官方 addons
 
-- 组件：`xterm.js`、`@xterm/addon-fit`、`@xterm/addon-search`、`@xterm/addon-web-links`
+- 组件：`xterm.js`、`@xterm/addon-search`、`@xterm/addon-web-links`
 - 许可证：MIT
 - 完整文本：
   - `web/vendor/xterm/LICENSE`
-  - `web/vendor/xterm/LICENSE.addon-fit`
   - `web/vendor/xterm/LICENSE.addon-search`
   - `web/vendor/xterm/LICENSE.addon-web-links`
 
@@ -33,7 +32,7 @@ The binary embeds and the release archives distribute the components below.
 Full license texts are in the `licenses/` directory of each archive and in the
 repository paths listed here.
 
-- **xterm.js** and the official addons (`addon-fit`, `addon-search`,
-  `addon-web-links`) — MIT; see `web/vendor/xterm/LICENSE*`.
+- **xterm.js** and the official addons (`addon-search`, `addon-web-links`) —
+  MIT; see `web/vendor/xterm/LICENSE*`.
 - **JetBrains Mono v2.304** — SIL Open Font License 1.1; see
   `web/vendor/fonts/OFL.txt`.

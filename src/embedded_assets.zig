@@ -169,11 +169,6 @@ pub var all = [_]Asset{
         .body = web.xterm_js,
     },
     .{
-        .path = "/vendor/xterm/addon-fit.js",
-        .mime = js,
-        .body = web.addon_fit_js,
-    },
-    .{
         .path = "/vendor/xterm/addon-search.js",
         .mime = js,
         .body = web.addon_search_js,
