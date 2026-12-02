@@ -231,14 +231,13 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 
 复制/粘贴是终端语义：
 
-- `Ctrl+C`：**有选区时交给浏览器原生 copy 事件，没有选区时发给 shell 作为中断（SIGINT）**。
-  只有确认写入剪贴板后才清掉选区，复制失败会保留选区供下一次重试。
-- `Ctrl+V`、`Ctrl+Shift+V`、`Shift+Insert`：统一由终端 paste 入口调用 `term.paste()`，
-  不依赖 xterm textarea 是否还有焦点；Win+V/系统注入的 Ctrl+V 即使没有
-  `KeyboardEvent.code` 也能识别。不需要申请剪贴板读取权限。
-- `Ctrl+Insert` 走原生 copy 事件；`Ctrl+Shift+C` 用同步写剪贴板并 `preventDefault`，
-  避免被 Chrome/Edge 的 DevTools“检查元素”快捷键抢走（DevTools 仍可从菜单打开）。
-- 以上只绑定 Ctrl；macOS 的 `Cmd+C` / `Cmd+V` 走同一套原生 copy/paste 事件，
+- `Ctrl+C`：**有选区时复制，没有选区时发给 shell 作为中断（SIGINT）**；复制后会清掉选区，
+  所以下一次 `Ctrl+C` 就是中断。
+- `Ctrl+V`、`Ctrl+Shift+V`、`Shift+Insert`：粘贴，走浏览器原生 paste 事件（xterm 处理
+  bracketed paste），不需要申请剪贴板读取权限。
+- `Ctrl+Insert`、`Ctrl+Shift+C`：始终复制；后者还会 `preventDefault`，避免被
+  Chrome/Edge 的 DevTools“检查元素”快捷键抢走（DevTools 仍可从菜单打开）。
+- 以上只绑定 Ctrl；macOS 的 `Cmd+C` / `Cmd+V` 由 xterm 走浏览器原生 copy/paste 事件，
   前端不再单独判断 `metaKey`。
 - PC 左侧图标栏的 `^C` 按钮直接向当前 pane 发送 `0x03`，用于 RDP/远程桌面吞掉 Ctrl、
   或不想用键盘的场景；移动端只在底部按键条保留一个 `^C`，顶栏那个会隐藏。

@@ -1,6 +1,6 @@
 import { MAX_PANES, clampFont, coarsePointer, findBar, interruptBtn, keysBar, statusEl, store } from "./app-state.js";
 import { started } from "./authentication.js";
-import { copyTextSync } from "./clipboard.js";
+import { copyText } from "./clipboard.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { fitPane, layout } from "./pane-layout.js";
 import { activateTab, activeTab, tabs } from "./tab-bar.js";
@@ -497,14 +497,6 @@ function consumeKey(event) {
   event.stopPropagation();
 }
 
-/// 系统注入的快捷键（Win+V、远程桌面、自动化工具）可能只带 key/keyCode，
-/// 没有标准 KeyboardEvent.code。不能用 code 单独判断复制/粘贴键。
-function keyMatches(event, code, key, keyCode) {
-  if (event.code === code) return true;
-  if (event.key && event.key.toLowerCase() === key) return true;
-  return event.keyCode === keyCode || event.which === keyCode;
-}
-
 // 可打印字符（不含 Ctrl/Alt/Meta、组合输入和功能键）。
 function isPrintableKeyEvent(event) {
   if (event.ctrlKey || event.altKey || event.metaKey) return false;
@@ -520,12 +512,12 @@ function isPrintableKeyEvent(event) {
 }
 
 // 复制/粘贴只处理 Ctrl（Linux/Windows）：
-//   Ctrl+C  有选区 → 交给原生 copy 事件；没有选区 → 原样交给 shell（SIGINT）
+//   Ctrl+C  有选区 → 复制；没有选区 → 原样交给 shell（SIGINT）
 //   Ctrl+Insert / Ctrl+Shift+C → 复制（后者挡掉 Chrome 的 DevTools 快捷键）
-//   Ctrl+V / Ctrl+Shift+V / Shift+Insert → 不拦，由 clipboard.js 的统一 paste
-//   入口调用 term.paste()，不依赖 xterm textarea 是否还有焦点。
-// 系统注入的快捷键可能没有 event.code，因此用 key/keyCode 兜底识别。
-// macOS 的 Cmd+C / Cmd+V 不在这里处理，走同一套原生 copy/paste 事件。
+//   Ctrl+V / Ctrl+Shift+V / Shift+Insert → 不拦，交给浏览器原生 paste 事件，
+//   xterm 自己处理 bracketed paste，也不需要 clipboard-read 权限。
+// macOS 的 Cmd+C / Cmd+V 不在这里处理：xterm 本来就不会拦截它们，浏览器的
+// 原生 copy/paste 事件会照常触发，由 xterm 自己完成复制和粘贴。
 function handleTermKey(event, pane) {
   // 触摸设备：可打印字符只走 input 路径；keydown/keypress 交给浏览器默认行为
   // 产生 input，避免 xterm 在键盘事件里先发一次、input 再发一次。
@@ -538,27 +530,30 @@ function handleTermKey(event, pane) {
     return false;
   }
 
-  const isCopy = keyMatches(event, "KeyC", "c", 67);
-  const isInsert = keyMatches(event, "Insert", "insert", 45);
-  const isPaste = keyMatches(event, "KeyV", "v", 86);
-
-  // Ctrl+Shift+C 必须 preventDefault，否则 Chrome/Edge 会打开 DevTools；
-  // 这种显式复制用同步写剪贴板。普通 Ctrl+C / Ctrl+Insert 不拦默认行为，
-  // 交给统一的 copy 事件处理，避免异步 Clipboard API 的失败窗口。
-  if (event.ctrlKey && event.shiftKey && isCopy) {
+  const explicitCopy =
+    (event.ctrlKey && event.shiftKey && event.code === "KeyC") ||
+    (event.ctrlKey && !event.shiftKey && event.code === "Insert");
+  if (explicitCopy) {
     consumeKey(event);
-    if (!copyTextSync(pane.term.getSelection())) console.warn("copy to clipboard failed");
+    copyText(pane.term.getSelection());
     return false;
   }
 
-  if (event.ctrlKey && !event.shiftKey && !event.altKey && isCopy) {
-    if (pane.term.getSelection()) return false; // 让浏览器 copy 事件取走终端选区
-    return true; // 没有选区：交回 xterm，正常发送 ^C
+  if (event.ctrlKey && !event.shiftKey && !event.altKey && event.code === "KeyC") {
+    const selection = pane.term.getSelection();
+    if (selection) {
+      consumeKey(event);
+      copyText(selection);
+      // 复制后清掉选区：这样下一次 Ctrl+C 就是中断，而不是重复复制。
+      pane.term.clearSelection();
+      return false;
+    }
+    // 没有选区：交回 xterm，正常发送 ^C。
+    return true;
   }
 
-  if (event.ctrlKey && !event.shiftKey && isInsert) return false; // 原生 copy 事件
-  if (event.ctrlKey && isPaste) return false;
-  if (event.shiftKey && !event.ctrlKey && !event.altKey && isInsert) return false;
+  if (event.ctrlKey && event.code === "KeyV") return false;
+  if (event.shiftKey && !event.ctrlKey && !event.altKey && event.code === "Insert") return false;
 
   if (event.ctrlKey && event.shiftKey && event.code === "KeyF") {
     consumeKey(event);
