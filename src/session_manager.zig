@@ -668,6 +668,12 @@ pub const Manager = struct {
     }
 
     fn destroySession(self: *Manager, s: *Session) void {
+        // 另一个线程可能已经加了 stop_refs、正在 stopSession 里 join pump，
+        // 而且它要等 join 返回后才递减。此时 free 会让它踩到已释放内存。
+        // 会话已经从 sessions 列表移除，不会再有新的 stop 调用，等旧的全部退出即可。
+        while (s.stop_refs.load(.acquire) != 0) {
+            Io.sleep(self.io, Io.Duration.fromMilliseconds(2), .real) catch {};
+        }
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
         std.debug.print("会话回收 sid={s} pid={d}\n", .{ sid[0..], s.child });
         self.stopSession(s, true);
