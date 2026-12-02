@@ -520,12 +520,12 @@ function isPrintableKeyEvent(event) {
 }
 
 // 复制/粘贴只处理 Ctrl（Linux/Windows）：
-//   Ctrl+C  有选区 → 复制；没有选区 → 原样交给 shell（SIGINT）
+//   Ctrl+C  有选区 → 交给原生 copy 事件；没有选区 → 原样交给 shell（SIGINT）
 //   Ctrl+Insert / Ctrl+Shift+C → 复制（后者挡掉 Chrome 的 DevTools 快捷键）
-//   Ctrl+V / Ctrl+Shift+V / Shift+Insert → 不拦，交给浏览器原生 paste 事件，
-//   xterm 自己处理 bracketed paste，也不需要 clipboard-read 权限。
-// macOS 的 Cmd+C / Cmd+V 不在这里处理：xterm 本来就不会拦截它们，浏览器的
-// 原生 copy/paste 事件会照常触发，由 xterm 自己完成复制和粘贴。
+//   Ctrl+V / Ctrl+Shift+V / Shift+Insert → 不拦，由 clipboard.js 的统一 paste
+//   入口调用 term.paste()，不依赖 xterm textarea 是否还有焦点。
+// 系统注入的快捷键可能没有 event.code，因此用 key/keyCode 兜底识别。
+// macOS 的 Cmd+C / Cmd+V 不在这里处理，走同一套原生 copy/paste 事件。
 function handleTermKey(event, pane) {
   // 触摸设备：可打印字符只走 input 路径；keydown/keypress 交给浏览器默认行为
   // 产生 input，避免 xterm 在键盘事件里先发一次、input 再发一次。

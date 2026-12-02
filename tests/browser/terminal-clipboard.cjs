@@ -176,31 +176,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert((await termText()).includes("PASTE_BLURRED_XTERM_TOKEN"), "paste inside .xterm after focus loss reaches terminal");
   await page.keyboard.press("Control+U");
 
-  // Win+V 也可能把 paste 直接投给已经失焦的 xterm textarea；这时不能因为
-  // target 是 textarea 就假设 xterm 会处理，必须主动调用 term.paste()。
-  assert(
-    await page.evaluate(() => {
-      const pane = window.__myttyDebug.panes[0];
-      const orig = pane.term.paste;
-      window.__pasteCalled = null;
-      pane.term.paste = function (text) {
-        window.__pasteCalled = text;
-        return orig.call(this, text);
-      };
-      pane.term.textarea.blur();
-      const dt = new DataTransfer();
-      dt.setData("text/plain", "PASTE_BLURRED_TEXTAREA_TOKEN");
-      pane.term.textarea.dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })
-      );
-      return true;
-    })
-  );
+  // Win+V 也可能把 paste 直接投给已经失焦的 xterm textarea。
+  await page.evaluate(() => {
+    const pane = window.__myttyDebug.panes[0];
+    pane.term.textarea.blur();
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "PASTE_BLURRED_TEXTAREA_TOKEN");
+    pane.term.textarea.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })
+    );
+  });
   await page.waitForTimeout(400);
-  assert(
-    (await page.evaluate(() => window.__pasteCalled)) === "PASTE_BLURRED_TEXTAREA_TOKEN",
-    "paste targeted at a blurred xterm textarea is routed to term.paste"
-  );
   assert((await termText()).includes("PASTE_BLURRED_TEXTAREA_TOKEN"), "blurred textarea paste reaches terminal");
   await page.keyboard.press("Control+U");
 

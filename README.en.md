@@ -276,15 +276,18 @@ opts into a cap.
 
 Copy/paste follows terminal semantics:
 
-- `Ctrl+C`: copies when there is a selection, otherwise sends SIGINT to the
-  shell. Copying clears the selection, so the next `Ctrl+C` interrupts.
-- `Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`: paste via the browser's native paste
-  event (xterm handles bracketed paste); no clipboard read permission needed.
-- `Ctrl+Insert`, `Ctrl+Shift+C`: always copy; the latter also calls
-  `preventDefault` so Chrome/Edge DevTools' "inspect element" shortcut does not
-  steal it (DevTools still opens from the menu).
-- Only Ctrl is bound; on macOS, `Cmd+C`/`Cmd+V` go through xterm's native
-  copy/paste events and the frontend no longer checks `metaKey`.
+- `Ctrl+C`: with a selection, the browser's native copy event writes the terminal
+  selection; without one it sends SIGINT to the shell. The selection is cleared
+  only after a successful copy, so a failed copy can be retried.
+- `Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`: all go through the terminal paste
+  entry (`term.paste()`), independent of whether xterm's textarea still has
+  focus. Win+V and system-injected Ctrl+V are recognized even when
+  `KeyboardEvent.code` is missing. No clipboard read permission is needed.
+- `Ctrl+Insert` uses the native copy event; `Ctrl+Shift+C` writes synchronously
+  and calls `preventDefault` so Chrome/Edge DevTools' "inspect element" shortcut
+  does not steal it (DevTools still opens from the menu).
+- Only Ctrl is bound; on macOS, `Cmd+C`/`Cmd+V` use the same native copy/paste
+  handlers and the frontend no longer checks `metaKey`.
 - The `^C` button on the desktop icon rail sends `0x03` to the active pane, for
   RDP/remote-desktop setups that swallow Ctrl or when you do not want the
   keyboard. On mobile only the bottom key bar keeps a `^C`; the top-bar one is
