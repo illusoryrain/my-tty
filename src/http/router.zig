@@ -67,10 +67,18 @@ pub fn handle(
             if (peer_mod.shouldLogAuthFailure(io, peer)) {
                 var pb: [64]u8 = undefined;
                 var lb: [256]u8 = undefined;
-                std.debug.print("未认证 API path={s} peer={s} cookie={s}\n", .{
+                var hb: [128]u8 = undefined;
+                var ob: [128]u8 = undefined;
+                var rb: [128]u8 = undefined;
+                var ub: [128]u8 = undefined;
+                std.debug.print("未认证 API path={s} peer={s} cookie={s} host={s} origin={s} referer={s} ua={s}\n", .{
                     log_text.logText(&lb, path),
                     peer_mod.peerText(&pb, peer),
                     if (auth.cookieFromRequest(request) == null) "no" else "yes",
+                    headerValue(request, "host", &hb),
+                    headerValue(request, "origin", &ob),
+                    headerValue(request, "referer", &rb),
+                    headerValue(request, "user-agent", &ub),
                 });
             }
             return respond.deny(request);
@@ -111,6 +119,15 @@ pub fn handle(
 
     return static.serve(request);
 }
+/// 取一个请求头用于日志；缺失时返回 "-"，控制字符按日志文本规则转义。
+fn headerValue(request: *const http.Server.Request, name: []const u8, buf: []u8) []const u8 {
+    var it = request.iterateHeaders();
+    while (it.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return log_text.logText(buf, header.value);
+    }
+    return "-";
+}
+
 /// 只允许这些端点自己读取 body；其余请求体一律拒绝。
 pub fn acceptsRequestBody(path: []const u8, method: http.Method) bool {
     if (std.mem.eql(u8, path, "/api/auth/login")) return method == .POST;
