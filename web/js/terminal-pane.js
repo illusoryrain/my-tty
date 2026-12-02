@@ -120,138 +120,112 @@ export function createPane(initialSession = "", tab = activeTab) {
     { passive: false }
   );
 
-  // xterm 6.0 用 _keyDownSeen 去重：composed 的 insertText 只要该标记为真
-  // 就会被忽略。Safari/输入法会出现 keydown 是 229/Process、字符只能靠随后的
-  // input 送达；移动端浏览器又可能在 keydown/keypress 已经发出字符后，再派发
-  // 一次 composed insertText——无条件清标记会让同一个字符发两遍（ls → llss）。
+  // 一个字符只能有一个发送者。
   //
-  // 不猜“哪个键发出了字符”，而是记录 xterm 在键盘事件里实际发出的数据：
-  // 只有 input 的数据与刚才键盘路径发出的不一致时，才清标记让 input 补发。
-  // xterm 的 keydown/keypress/input 以及 229 keydown 额外安排的 textarea
-  // 差分发送都会经过 term.onData，可据此判断这个字符是否已经发过。
+  // 键盘事件（keydown/keypress）正常时 xterm 已经发过字符；随后浏览器可能再派发
+  // 一次 composed 的 insertText，input 就必须挡掉，否则 l 会变成 ll。
+  //
+  // 软键盘的 keydown 是 229/Process，xterm 不会发字符，而是给 textarea 的后续
+  // 变化安排一次宏任务差分发送。另一个 channel 是随后的 input 事件。两者都发就
+  // 重复，靠定时器先后决定谁发就会偶发丢字。这里固定让 input 发送：在 229 的
+  // keydown 时记下 textarea 内容，input 到达时恢复成这个内容，差分随后看到长度
+  // 没变就不会再发，不依赖任何计时窗口。
   const helperTextarea = term.textarea;
   if (helperTextarea && term._core) {
+    const core = term._core;
+    const composing = () => Boolean(core._compositionHelper?.isComposing);
+
+    // 键盘路径在这一键里实际发出的数据。
     let keyEventActive = false;
-    let sentThisKeyEvent = false;
-    let lastKeySent = null;
-    let lastKeySentAt = 0;
-    let swallowInput = false;
-    let lastBeforeInputData = null;
-    let lastBeforeInputAt = 0;
-    let imeKeyDownAt = 0;
-    let pendingIME = null;
-    let lastSentData = null;
-    let lastSentAt = 0;
+    let keySent = null;
+    let keySentAt = 0;
+    // 229 keydown 时 textarea 的内容，也就是 xterm 差分的比较基准。
+    let imeBefore = null;
+    let imePending = false;
 
     term.onData((data) => {
-      lastSentData = data;
-      lastSentAt = performance.now();
       if (!keyEventActive) return;
-      sentThisKeyEvent = true;
-      lastKeySent = data;
-      lastKeySentAt = lastSentAt;
+      keySent = data;
+      keySentAt = performance.now();
     });
 
-    const beginKey = (event) => {
-      if (event.type === "keydown") {
-        imeKeyDownAt = event.keyCode === 229 ? performance.now() : 0;
-      }
-      keyEventActive = true;
-      sentThisKeyEvent = false;
-    };
+    termEl.addEventListener(
+      "keydown",
+      (event) => {
+        keyEventActive = true;
+        keySent = null;
+        if (event.keyCode === 229 && !composing()) {
+          imeBefore = helperTextarea.value;
+          imePending = true;
+        }
+      },
+      true
+    );
+    termEl.addEventListener(
+      "keypress",
+      () => {
+        keyEventActive = true;
+      },
+      true
+    );
+    // keydown/keypress 必须挂在 textarea 本身且用捕获阶段：xterm 处理 Enter 等
+    // 键时会 stopPropagation()，挂在上层冒泡阶段收不到；同阶段的捕获仍会执行。
     const endKey = (event) => {
       keyEventActive = false;
       // keydown 已经发过字符时压掉紧随其后的 keypress，避免第二条键盘路径重复。
-      if (event.type === "keydown" && sentThisKeyEvent) {
-        term._core._keyDownHandled = true;
-      }
+      if (event.type === "keydown" && keySent) core._keyDownHandled = true;
     };
-
-    const letInputThrough = (event) => {
-      if (event.target !== helperTextarea) return;
-      if (!event.data) return;
-      if (event.inputType !== "insertText" || event.isComposing) return;
-
-      const now = performance.now();
-      const data = event.data;
-
-      if (event.type === "beforeinput") {
-        lastBeforeInputData = data;
-        lastBeforeInputAt = now;
-      } else if (
-        pendingIME &&
-        pendingIME.data === data &&
-        now - pendingIME.at < 100
-      ) {
-        // beforeinput 已决定走 textarea 差分发送，这次 input 必须挡住：有些
-        // 设备（keyup 先于 input、input 非 composed）会让 xterm 的 _inputEvent
-        // 抢在差分之前再发一次，l 就变成 ll。兜底已在 beforeinput 里排好。
-        pendingIME = null;
-        term._core._keyDownSeen = true;
-        event.stopPropagation();
-        return;
-      } else if (lastBeforeInputData === data && now - lastBeforeInputAt < 100) {
-        // 同一个数据已经由 beforeinput 处理过，input 只做兜底，不能重复决定。
-        lastBeforeInputData = null;
-        return;
-      }
-
-      const imeAt = imeKeyDownAt;
-      if (imeAt && now - imeAt < 500) {
-        // 软键盘的 229 keydown 会让 xterm 在 keydown 里为 textarea 的后续变化
-        // 安排一次差分发送。吞掉这次 input，让差分成为唯一发送者；差分定时器
-        // 比这里先注册，它已经发过就不再补发。若 input 晚于差分触发、差分没
-        // 东西可发，由下面的兜底补发，保证字符不丢。
-        imeKeyDownAt = 0;
-        term._core._keyDownSeen = true;
-        event.stopPropagation();
-        if (event.type === "beforeinput") pendingIME = { data, at: now };
-        setTimeout(() => {
-          if (lastSentData === data && lastSentAt >= imeAt) return;
-          sendInput(pane, data);
-        }, 0);
-        return;
-      }
-
-      keyEventActive = false;
-      const alreadySent =
-        lastKeySent !== null &&
-        event.data === lastKeySent &&
-        now - lastKeySentAt < 500;
-      lastKeySent = null;
-
-      if (alreadySent) {
-        // 键盘路径已经发过：阻止 input 再发一次。极少数移动浏览器即使取消
-        // beforeinput 仍会派发 input，下面的捕获监听会把它挡住。
-        if (event.cancelable) event.preventDefault();
-        swallowInput = true;
-        setTimeout(() => {
-          swallowInput = false;
-        }, 0);
-        return;
-      }
-      term._core._keyDownSeen = false;
-    };
-
-    const swallowIfNeeded = (event) => {
-      if (!swallowInput) return;
-      swallowInput = false;
-      event.stopPropagation();
-    };
-
-    termEl.addEventListener("keydown", beginKey, true);
-    termEl.addEventListener("keypress", beginKey, true);
-    // endKey 必须挂在 textarea 本身且用捕获阶段：xterm 处理 Enter 等键时会
-    // stopPropagation()，挂在上层冒泡阶段收不到；同阶段的捕获监听仍会执行。
     helperTextarea.addEventListener("keydown", endKey, true);
     helperTextarea.addEventListener("keypress", endKey, true);
-    // beforeinput 是最早的时机；input 捕获阶段始终保留兜底（在 xterm 自己的
-    // textarea 监听器之前执行），并用 lastBeforeInputData 避免同一事件处理两次。
-    if ("onbeforeinput" in helperTextarea) {
-      helperTextarea.addEventListener("beforeinput", letInputThrough);
-    }
-    termEl.addEventListener("input", letInputThrough, true);
-    termEl.addEventListener("input", swallowIfNeeded, true);
+    helperTextarea.addEventListener("keyup", () => {
+      keyEventActive = false;
+    }, true);
+    // 229 可能是输入法的开头，后面的组合文本交给 xterm 的 composition 流程。
+    helperTextarea.addEventListener("compositionstart", () => {
+      imePending = false;
+    });
+
+    // 捕获阶段挂在终端祖先上，一定先于 xterm 自己的 textarea input 监听器执行。
+    termEl.addEventListener(
+      "input",
+      (event) => {
+        if (event.target !== helperTextarea) return;
+        if (!event.data || event.inputType !== "insertText" || event.isComposing) return;
+
+        // 只匹配刚发生的那一键；处理过就清掉，避免影响下一键的 input。
+        const alreadySent =
+          keySent !== null &&
+          event.data === keySent &&
+          performance.now() - keySentAt < 500;
+        keySent = null;
+
+        if (alreadySent) {
+          // 键盘路径已经发过这个字符：挡掉 xterm 的 _inputEvent。229 差分也要
+          // 失效，否则 textarea 里多出来的文本会被它再发一次。
+          event.stopPropagation();
+          if (imePending) {
+            helperTextarea.value = imeBefore;
+            imePending = false;
+          }
+          return;
+        }
+
+        if (imePending) {
+          // 让这个 input 成为唯一发送者：恢复 textarea 后，xterm 在宏任务里的
+          // 差分看到内容没变，不会再发。
+          imePending = false;
+          helperTextarea.value = imeBefore;
+          core._keyDownSeen = false;
+          core._keyPressHandled = false;
+          return;
+        }
+
+        // 普通 input（keydown 没发字符，或设备只发 input）：清掉 xterm 的去重
+        // 标记，让它的 _inputEvent 发这一次。
+        core._keyDownSeen = false;
+      },
+      true
+    );
 
     // 排查用：URL 加 ?debug-input=1 时把原始事件打到控制台，默认不输出。
     if (new URLSearchParams(location.search).has("debug-input")) {
