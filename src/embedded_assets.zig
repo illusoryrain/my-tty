@@ -69,6 +69,11 @@ pub var all = [_]Asset{
         .body = web.js_app_state,
     },
     .{
+        .path = "/js/http-client.js",
+        .mime = js,
+        .body = web.js_http_client,
+    },
+    .{
         .path = "/js/tab-bar.js",
         .mime = js,
         .body = web.js_tab_bar,

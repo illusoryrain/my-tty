@@ -1,18 +1,21 @@
 import { noticeEl } from "./app-state.js";
 import { authEpoch, showLogin } from "./authentication.js";
+import { fetchJsonWithTimeout } from "./http-client.js";
 import { markAuthStopped } from "./terminal-pane.js";
 
 // 文件 API 与路径/通知辅助；file-browser、file-transfer、file-actions、text-editor 共用。
+const API_TIMEOUT_MS = 30000;
+
 export async function api(method, action, query, body) {
   const epoch = authEpoch;
   const qs = query ? `?${new URLSearchParams(query)}` : "";
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "text/plain; charset=utf-8";
-  const res = await fetch(`/api/fs/${action}${qs}`, { method, headers, body });
-  let data = {};
-  try {
-    data = await res.json();
-  } catch (_) {}
+  const { res, data } = await fetchJsonWithTimeout(
+    `/api/fs/${action}${qs}`,
+    { method, headers, body },
+    API_TIMEOUT_MS
+  );
   if (res.status === 401) {
     // 请求发出后用户可能已经重新登录；旧的 401 不能把登录框再弹出来。
     if (epoch === authEpoch) {

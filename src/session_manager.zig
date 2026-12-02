@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const posix = std.posix;
 const Io = std.Io;
 
 const pty = @import("pty.zig");
@@ -45,6 +46,7 @@ pub const refreshCwd = state.refreshCwd;
 const ring_capacity: usize = 512 * 1024;
 const initial_ring_capacity: usize = 64 * 1024;
 const closed_grace_ns: i96 = 60 * std.time.ns_per_s;
+const pump_stack = 256 * 1024;
 
 const Retired = struct {
     att: *Attachment,
@@ -135,6 +137,11 @@ pub const Manager = struct {
         owner: ?[16]u8,
         auth_state: ?*auth.Auth,
     ) void {
+        var to_stop: std.ArrayList(*Session) = .empty;
+        defer to_stop.deinit(self.gpa);
+        var to_destroy: std.ArrayList(*Session) = .empty;
+        defer to_destroy.deinit(self.gpa);
+
         self.mutex.lockUncancelable(self.io);
         var i: usize = 0;
         while (i < self.sessions.items.len) {
@@ -155,14 +162,31 @@ pub const Manager = struct {
             const destroy_now = revoke and s.attachment == null and s.attachments == 0;
             s.mutex.unlock(self.io);
 
+            if (first) {
+                _ = s.stop_refs.fetchAdd(1, .acq_rel);
+                to_stop.append(self.gpa, s) catch {
+                    _ = s.stop_refs.fetchSub(1, .acq_rel);
+                    // 控制结构 OOM 时退回同步停止；不能把已标记的会话留在列表外。
+                    self.stopSession(s, true);
+                };
+            }
             if (destroy_now) {
-                self.destroyLocked(s);
+                // 先成功加入销毁列表，再从会话表移除；加入失败就让 sweep 稍后处理。
+                if (to_destroy.append(self.gpa, s)) |_| {
+                    _ = self.removeLocked(s);
+                } else |_| {
+                    i += 1;
+                }
             } else {
-                if (first) self.stopLocked(s);
                 i += 1;
             }
         }
         self.mutex.unlock(self.io);
+
+        // 所有待停止会话只扫一遍 /proc；真正的 join 也在 manager 锁外完成。
+        self.stopBatch(to_stop.items);
+        for (to_stop.items) |s| _ = s.stop_refs.fetchSub(1, .acq_rel);
+        for (to_destroy.items) |s| self.destroySession(s);
 
         // 被接管、正在 retire 的旧前端也要按同一个登录会话关掉。
         self.retire_mutex.lockUncancelable(self.io);
@@ -324,7 +348,6 @@ pub const Manager = struct {
         att.stream.shutdown(self.io, .both) catch {};
 
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
 
         // 释放引用必须和 session 的事件在同一把锁下；释放后不再解引用 session。
         var destroy_now = false;
@@ -338,25 +361,32 @@ pub const Manager = struct {
             if (was_current and left > 0) {
                 // 旧前端被顶掉后还没 detach；先把 shell/pump 停掉，等最后一个 ref。
                 session.closing = true;
+                _ = session.stop_refs.fetchAdd(1, .acq_rel);
                 stop_now = true;
             } else if (left == 0 and session.attachment == null and
                 (was_current or session.closing))
             {
-                destroy_now = true;
+                if (self.removeLocked(session)) destroy_now = true;
             }
             session.mutex.unlock(self.io);
         }
 
+        self.mutex.unlock(self.io);
         _ = self.live_attachments.fetchSub(1, .acq_rel);
 
-        if (stop_now) self.stopLocked(session);
-        if (destroy_now) self.destroyLocked(session);
+        if (stop_now) {
+            self.stopSession(session, true);
+            _ = session.stop_refs.fetchSub(1, .acq_rel);
+        }
+        if (destroy_now) self.destroySession(session);
     }
 
     /// 定期回收：没有前端且空闲超过 pty_idle_minutes 的会话，以及已经退出的会话。
     pub fn sweep(self: *Manager) void {
+        var victims: std.ArrayList(*Session) = .empty;
+        defer victims.deinit(self.gpa);
+
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
 
         const ts = self.now();
         self.sweepRetiring(ts);
@@ -368,6 +398,12 @@ pub const Manager = struct {
             const s = self.sessions.items[i];
             // 不阻塞在可能卡住写 socket 的 session 上；下一轮再试。
             if (!s.mutex.tryLock()) {
+                i += 1;
+                continue;
+            }
+            // 有 stop 调用正在进行时，它的指针还可能被调用方使用，不能回收。
+            if (s.stop_refs.load(.acquire) != 0) {
+                s.mutex.unlock(self.io);
                 i += 1;
                 continue;
             }
@@ -383,21 +419,38 @@ pub const Manager = struct {
             s.mutex.unlock(self.io);
 
             if (detached and expired) {
-                self.destroyLocked(s);
+                _ = self.removeLocked(s);
+                victims.append(self.gpa, s) catch {
+                    self.destroySession(s);
+                };
             } else {
                 i += 1;
             }
         }
+        self.mutex.unlock(self.io);
+
+        self.stopBatch(victims.items);
+        for (victims.items) |s| self.destroySession(s);
     }
 
     /// 退出兜底：只杀 shell（连同后台作业），不释放任何会话结构。
     /// 只应在连接线程可能还引用 manager 时使用。
     pub fn killChildren(self: *Manager) void {
+        var pids: std.ArrayList(posix.pid_t) = .empty;
+        defer pids.deinit(self.gpa);
+
+        self.mutex.lockUncancelable(self.io);
+        for (self.sessions.items) |s| {
+            s.stopping.store(true, .release);
+            pids.append(self.gpa, s.child) catch {};
+        }
+        self.mutex.unlock(self.io);
+
+        process.killSessions(self.io, pids.items);
+
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.sessions.items) |s| {
-            s.stopping.store(true, .release);
-            process.killSessionProcesses(self.io, s.child);
             _ = linux.kill(-s.child, .KILL);
             _ = linux.kill(s.child, .KILL);
         }
@@ -433,12 +486,21 @@ pub const Manager = struct {
     }
 
     pub fn killAll(self: *Manager) void {
+        var victims: std.ArrayList(*Session) = .empty;
+        defer victims.deinit(self.gpa);
+
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
         while (self.sessions.items.len > 0) {
-            const s = self.sessions.items[self.sessions.items.len - 1];
-            self.destroyLocked(s);
+            const s = self.sessions.pop() orelse break;
+            victims.append(self.gpa, s) catch {
+                // 控制结构 OOM 时退回同步销毁；这是退出路径，宁可慢也要收干净。
+                self.destroySession(s);
+            };
         }
+        self.mutex.unlock(self.io);
+
+        self.stopBatch(victims.items);
+        for (victims.items) |s| self.destroySession(s);
     }
 
     fn containsLocked(self: *Manager, needle: *Session) bool {
@@ -471,7 +533,8 @@ pub const Manager = struct {
     }
 
     fn createLocked(self: *Manager, auth_session: [16]u8) !*Session {
-        if (self.sessions.items.len >= self.cfg.max_sessions) {
+        const cap = self.cfg.max_sessions;
+        if (cap != 0 and self.sessions.items.len >= cap) {
             if (self.evictOneLocked()) |victim| {
                 self.destroyLocked(victim);
             } else {
@@ -486,12 +549,21 @@ pub const Manager = struct {
             .rows = 24,
         }) catch return error.PtySpawnFailed;
 
+        // eventfd 只用来叫醒 poll；失败时退回 500ms 超时，不影响会话可用性。
+        const wake_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        const wake_fd: posix.fd_t = switch (linux.errno(wake_rc)) {
+            .SUCCESS => @intCast(wake_rc),
+            else => -1,
+        };
+
         const s = self.gpa.create(Session) catch {
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
             process.killChild(spawned.child);
             _ = linux.close(spawned.master);
             return error.OutOfMemory;
         };
         const buf = self.gpa.alloc(u8, initial_ring_capacity) catch {
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
             self.gpa.destroy(s);
             process.killChild(spawned.child);
             _ = linux.close(spawned.master);
@@ -511,9 +583,11 @@ pub const Manager = struct {
             .buf = buf,
             .buf_max = ring_capacity,
             .last_activity_ns = self.now(),
+            .wake_fd = wake_fd,
         };
 
         self.sessions.append(self.gpa, s) catch |err| {
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
             self.gpa.free(buf);
             self.gpa.destroy(s);
             process.killChild(spawned.child);
@@ -521,8 +595,9 @@ pub const Manager = struct {
             return err;
         };
 
-        s.pump_thread = std.Thread.spawn(.{}, pump, .{s}) catch |err| {
+        s.pump_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, pump, .{s}) catch |err| {
             _ = self.sessions.pop();
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
             self.gpa.free(buf);
             self.gpa.destroy(s);
             process.killChild(spawned.child);
@@ -535,35 +610,81 @@ pub const Manager = struct {
         return s;
     }
 
-    /// 先停 shell 和 pump，但不回收内存；旧 Attachment 还可能用着 Session/master。
-    fn stopLocked(self: *Manager, s: *Session) void {
-        // 后台作业会被 job control 拆到新的进程组，单杀 -pid 收不干净；
-        // 先按 session id 扫一遍 /proc，再 HUP shell（pump 用 poll + stopping，
-        // 不依赖 slave 先关闭，避免 join 永久卡住）。
-        s.stopping.store(true, .release);
-        process.killSessionProcesses(self.io, s.child);
-        _ = linux.kill(-s.child, .HUP);
-        _ = linux.kill(s.child, .HUP);
+    fn removeLocked(self: *Manager, needle: *Session) bool {
+        for (self.sessions.items, 0..) |s, i| {
+            if (s == needle) {
+                _ = self.sessions.swapRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 停 shell 和 pump，但不回收内存；可以在 manager 锁外执行。
+    /// scan=false 表示调用方已经批量扫过 /proc。
+    fn stopSession(self: *Manager, s: *Session, scan: bool) void {
+        _ = s.stop_refs.fetchAdd(1, .acq_rel);
+        defer _ = s.stop_refs.fetchSub(1, .acq_rel);
+
+        s.stop_mutex.lockUncancelable(self.io);
+        defer s.stop_mutex.unlock(self.io);
+
+        if (!s.stopping.load(.acquire)) {
+            // 后台作业会被 job control 拆到新的进程组，单杀 -pid 收不干净；
+            // 先按 session id 扫一遍 /proc，再 HUP shell。
+            if (scan) process.killSessionProcesses(self.io, s.child);
+            if (s.wake_fd >= 0) {
+                var one: u64 = 1;
+                _ = linux.write(s.wake_fd, std.mem.asBytes(&one), @sizeOf(u64));
+            }
+            _ = linux.kill(-s.child, .HUP);
+            _ = linux.kill(s.child, .HUP);
+            s.stopping.store(true, .release);
+        }
         if (s.pump_thread) |t| {
             t.join();
             s.pump_thread = null;
         }
     }
 
-    fn destroyLocked(self: *Manager, s: *Session) void {
+    /// 一批会话只扫一次 /proc，然后逐个 HUP + join。
+    fn stopBatch(self: *Manager, sessions: []const *Session) void {
+        if (sessions.len == 0) return;
+
+        var pids: std.ArrayList(posix.pid_t) = .empty;
+        defer pids.deinit(self.gpa);
+
+        var scan_all = true;
+        for (sessions) |s| {
+            if (s.stopping.load(.acquire)) continue;
+            pids.append(self.gpa, s.child) catch {
+                scan_all = false;
+                break;
+            };
+        }
+        if (scan_all) {
+            process.killSessions(self.io, pids.items);
+            for (sessions) |s| self.stopSession(s, false);
+        } else {
+            // 控制结构 OOM 时退回每会话扫描，宁可慢也不能漏杀。
+            for (sessions) |s| self.stopSession(s, true);
+        }
+    }
+
+    fn destroySession(self: *Manager, s: *Session) void {
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
         std.debug.print("会话回收 sid={s} pid={d}\n", .{ sid[0..], s.child });
-        for (self.sessions.items, 0..) |item, i| {
-            if (item == s) {
-                _ = self.sessions.swapRemove(i);
-                break;
-            }
-        }
-
-        self.stopLocked(s);
+        self.stopSession(s, true);
         pty.reap(s.child);
         _ = linux.close(s.master);
+        if (s.wake_fd >= 0) _ = linux.close(s.wake_fd);
         self.gpa.free(s.buf);
         self.gpa.destroy(s);
+    }
+
+    /// createLocked 的淘汰路径仍持有 manager 锁；只在这里保留同步销毁。
+    fn destroyLocked(self: *Manager, s: *Session) void {
+        _ = self.removeLocked(s);
+        self.destroySession(s);
     }
 };

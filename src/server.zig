@@ -18,6 +18,11 @@ const session = @import("session_manager.zig");
 const conn = @import("http/connection_pool.zig");
 const connection = @import("http/connection.zig");
 
+/// HTTP 请求处理时会用到归档/下载/上传的栈缓冲；1 MiB 足够覆盖这些路径，
+/// 同时避免默认 16 MiB × N 连接把虚拟地址空间撑爆。
+const connection_stack = 1024 * 1024;
+const maint_stack = 128 * 1024;
+
 var shutting_down = std.atomic.Value(bool).init(false);
 var listen_handle = std.atomic.Value(posix.fd_t).init(-1);
 
@@ -48,8 +53,8 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     listen_handle.store(listener.socket.handle, .release);
     defer listen_handle.store(-1, .release);
 
-    try conn.initSlots(gpa, cfg.max_connections);
-    defer conn.deinitSlots(gpa);
+    try conn.init(gpa);
+    defer conn.deinit(gpa);
 
     // 预压缩静态资源并生成本进程的 ETag；失败时逐个回退明文，不影响启动。
     assets.prepare(io, gpa);
@@ -57,9 +62,9 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
 
     installSignalHandlers();
 
-    const maint = std.Thread.spawn(.{}, maintenance, .{ io, &auth_state, &manager }) catch null;
+    const maint = std.Thread.spawn(.{ .stack_size = maint_stack }, maintenance, .{ io, &auth_state, &manager }) catch null;
 
-    std.debug.print("my-tty 监听 http://{s}:{d}  shell={s}  会话={d}天/{d}h  连接≤{d}  保持={d}分钟\n", .{
+    std.debug.print("my-tty 监听 http://{s}:{d}  shell={s}  会话={d}天/{d}h  连接上限={d}(0=不限)  保持={d}分钟\n", .{
         cfg.host,
         cfg.port,
         cfg.shell,
@@ -87,9 +92,13 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
             continue;
         }
 
-        conn.connAdd(io, stream.socket.handle);
+        conn.connAdd(io, stream.socket.handle) catch {
+            conn.release();
+            stream.close(io);
+            continue;
+        };
         conn.tuneSocket(stream.socket.handle);
-        const thread = std.Thread.spawn(.{}, connection.main, .{
+        const thread = std.Thread.spawn(.{ .stack_size = connection_stack }, connection.main, .{
             io, gpa, stream, cfg, &auth_state, &manager,
         }) catch {
             conn.connRemove(io, stream.socket.handle);

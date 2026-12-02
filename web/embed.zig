@@ -9,6 +9,7 @@
 pub const index_html = @embedFile("index.html");
 pub const app_entry = @embedFile("app.js");
 pub const js_app_state = @embedFile("js/app-state.js");
+pub const js_http_client = @embedFile("js/http-client.js");
 pub const js_tab_bar = @embedFile("js/tab-bar.js");
 pub const js_theme = @embedFile("js/theme.js");
 pub const js_terminal_pane = @embedFile("js/terminal-pane.js");

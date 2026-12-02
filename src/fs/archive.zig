@@ -32,6 +32,7 @@ pub fn archive(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     };
 
     var stream_buf: [64 * 1024]u8 = undefined;
+    var file_buf: [64 * 1024]u8 = undefined;
     var body = try request.respondStreaming(&stream_buf, .{
         .respond_options = .{
             .extra_headers = &headers,
@@ -42,7 +43,7 @@ pub fn archive(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     var tw: std.tar.Writer = .{ .underlying_writer = &body.writer };
     tw.setRoot(root_name) catch return error.WriteFailed;
     var state: TarState = .{};
-    try walkTar(io, arena, &tw, &state, abs, "", 0);
+    try walkTar(io, arena, &tw, &state, abs, "", 0, &file_buf);
     if (state.truncated) {
         // 不能中途直接断流（客户端会当成损坏的 tar）；写完截止点再补一个说明文件。
         tw.writeFileBytes(
@@ -70,6 +71,7 @@ fn walkTar(
     dir_abs: []const u8,
     prefix: []const u8,
     depth: u32,
+    file_buf: *[64 * 1024]u8,
 ) !void {
     if (state.truncated) return;
     if (depth > 64) {
@@ -98,7 +100,7 @@ fn walkTar(
                 state.entries += 1;
                 tw.writeDir(sub, .{}) catch return error.WriteFailed;
                 const child_abs = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_abs, entry.name });
-                try walkTar(io, alloc, tw, state, child_abs, sub, depth + 1);
+                try walkTar(io, alloc, tw, state, child_abs, sub, depth + 1, file_buf);
             },
             .file => {
                 var file = dir.openFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
@@ -112,8 +114,7 @@ fn walkTar(
                 }
                 state.entries += 1;
                 state.bytes += st.size;
-                var buf: [64 * 1024]u8 = undefined;
-                var fr = file.reader(io, &buf);
+                var fr = file.reader(io, file_buf[0..]);
                 // 这里一旦开始写 tar 头，读失败就不能再 continue：否则后续
                 // 内容会错位，finish/end 甚至可能触发 unreachable。直接让
                 // 连接关闭，客户端看到的是截断的 HTTP 响应而不是损坏的 tar。

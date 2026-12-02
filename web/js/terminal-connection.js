@@ -1,4 +1,5 @@
 import { loginOverlay, promptOverlay, store, wsBase } from "./app-state.js";
+import { fetchWithTimeout } from "./http-client.js";
 import { showLogin, started, stopAuthKeepalive } from "./authentication.js";
 import { api, notice } from "./file-api.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
@@ -124,7 +125,7 @@ export function connectPane(pane) {
     // WebSocket 握手 401 在浏览器里只会变成 1006；用状态接口区分“掉线”和
     // “登录过期”，避免过期后无限重连。
     try {
-      const res = await fetch("/api/auth/status", { cache: "no-store" });
+      const res = await fetchWithTimeout("/api/auth/status", { cache: "no-store" }, 5000);
       if (pane.ws && pane.ws !== ws) return;
       if (!started || !pane.el.isConnected) return;
       if (res.status === 401) {

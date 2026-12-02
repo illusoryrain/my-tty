@@ -11,6 +11,9 @@ const ids = @import("term/protocol_ids.zig");
 const parseSessionId = ids.parseSessionId;
 const parseOffset = ids.parseOffset;
 
+const writer_stack = 128 * 1024;
+const pump_read_bytes = 64 * 1024;
+
 pub const Attachment = struct {
     io: Io,
     gpa: Allocator,
@@ -29,6 +32,7 @@ pub const Attachment = struct {
     out_mutex: Io.Mutex = .init,
     out_cond: Io.Condition = .init,
     out_queue: std.ArrayList(Frame) = .empty,
+    out_head: usize = 0,
     out_bytes: usize = 0,
     out_closed: bool = false,
     writer: ?std.Thread = null,
@@ -43,7 +47,7 @@ pub const Attachment = struct {
     };
 
     pub fn startWriter(self: *Attachment) !void {
-        self.writer = try std.Thread.spawn(.{}, writerLoop, .{self});
+        self.writer = try std.Thread.spawn(.{ .stack_size = writer_stack }, writerLoop, .{self});
     }
 
     pub fn stopWriter(self: *Attachment) void {
@@ -65,17 +69,31 @@ pub const Attachment = struct {
     pub fn dropQueued(self: *Attachment) void {
         self.out_mutex.lockUncancelable(self.io);
         defer self.out_mutex.unlock(self.io);
-        for (self.out_queue.items) |frame| self.gpa.free(frame.data);
+        for (self.out_queue.items[self.out_head..]) |frame| self.gpa.free(frame.data);
         self.out_queue.clearRetainingCapacity();
+        self.out_head = 0;
         self.out_bytes = 0;
+    }
+
+    fn compactLocked(self: *Attachment) void {
+        if (self.out_head == 0) return;
+        const pending = self.out_queue.items.len - self.out_head;
+        if (pending == 0) {
+            self.out_queue.clearRetainingCapacity();
+        } else {
+            std.mem.copyForwards(Frame, self.out_queue.items[0..pending], self.out_queue.items[self.out_head..]);
+            self.out_queue.items.len = pending;
+        }
+        self.out_head = 0;
     }
 
     fn deinitQueue(self: *Attachment) void {
         self.out_mutex.lockUncancelable(self.io);
         defer self.out_mutex.unlock(self.io);
-        for (self.out_queue.items) |frame| self.gpa.free(frame.data);
+        for (self.out_queue.items[self.out_head..]) |frame| self.gpa.free(frame.data);
         self.out_queue.deinit(self.gpa);
         self.out_queue = .empty;
+        self.out_head = 0;
         self.out_bytes = 0;
     }
 
@@ -84,6 +102,7 @@ pub const Attachment = struct {
         self.out_mutex.lockUncancelable(self.io);
         defer self.out_mutex.unlock(self.io);
         if (self.out_closed) return error.Closed;
+        self.compactLocked();
         if (self.out_queue.items.len >= max_out_frames) return error.QueueFull;
         if (self.out_bytes + data.len > max_out_bytes) return error.QueueFull;
         const copy = self.gpa.dupe(u8, data) catch return error.OutOfMemory;
@@ -102,15 +121,22 @@ pub const Attachment = struct {
     fn writerLoop(self: *Attachment) void {
         while (true) {
             self.out_mutex.lockUncancelable(self.io);
-            while (self.out_queue.items.len == 0 and !self.out_closed) {
+            while (self.out_head == self.out_queue.items.len and !self.out_closed) {
                 self.out_cond.waitUncancelable(self.io, &self.out_mutex);
             }
-            if (self.out_queue.items.len == 0 and self.out_closed) {
+            if (self.out_head == self.out_queue.items.len) {
+                self.out_queue.clearRetainingCapacity();
+                self.out_head = 0;
                 self.out_mutex.unlock(self.io);
                 return;
             }
-            const frame = self.out_queue.orderedRemove(0);
+            const frame = self.out_queue.items[self.out_head];
+            self.out_head += 1;
             self.out_bytes -= frame.data.len;
+            if (self.out_head == self.out_queue.items.len) {
+                self.out_queue.clearRetainingCapacity();
+                self.out_head = 0;
+            }
             self.out_mutex.unlock(self.io);
 
             self.send_mutex.lockUncancelable(self.io);
@@ -175,6 +201,11 @@ pub const Session = struct {
     closing: bool = false,
     /// destroy 时置位，让 pump 的 poll 循环尽快退出。
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 正在 stop 的调用者数量；sweep 看到非 0 时不能回收 Session。
+    stop_refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    stop_mutex: Io.Mutex = .init,
+    /// 唤醒 pump 的 eventfd；-1 表示创建失败，退回 poll 超时。
+    wake_fd: posix.fd_t = -1,
     closed: bool = false,
     closed_ns: i96 = 0,
     last_activity_ns: i96 = 0,
@@ -311,19 +342,24 @@ pub fn refreshCwd(s: *Session, force: bool) void {
 }
 
 pub fn pump(s: *Session) void {
-    var read_buf: [8192]u8 = undefined;
-    var fds = [_]posix.pollfd{.{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 }};
-    // 500ms 一跳保证 stop 时的响应；cwd 每两跳查一次，空闲 /proc 读取减半。
+    var read_buf: [pump_read_bytes]u8 = undefined;
+    var fds = [_]posix.pollfd{
+        .{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = s.wake_fd, .events = posix.POLL.IN, .revents = 0 },
+    };
+    // 500ms 一跳保证 cwd 轮询；stop 会写 wake_fd，不必等超时。
     var idle_ticks: u8 = 0;
     var last_cwd_ns: i96 = 0;
     while (!s.stopping.load(.acquire)) {
         fds[0].revents = 0;
+        fds[1].revents = 0;
         const ready = posix.poll(&fds, 500) catch break;
         if (ready == 0) {
             idle_ticks +%= 1;
             if (idle_ticks % 2 == 1) refreshCwd(s, false);
             continue;
         }
+        if (fds[1].revents != 0) break;
         idle_ticks = 0;
         if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) == 0) continue;
         const n = posix.read(s.master, &read_buf) catch |err| switch (err) {

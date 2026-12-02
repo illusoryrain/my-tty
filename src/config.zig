@@ -25,10 +25,10 @@ pub const Config = struct {
     session_ttl_days: u32 = 7,
     /// 会话空闲超时（小时）；0 表示只看绝对有效期。
     session_idle_hours: u32 = 24,
-    /// 最大并发 TCP 连接数。
-    max_connections: u32 = 64,
-    /// 同时存在的终端会话上限，防止一次误操作 fork 出几百个 shell。
-    max_sessions: u32 = 16,
+    /// 最大并发 TCP 连接数；0 表示不限制，由部署层（ulimit/cgroup/反向代理）决定。
+    max_connections: u32 = 0,
+    /// 同时存在的终端会话上限；0 表示不限制，由部署层决定。
+    max_sessions: u32 = 0,
     /// 前端断开后 shell 的保留时间（分钟）；0 表示断开即回收。
     pty_idle_minutes: u32 = 30,
     /// 子进程继承的环境变量。
@@ -38,14 +38,12 @@ pub const Config = struct {
         UnknownArgument,
         InvalidPort,
         InvalidNumber,
-        InvalidMaxSessions,
         InvalidHost,
         EmptyPassword,
         WeakPassword,
         InvalidShell,
         ShellNotFound,
         InvalidSessionTtl,
-        InvalidMaxConnections,
         InvalidPtyIdle,
         ConfigReadFailed,
         ConfigInvalid,
@@ -65,9 +63,9 @@ pub const Config = struct {
         \\  --version            显示版本
         \\  --session-ttl-days <n>  登录有效期，默认 7 天
         \\  --session-idle-hours <n>  空闲超时，默认 24 小时（0 关闭）
-        \\  --max-connections <n>  最大并发连接，默认 64
+        \\  --max-connections <n>  最大并发连接，0 = 不限制（默认 0）
         \\  --check-config       只校验配置，然后退出
-        \\  --max-sessions <n>   并发会话上限（默认 16）
+        \\  --max-sessions <n>   同时存在的终端会话上限，0 = 不限制（默认 0）
         \\  --pty-idle-minutes <n>  断开后保留 shell 的分钟数（默认 30，0 关闭）
         \\  -h, --help           显示本帮助
         \\
@@ -79,8 +77,8 @@ pub const Config = struct {
         \\    "password": "replace-with-a-long-random-password",
         \\    "session_ttl_days": 7,
         \\    "session_idle_hours": 24,
-        \\    "max_connections": 64,
-        \\    "max_sessions": 16,
+        \\    "max_connections": 0,
+        \\    "max_sessions": 0,
         \\    "pty_idle_minutes": 30
         \\  }
         \\
@@ -187,7 +185,6 @@ pub const Config = struct {
         // 只接受 IPv4 字面量：不做 DNS，配置越简单越好。
         _ = net.IpAddress.parseIp4(cfg.host, cfg.port) catch return error.InvalidHost;
         if (cfg.port == 0) return error.InvalidPort;
-        if (cfg.max_sessions == 0) return error.InvalidMaxSessions;
         if (cfg.password) |p| {
             if (p.len == 0) return error.EmptyPassword;
             if (p.len < 8 or std.mem.eql(u8, p, "change-me") or std.mem.eql(u8, p, "password"))
@@ -195,7 +192,6 @@ pub const Config = struct {
         }
         if (cfg.session_ttl_days == 0 or cfg.session_ttl_days > 365) return error.InvalidSessionTtl;
         if (cfg.session_idle_hours > 8760) return error.InvalidSessionTtl;
-        if (cfg.max_connections == 0 or cfg.max_connections > 4096) return error.InvalidMaxConnections;
         if (cfg.pty_idle_minutes > 10080) return error.InvalidPtyIdle;
     }
 };
@@ -280,14 +276,12 @@ test "constant time equality" {
     try std.testing.expect(!constantTimeEql("abc", "ab"));
 }
 
-test "validate connection and idle bounds" {
+test "connection and session caps are optional" {
     var cfg: Config = .{};
-    try cfg.validate();
-    cfg.max_connections = 0;
-    try std.testing.expectError(error.InvalidMaxConnections, cfg.validate());
-    cfg.max_connections = 4097;
-    try std.testing.expectError(error.InvalidMaxConnections, cfg.validate());
-    cfg.max_connections = 64;
+    try cfg.validate(); // 0 = 不限制
+    cfg.max_connections = std.math.maxInt(u32);
+    cfg.max_sessions = std.math.maxInt(u32);
+    try cfg.validate(); // 没有人为的上限
     cfg.session_idle_hours = 8761;
     try std.testing.expectError(error.InvalidSessionTtl, cfg.validate());
     cfg.session_idle_hours = 24;

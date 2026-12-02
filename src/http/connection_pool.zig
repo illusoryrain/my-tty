@@ -2,6 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 /// HTTP 阶段等待请求头的空闲上限（秒）。
 ///
@@ -16,10 +17,10 @@ pub fn active() u32 {
     return active_connections.load(.acquire);
 }
 
-/// 占用一个连接名额；超过上限时立刻退还并返回 false。
+/// 占用一个连接名额；max = 0 表示不限制，正数才执行显式上限。
 pub fn acquire(max: usize) bool {
     const prev = active_connections.fetchAdd(1, .acq_rel);
-    if (prev >= max) {
+    if (max != 0 and prev >= max) {
         _ = active_connections.fetchSub(1, .acq_rel);
         return false;
     }
@@ -33,46 +34,46 @@ pub fn release() void {
 var conn_mutex: Io.Mutex = .init;
 
 const ConnSlot = struct {
-    fd: posix.fd_t = -1,
     last_ns: i96 = 0,
     /// 0 = 无截止时间；非 0 时到点就 shutdown，用于未登录登录请求的慢 body。
     deadline_ns: i96 = 0,
     waiting_head: bool = false,
 };
-var conn_slots: []ConnSlot = &.{};
 
-/// 启动时按 `max_connections` 分配连接表；默认 64，而不是固定 4096。
-pub fn initSlots(gpa: std.mem.Allocator, max: usize) !void {
-    const slots = try gpa.alloc(ConnSlot, @intCast(max));
-    for (slots) |*s| s.* = .{};
-    conn_slots = slots;
+/// 用 fd 直接索引连接表，连接数由部署层控制，应用不预先分配固定槽位。
+var conn_gpa: Allocator = undefined;
+var conn_slots: std.AutoHashMapUnmanaged(posix.fd_t, ConnSlot) = .empty;
+
+pub fn init(gpa: Allocator) !void {
+    conn_gpa = gpa;
+    conn_slots = .empty;
+    try conn_slots.ensureTotalCapacity(gpa, 64);
 }
 
-pub fn deinitSlots(gpa: std.mem.Allocator) void {
-    gpa.free(conn_slots);
-    conn_slots = &.{};
+pub fn deinit(gpa: Allocator) void {
+    conn_slots.deinit(gpa);
+    conn_slots = .empty;
 }
 
 pub fn monotonicNs(io: Io) i96 {
     return Io.Clock.awake.now(io).nanoseconds;
 }
-/// 登记一条已接受的连接；表满时也返回（该连接只是不参与超时/退出唤醒）。
-pub fn connAdd(io: Io, fd: posix.fd_t) void {
+
+fn addLocked(io: Io, fd: posix.fd_t) !void {
+    const ts = monotonicNs(io);
+    const gop = try conn_slots.getOrPut(conn_gpa, fd);
+    if (gop.found_existing) {
+        gop.value_ptr.last_ns = ts;
+    } else {
+        gop.value_ptr.* = .{ .last_ns = ts };
+    }
+}
+
+/// 登记一条已接受的连接。登记失败时调用方应关闭连接。
+pub fn connAdd(io: Io, fd: posix.fd_t) !void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    const ts = monotonicNs(io);
-    for (conn_slots) |*s| {
-        if (s.fd == fd) {
-            s.last_ns = ts;
-            return;
-        }
-    }
-    for (conn_slots) |*s| {
-        if (s.fd < 0) {
-            s.* = .{ .fd = fd, .last_ns = ts };
-            return;
-        }
-    }
+    try addLocked(io, fd);
 }
 
 /// 标记连接正在等请求头。
@@ -80,18 +81,12 @@ pub fn armIdle(io: Io, fd: posix.fd_t) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
     const ts = monotonicNs(io);
-    for (conn_slots) |*s| {
-        if (s.fd == fd) {
-            s.waiting_head = true;
-            s.last_ns = ts;
-            return;
-        }
-    }
-    for (conn_slots) |*s| {
-        if (s.fd < 0) {
-            s.* = .{ .fd = fd, .last_ns = ts, .waiting_head = true };
-            return;
-        }
+    const gop = conn_slots.getOrPut(conn_gpa, fd) catch return;
+    if (gop.found_existing) {
+        gop.value_ptr.waiting_head = true;
+        gop.value_ptr.last_ns = ts;
+    } else {
+        gop.value_ptr.* = .{ .waiting_head = true, .last_ns = ts };
     }
 }
 
@@ -99,53 +94,42 @@ pub fn armIdle(io: Io, fd: posix.fd_t) void {
 pub fn disarmIdle(io: Io, fd: posix.fd_t) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    for (conn_slots) |*s| {
-        if (s.fd == fd) s.waiting_head = false;
-    }
+    if (conn_slots.getPtr(fd)) |s| s.waiting_head = false;
 }
 
 /// 给一个连接设置整体截止时间（秒）；用于登录这种小 body 的请求。
 pub fn connSetDeadline(io: Io, fd: posix.fd_t, seconds: i96) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    const ts = monotonicNs(io);
-    for (conn_slots) |*s| {
-        if (s.fd == fd) {
-            s.deadline_ns = ts + seconds * std.time.ns_per_s;
-            return;
-        }
+    if (conn_slots.getPtr(fd)) |s| {
+        s.deadline_ns = monotonicNs(io) + seconds * std.time.ns_per_s;
     }
 }
 
 pub fn connClearDeadline(io: Io, fd: posix.fd_t) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    for (conn_slots) |*s| {
-        if (s.fd == fd) s.deadline_ns = 0;
-    }
+    if (conn_slots.getPtr(fd)) |s| s.deadline_ns = 0;
 }
 
 pub fn connRemove(io: Io, fd: posix.fd_t) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    for (conn_slots) |*s| {
-        if (s.fd == fd) {
-            s.* = .{};
-            return;
-        }
-    }
+    _ = conn_slots.remove(fd);
 }
 
 pub fn sweepIdleConnections(io: Io) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
     const ts = monotonicNs(io);
-    for (conn_slots) |*s| {
-        if (s.fd < 0) continue;
+    var it = conn_slots.iterator();
+    while (it.next()) |entry| {
+        const fd = entry.key_ptr.*;
+        const s = entry.value_ptr;
         if (s.waiting_head and ts - s.last_ns > idle_seconds * std.time.ns_per_s) {
-            _ = linux.shutdown(s.fd, 2); // 唤醒阻塞在 receiveHead 的线程
+            _ = linux.shutdown(fd, 2); // 唤醒阻塞在 receiveHead 的线程
         } else if (s.deadline_ns != 0 and ts > s.deadline_ns) {
-            _ = linux.shutdown(s.fd, 2); // 请求整体超时（慢 body）
+            _ = linux.shutdown(fd, 2); // 请求整体超时（慢 body）
         }
     }
 }
@@ -170,7 +154,25 @@ pub fn tuneSocket(fd: posix.fd_t) void {
 pub fn shutdownAllConnections(io: Io) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    for (conn_slots) |*s| {
-        if (s.fd >= 0) _ = linux.shutdown(s.fd, 2);
+    var it = conn_slots.keyIterator();
+    while (it.next()) |fd| {
+        _ = linux.shutdown(fd.*, 2);
     }
+}
+
+test "zero max means unlimited" {
+    try std.testing.expect(acquire(0));
+    try std.testing.expect(acquire(0));
+    try std.testing.expectEqual(@as(u32, 2), active());
+    release();
+    release();
+    try std.testing.expectEqual(@as(u32, 0), active());
+}
+
+test "positive max still rejects excess connections" {
+    try std.testing.expect(acquire(1));
+    try std.testing.expect(!acquire(1));
+    try std.testing.expectEqual(@as(u32, 1), active());
+    release();
+    try std.testing.expectEqual(@as(u32, 0), active());
 }

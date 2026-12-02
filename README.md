@@ -78,8 +78,8 @@ release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，避�
   "password": "replace-with-a-long-random-password",
   "session_ttl_days": 7,
   "session_idle_hours": 24,
-  "max_connections": 64,
-  "max_sessions": 16,
+  "max_connections": 0,
+  "max_sessions": 0,
   "pty_idle_minutes": 30
 }
 ```
@@ -87,6 +87,9 @@ release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，避�
 环境变量：`MYTTY_CONFIG`、`MYTTY_HOST`、`MYTTY_PORT`、`MYTTY_SHELL`、
 `MYTTY_PASSWORD`、`MYTTY_SESSION_TTL_DAYS`、`MYTTY_SESSION_IDLE_HOURS`、
 `MYTTY_MAX_CONNECTIONS`、`MYTTY_MAX_SESSIONS`、`MYTTY_PTY_IDLE_MINUTES`。
+`max_connections` 和 `max_sessions` 默认都是 `0`，表示不限制：并发连接数和
+终端会话数由部署层（ulimit、cgroup、反向代理、内存）决定。需要硬上限时再设
+正整数，应用不会强加 64/16 之类的默认值。
 完整参数见 `my-tty --help`；仓库里有一份 `my-tty.example.json`。
 `my-tty --check-config` 只校验配置，不启动服务。
 
@@ -169,7 +172,7 @@ ExecStart=/usr/local/bin/my-tty --config /etc/my-tty/my-tty.json
 - “注销”（PC 左侧图标栏 / 移动端顶栏）会同时清除服务端会话与 Cookie；所有终端随之关闭。
 - 会话只存在内存中，进程重启后需要重新登录；一次性 WS 票据 30 秒失效。
   终端会话同样是内存态，进程重启后 shell 不会保留。
-- 并发连接数默认上限 64。
+- 并发连接数默认不限制；`max_connections > 0` 时才启用显式上限。
 
 ## 文件管理与编辑
 
@@ -212,7 +215,7 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 
 ## 标签页
 
-终端区域顶部是标签栏，`＋` 新建标签页（最多 8 个），点标签切换，标签右侧 `✕` 关闭。
+终端区域顶部是标签栏，`＋` 新建标签页，点标签切换，标签右侧 `✕` 关闭。
 `＋` 紧跟在最后一个标签后面；宽度放不下时，最旧的标签会折叠到左侧的 `⋯` 下拉菜单，
 当前标签始终可见。每个标签页有自己独立的 1–4 个分屏、分栏比例和当前 pane；
 切换标签不会断开后台标签页的 WebSocket，也不会丢终端输出。关闭标签页会结束
@@ -220,7 +223,8 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 
 标签列表和每个 pane 的会话 id 保存在 `sessionStorage`：刷新页面后会恢复标签页并
 重新接回原来的 shell；服务端进程重启后会话失效，标签页仍在但会得到新 shell。
-标签页里的 pane 总数受服务端 `max_sessions`（默认 16）限制。
+标签页里的 pane 总数受分屏上限 4 限制；标签页数量不设上限。服务端默认不限制
+会话数，只有显式设置 `max_sessions > 0` 时才启用会话上限。
 
 复制/粘贴是终端语义：
 
@@ -253,7 +257,7 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 - 断开后保留 `--pty-idle-minutes`（默认 30 分钟，0 = 断开即回收）；关掉分屏按钮
   或注销会立即结束对应 shell。
 - 会话只在内存里，服务端进程重启后全部失效（重新连接会得到新 shell）。
-- 最多同时保留 `max_sessions` 个会话；超出时优先淘汰已退出、最久没活动的空闲会话。
+- 默认不限制同时保留的会话数；显式设置 `max_sessions > 0` 时，超出会优先淘汰已退出、最久没活动的空闲会话。
 
 ## 日志
 
@@ -290,7 +294,7 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 - 静态资源/未知路径不接受请求体；未登录的 API 请求不会为了 keep-alive 去读取
   可能永远发不完的 body。
 - `SIGTERM`/`SIGINT` 会停止 accept、回收所有 PTY 后退出。
-- 会话数受 `max_sessions` 限制；分屏上限 4。
+- 默认不限制会话数；只有 `max_sessions > 0` 时才启用上限。分屏上限 4。
 - 登录失败限速、账户锁定和失败退避不是本项目功能。单进程只负责密码校验；
   爆破防护交给反向代理、防火墙或 fail2ban。这是已接受的非目标，不再作为
   安全审计问题提出。

@@ -26,6 +26,12 @@ export function downloadArchive(path, name) {
 
 const upload_limit = 64 * 1024 * 1024;
 
+/// 与服务端上传截止时间同一量级：120s + 每 32 KiB 1s，最多 1 小时。
+function uploadTimeoutMs(file) {
+  const seconds = Math.min(3600, 120 + Math.ceil(file.size / (32 * 1024)));
+  return Math.max(30000, seconds * 1000);
+}
+
 function showUploadProgress(show, fraction, text) {
   uploadProgress.hidden = !show;
   if (!show) return;
@@ -42,6 +48,7 @@ function uploadOne(file, targetDir, batch) {
     batch.xhr = xhr;
     xhr.open("PUT", url);
     xhr.responseType = "text";
+    xhr.timeout = uploadTimeoutMs(file);
     const total = file.size || 1; // 0 字节文件也不能让进度变成 NaN%
     xhr.upload.onprogress = (ev) => {
       if (!ev.lengthComputable) return;
@@ -61,6 +68,7 @@ function uploadOne(file, targetDir, batch) {
       reject(new Error(data.error || `HTTP ${xhr.status}`));
     };
     xhr.onerror = () => reject(new Error("network"));
+    xhr.ontimeout = () => reject(new Error("timeout"));
     xhr.onabort = () => reject(new Error("cancelled"));
     xhr.send(file);
   });

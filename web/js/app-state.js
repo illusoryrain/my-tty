@@ -1,5 +1,4 @@
 export const MAX_PANES = 4;
-export const MAX_TABS = 8;
 
 export const workspace = document.getElementById("workspace");
 export const tabStripEl = document.getElementById("tab-strip");

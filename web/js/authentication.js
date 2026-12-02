@@ -1,9 +1,10 @@
-import { MAX_PANES, MAX_TABS, loginError, loginForm, loginOverlay, loginPassword, loginSubmit, logoutBtn, store } from "./app-state.js";
+import { MAX_PANES, loginError, loginForm, loginOverlay, loginPassword, loginSubmit, logoutBtn, store } from "./app-state.js";
+import { fetchWithTimeout } from "./http-client.js";
 import { askConfirm } from "./file-actions.js";
 import { api, notice } from "./file-api.js";
 import { refreshFiles } from "./file-browser.js";
 import { hideSplitters, layout, setTabSplit } from "./pane-layout.js";
-import { activateTab, addTab, layoutTabs, newTab, resetTabs, tabs, updateTabHint } from "./tab-bar.js";
+import { activateTab, addTab, layoutTabs, newTab, resetTabs, tabs } from "./tab-bar.js";
 import { retryDeadPanes, sendPing } from "./terminal-connection.js";
 import { clearPanes, createPane, markAuthStopped, panes, removePane, restoreActivePane, updateSummary } from "./terminal-pane.js";
 
@@ -58,7 +59,7 @@ function restoreTabs() {
   } catch (_) {}
 
   if (saved && Array.isArray(saved.tabs) && saved.tabs.length) {
-    for (const t of saved.tabs.slice(0, MAX_TABS)) {
+    for (const t of saved.tabs) {
       const tab = addTab();
       if (!tab) break;
       const sx = Number(t && t.x);
@@ -105,7 +106,6 @@ function stopApp() {
   resetTabs();
   clearPanes();
   hideSplitters();
-  updateTabHint();
   updateSummary();
   try {
     sessionStorage.removeItem("myttty.tabs");
@@ -114,6 +114,8 @@ function stopApp() {
 }
 
 const AUTH_CHECK_MS = 5 * 60 * 1000;
+const AUTH_STATUS_TIMEOUT_MS = 5000;
+const AUTH_REQUEST_TIMEOUT_MS = 15000;
 let authCheckTimer = null;
 
 /// 页面开着就一直保持登录会话活跃。
@@ -125,7 +127,7 @@ function startAuthKeepalive() {
   authCheckTimer = setInterval(async () => {
     const epoch = authEpoch;
     try {
-      const res = await fetch("/api/auth/status", { cache: "no-store" });
+      const res = await fetchWithTimeout("/api/auth/status", { cache: "no-store" }, AUTH_STATUS_TIMEOUT_MS);
       if (epoch !== authEpoch || !started) return;
       if (res.status === 401) {
         markAuthStopped();
@@ -151,7 +153,7 @@ async function refreshAuth(attempt = 0, epoch = authEpoch) {
   if (epoch !== authEpoch) return;
   try {
     // 状态接口本身也要求认证：401 才是“未登录”。
-    const res = await fetch("/api/auth/status", { cache: "no-store" });
+    const res = await fetchWithTimeout("/api/auth/status", { cache: "no-store" }, AUTH_STATUS_TIMEOUT_MS);
     if (epoch !== authEpoch) return;
     if (res.ok) {
       startApp();
@@ -184,11 +186,11 @@ loginForm.addEventListener("submit", async (ev) => {
   loginSubmit.disabled = true;
   loginError.textContent = "";
   try {
-    const res = await fetch("/api/auth/login", {
+    const res = await fetchWithTimeout("/api/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password }),
-    });
+    }, AUTH_REQUEST_TIMEOUT_MS);
     if (!res.ok) {
       loginError.textContent =
         res.status === 401 ? "密码不正确" : `登录失败（HTTP ${res.status}）`;
@@ -217,7 +219,7 @@ logoutBtn.addEventListener("click", async () => {
   logoutBtn.disabled = true;
   let ok = false;
   try {
-    ok = (await fetch("/api/auth/logout", { method: "POST" })).ok;
+    ok = (await fetchWithTimeout("/api/auth/logout", { method: "POST" }, AUTH_REQUEST_TIMEOUT_MS)).ok;
   } catch (_) {}
   logoutBtn.disabled = false;
   if (!ok) {

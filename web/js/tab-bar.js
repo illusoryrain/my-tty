@@ -1,4 +1,4 @@
-import { MAX_TABS, coarsePointer, iconNode, tabAddBtn, tabListEl, tabMenuEl, tabMoreBtn, tabStripEl, workspace } from "./app-state.js";
+import { coarsePointer, iconNode, tabAddBtn, tabListEl, tabMenuEl, tabMoreBtn, tabStripEl, workspace } from "./app-state.js";
 import { updateEditorGutter } from "./editor-line-numbers.js";
 import { askConfirm } from "./file-actions.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
@@ -14,10 +14,6 @@ export function resetTabs() {
   tabs.length = 0;
   activeTab = null;
   tabSeq = 0;
-}
-
-export function updateTabHint() {
-  tabAddBtn.disabled = tabs.length >= MAX_TABS;
 }
 
 function positionTabMenu() {
@@ -139,8 +135,6 @@ export function layoutTabs() {
 }
 
 export function addTab(kind = "terminal") {
-  if (tabs.length >= MAX_TABS) return null;
-
   const el = document.createElement("div");
   el.className = "tab-workspace";
   if (kind === "editor") el.classList.add("editor-workspace");
@@ -186,7 +180,6 @@ export function addTab(kind = "terminal") {
     await closeTab(tab);
   });
 
-  updateTabHint();
   layoutTabs();
   return tab;
 }
@@ -295,7 +288,6 @@ export async function closeTab(tab) {
     else newTab();
   }
 
-  updateTabHint();
   layoutTabs();
   saveSessions();
   if (activeTab) focusActive();

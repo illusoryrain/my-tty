@@ -12,6 +12,88 @@ const treeLoading = new Set();
 /// 并且调用方（例如 applyDir）能等它真正结束再判断成功与否。
 const treeLoads = new Map();
 let treeRootError = false;
+let cachedEntries = 0;
+let cachedBytes = 0;
+
+// 缓存按目录数、条目总数和名字字节数三重限制；只看目录数时，几个万项目录
+// 就能吃掉大量内存。字节数按名字长度加一个固定对象开销估算，不需要精确 GC 大小。
+const MAX_CACHED_DIRS = 256;
+const MAX_CACHED_ENTRIES = 100_000;
+const MAX_CACHED_BYTES = 32 * 1024 * 1024;
+
+function entryCost(entry) {
+  return 64 + (typeof entry.name === "string" ? entry.name.length : 0);
+}
+
+function dataCost(data) {
+  let bytes = 0;
+  for (const entry of data.entries) bytes += entryCost(entry);
+  return bytes;
+}
+
+function cacheDelete(path) {
+  const prev = treeChildren.get(path);
+  if (!prev) return;
+  cachedEntries -= prev.entries.length;
+  cachedBytes -= dataCost(prev);
+  treeChildren.delete(path);
+}
+
+function cacheSet(path, data) {
+  cacheDelete(path);
+  treeChildren.set(path, data);
+  cachedEntries += data.entries.length;
+  cachedBytes += dataCost(data);
+}
+
+function evictTreePath(path) {
+  for (const p of [...treeChildren.keys()]) {
+    if (p === path || p.startsWith(`${path}/`)) cacheDelete(p);
+  }
+  for (const p of [...treeExpanded]) {
+    if (p === path || p.startsWith(`${path}/`)) treeExpanded.delete(p);
+  }
+  treeDirty = true;
+}
+
+// 删除 key 会不会连带删掉 path 自己或它的祖先。
+function coversPath(key, path) {
+  return key !== "" && (path === key || path.startsWith(`${key}/`));
+}
+
+function evictTreeCache(keepPath) {
+  while (
+    treeChildren.size > MAX_CACHED_DIRS ||
+    cachedEntries > MAX_CACHED_ENTRIES ||
+    cachedBytes > MAX_CACHED_BYTES
+  ) {
+    let victim = null;
+    for (const key of treeChildren.keys()) {
+      // 当前目录和刚加载的目录必须保留：一次 applyDir 会并发加载多个前缀，
+      // 先到的结果不能把还有请求在路上的 currentDir 判成“已消失”。祖先目录
+      // 也要保留，否则 evictTreePath 会连带删掉整条当前路径。
+      if (
+        key !== "" &&
+        !coversPath(key, keepPath) &&
+        !coversPath(key, currentDir) &&
+        !treeExpanded.has(key)
+      ) {
+        victim = key;
+        break;
+      }
+    }
+    if (!victim) {
+      for (const key of treeChildren.keys()) {
+        if (key !== "" && !coversPath(key, keepPath) && !coversPath(key, currentDir)) {
+          victim = key;
+          break;
+        }
+      }
+    }
+    if (!victim) break;
+    evictTreePath(victim);
+  }
+}
 export let cwdSyncEnabled = store.get("myttty.cwdSync") !== "0";
 export let filesWidth = parseInt(store.get("myttty.filesWidth") || "300", 10);
 if (!Number.isFinite(filesWidth)) filesWidth = 300;
@@ -100,7 +182,7 @@ export async function refreshFiles(touched) {
       removeMissingDir(item.dir);
     } else {
       treeExpanded.delete(item.dir);
-      treeChildren.delete(item.dir);
+      cacheDelete(item.dir);
       treeDirty = true;
     }
     notice(
@@ -135,17 +217,8 @@ async function loadDir(path) {
   if (!prev || prev.truncated !== result.truncated || !sameEntries(prev.entries, result.entries)) {
     treeDirty = true;
   }
-  treeChildren.set(path, result);
-  // 只缓存最近浏览的目录，避免长时间使用后无限增长；展开中的目录保留，
-  // 否则树里会出现“状态还在展开、子节点却没了”的空洞。
-  if (treeChildren.size > 256) {
-    for (const key of treeChildren.keys()) {
-      if (key !== "" && key !== path && !treeExpanded.has(key)) {
-        treeChildren.delete(key);
-        break;
-      }
-    }
-  }
+  cacheSet(path, result);
+  evictTreeCache(path);
   return result;
 }
 
@@ -189,7 +262,7 @@ function removeMissingDir(path) {
     const name = baseName(path);
     const entries = data.entries.filter((entry) => entry.name !== name);
     if (entries.length !== data.entries.length) {
-      treeChildren.set(parent, { entries, truncated: data.truncated });
+      cacheSet(parent, { entries, truncated: data.truncated });
     }
   }
   dropTreePath(path);
@@ -291,7 +364,7 @@ export function dropTreePath(path) {
     if (p === path || p.startsWith(`${path}/`)) treeExpanded.delete(p);
   }
   for (const p of [...treeChildren.keys()]) {
-    if (p === path || p.startsWith(`${path}/`)) treeChildren.delete(p);
+    if (p === path || p.startsWith(`${path}/`)) cacheDelete(p);
   }
   if (currentDir === path || currentDir.startsWith(`${path}/`)) {
     currentDir = parentOf(path);
@@ -318,12 +391,12 @@ export function rebaseTree(oldPath, newPath) {
   // 先删目标、再搬来源：否则来源的缓存可能搬进目标后又被目标清理删掉。
   const cached = [...treeChildren];
   for (const [p] of cached) {
-    if (p === newPath || p.startsWith(`${newPath}/`)) treeChildren.delete(p);
+    if (p === newPath || p.startsWith(`${newPath}/`)) cacheDelete(p);
   }
   for (const [p, data] of cached) {
     if (p === oldPath || p.startsWith(`${oldPath}/`)) {
-      treeChildren.delete(p);
-      treeChildren.set(mapped(p), data);
+      cacheDelete(p);
+      cacheSet(mapped(p), data);
     }
   }
   if (currentDir === oldPath || currentDir.startsWith(`${oldPath}/`)) {

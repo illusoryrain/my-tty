@@ -13,14 +13,17 @@ pub fn killChild(child: posix.pid_t) void {
 
 /// 杀掉同一 session（sid == shell pid）里的所有进程，包括 job control 拆出去的
 /// 后台作业。只读 /proc/<pid>/stat 的第 6 个字段，Linux 专用。
-pub fn killSessionProcesses(io: Io, sid: posix.pid_t) void {
+///
+/// 多个会话一起销毁时用 `killSessions` 只扫一遍 /proc，避免每会话重复遍历。
+pub fn killSessions(io: Io, sids: []const posix.pid_t) void {
+    if (sids.len == 0) return;
     var proc = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return;
     defer proc.close(io);
 
     var it = proc.iterate();
     while (it.next(io) catch return) |entry| {
         const pid = std.fmt.parseInt(posix.pid_t, entry.name, 10) catch continue;
-        if (pid <= 1 or pid == sid) continue;
+        if (pid <= 1) continue;
 
         var path_buf: [std.fs.max_name_bytes + 16]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "/proc/{s}/stat", .{entry.name}) catch continue;
@@ -49,6 +52,17 @@ pub fn killSessionProcesses(io: Io, sid: posix.pid_t) void {
         _ = fields.next() orelse continue; // pgrp
         const session_text = fields.next() orelse continue;
         const session = std.fmt.parseInt(posix.pid_t, session_text, 10) catch continue;
-        if (session == sid) _ = linux.kill(pid, .KILL);
+        if (pid == session) continue; // shell 本身走 HUP/TERM，避免直接 SIGKILL
+        if (sessionIsOneOf(sids, session)) _ = linux.kill(pid, .KILL);
     }
+}
+
+fn sessionIsOneOf(sids: []const posix.pid_t, session: posix.pid_t) bool {
+    for (sids) |sid| if (sid == session) return true;
+    return false;
+}
+
+pub fn killSessionProcesses(io: Io, sid: posix.pid_t) void {
+    var one = [_]posix.pid_t{sid};
+    killSessions(io, &one);
 }
