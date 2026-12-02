@@ -150,6 +150,10 @@
   min-height: 0;
   padding: 6px 8px;
   overflow: hidden;
+  /* fit addon 用父元素的 computed height/width 算行列，再减去终端元素自身的
+     padding；它假定 padding 在 .xterm 上。这里让父元素报告内容区尺寸，避免把
+     这 12px/16px 的 padding 误算成额外的一行/两列。 */
+  box-sizing: content-box;
 }
 
 .pane-term .xterm {
