@@ -80,6 +80,48 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const copiedInsert = await readClipboard();
   assert(copiedInsert !== "SENTINEL_INSERT_COPY" && copiedInsert.includes("COPY_TOKEN_123"), "Ctrl+Insert copies");
 
+  // Win+V/远程桌面注入的快捷键可能没有 code，只带 key/keyCode；
+  // 不能因此把 Ctrl+V 当成普通控制字符交给 xterm。
+  assert(
+    !(await page.evaluate(() => {
+      const ta = document.querySelector(".pane .xterm-helper-textarea");
+      ta.focus();
+      const ev = new KeyboardEvent("keydown", {
+        key: "v",
+        code: "",
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(ev, "keyCode", { get: () => 86 });
+      Object.defineProperty(ev, "which", { get: () => 86 });
+      ta.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    })),
+    "Ctrl+V without code is left to native paste"
+  );
+
+  assert(
+    !(await page.evaluate(() => {
+      const pane = window.__myttyDebug.panes[0];
+      pane.term.selectAll();
+      const ev = new KeyboardEvent("keydown", {
+        key: "c",
+        code: "",
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(ev, "keyCode", { get: () => 67 });
+      Object.defineProperty(ev, "which", { get: () => 67 });
+      pane.term.textarea.dispatchEvent(ev);
+      const prevented = ev.defaultPrevented;
+      pane.term.clearSelection();
+      return prevented;
+    })),
+    "Ctrl+C with selection and no code uses native copy"
+  );
+
   // 无选区时 Ctrl+C = ^C
   await page.locator(".pane-term").click({ position: { x: 10, y: 10 } });
   await page.keyboard.type("sleep 30\r");

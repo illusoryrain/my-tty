@@ -497,6 +497,14 @@ function consumeKey(event) {
   event.stopPropagation();
 }
 
+/// 系统注入的快捷键（Win+V、远程桌面、自动化工具）可能只带 key/keyCode，
+/// 没有标准 KeyboardEvent.code。不能用 code 单独判断复制/粘贴键。
+function keyMatches(event, code, key, keyCode) {
+  if (event.code === code) return true;
+  if (event.key && event.key.toLowerCase() === key) return true;
+  return event.keyCode === keyCode || event.which === keyCode;
+}
+
 // 可打印字符（不含 Ctrl/Alt/Meta、组合输入和功能键）。
 function isPrintableKeyEvent(event) {
   if (event.ctrlKey || event.altKey || event.metaKey) return false;
@@ -530,23 +538,27 @@ function handleTermKey(event, pane) {
     return false;
   }
 
+  const isCopy = keyMatches(event, "KeyC", "c", 67);
+  const isInsert = keyMatches(event, "Insert", "insert", 45);
+  const isPaste = keyMatches(event, "KeyV", "v", 86);
+
   // Ctrl+Shift+C 必须 preventDefault，否则 Chrome/Edge 会打开 DevTools；
   // 这种显式复制用同步写剪贴板。普通 Ctrl+C / Ctrl+Insert 不拦默认行为，
   // 交给统一的 copy 事件处理，避免异步 Clipboard API 的失败窗口。
-  if (event.ctrlKey && event.shiftKey && event.code === "KeyC") {
+  if (event.ctrlKey && event.shiftKey && isCopy) {
     consumeKey(event);
     if (!copyTextSync(pane.term.getSelection())) console.warn("copy to clipboard failed");
     return false;
   }
 
-  if (event.ctrlKey && !event.shiftKey && !event.altKey && event.code === "KeyC") {
+  if (event.ctrlKey && !event.shiftKey && !event.altKey && isCopy) {
     if (pane.term.getSelection()) return false; // 让浏览器 copy 事件取走终端选区
     return true; // 没有选区：交回 xterm，正常发送 ^C
   }
 
-  if (event.ctrlKey && !event.shiftKey && event.code === "Insert") return false; // 原生 copy 事件
-  if (event.ctrlKey && event.code === "KeyV") return false;
-  if (event.shiftKey && !event.ctrlKey && !event.altKey && event.code === "Insert") return false;
+  if (event.ctrlKey && !event.shiftKey && isInsert) return false; // 原生 copy 事件
+  if (event.ctrlKey && isPaste) return false;
+  if (event.shiftKey && !event.ctrlKey && !event.altKey && isInsert) return false;
 
   if (event.ctrlKey && event.shiftKey && event.code === "KeyF") {
     consumeKey(event);
