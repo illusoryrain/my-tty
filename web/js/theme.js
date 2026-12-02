@@ -16,6 +16,7 @@ export function currentTerminalTheme() {
     cursor: cssVar("--term-cursor"),
     cursorAccent: cssVar("--term-bg"),
     selectionBackground: cssVar("--term-selection"),
+    overviewRulerBorder: "transparent",
     black: cssVar("--ansi-black"),
     red: cssVar("--ansi-red"),
     green: cssVar("--ansi-green"),
