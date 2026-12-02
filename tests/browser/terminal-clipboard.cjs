@@ -61,6 +61,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert(prevented.length > 0 && prevented.every((k) => k.prevented), "Ctrl+Shift+C preventDefault: " + JSON.stringify(prevented));
   await page.evaluate(() => { window.__keys = []; });
 
+  // Ctrl+Insert 也走原生 copy 事件
+  await selectAllWithMouse();
+  await writeClipboard("SENTINEL_INSERT_COPY");
+  await page.keyboard.press("Control+Insert");
+  await page.waitForTimeout(300);
+  const copiedInsert = await readClipboard();
+  assert(copiedInsert !== "SENTINEL_INSERT_COPY" && copiedInsert.includes("COPY_TOKEN_123"), "Ctrl+Insert copies");
+
   // 无选区时 Ctrl+C = ^C
   await page.locator(".pane-term").click({ position: { x: 10, y: 10 } });
   await page.keyboard.type("sleep 30\r");
@@ -115,30 +123,42 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert((await termText()).includes("PASTE_BLURRED_XTERM_TOKEN"), "paste inside .xterm after focus loss reaches terminal");
   await page.keyboard.press("Control+U");
 
-  // 浏览器没有 Clipboard API 时走 textarea 兜底；复制后必须把焦点还给终端。
+  // Ctrl+Shift+C 必须走同步 execCommand，不依赖 Clipboard API；复制后焦点回终端。
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
   });
   await page.locator(".pane .xterm-helper-textarea").focus();
   await page.evaluate(() => window.__myttyDebug.panes[0].term.selectAll());
-  assert((await page.evaluate(() => window.__myttyDebug.panes[0].term.getSelection().length)) > 0, "legacy copy has selection");
-  await page.keyboard.press("Control+C");
+  assert((await page.evaluate(() => window.__myttyDebug.panes[0].term.getSelection().length)) > 0, "sync copy has selection");
+  await page.keyboard.press("Control+Shift+C");
   await page.waitForTimeout(300);
   const focusBack = await page.evaluate(() =>
     document.activeElement === document.querySelector(".pane .xterm-helper-textarea")
   );
-  assert(focusBack, "legacy copy restores terminal focus");
+  assert(focusBack, "sync copy restores terminal focus");
 
-  // 两条复制路径都失败时，选区必须保留，否则用户没有重试机会。
+  // 同步复制失败时，选区必须保留，否则用户没有重试机会。
   await page.evaluate(() => {
     document.execCommand = () => false;
     window.__myttyDebug.panes[0].term.selectAll();
   });
-  await page.keyboard.press("Control+C");
+  await page.keyboard.press("Control+Shift+C");
   await page.waitForTimeout(300);
   assert(
     (await page.evaluate(() => window.__myttyDebug.panes[0].term.getSelection().length)) > 0,
-    "failed copy keeps the selection for retry"
+    "failed sync copy keeps the selection for retry"
+  );
+
+  // 系统剪贴板面板/Alt+Tab 让窗口失焦再回来时，终端焦点应自动恢复。
+  await page.evaluate(() => {
+    const ta = document.querySelector(".pane .xterm-helper-textarea");
+    ta.focus();
+    ta.blur();
+    window.dispatchEvent(new Event("focus"));
+  });
+  assert(
+    await page.evaluate(() => document.activeElement === document.querySelector(".pane .xterm-helper-textarea")),
+    "terminal focus restored after window focus"
   );
 
   assert(errors.length === 0, "console errors: " + errors.join(" | "));

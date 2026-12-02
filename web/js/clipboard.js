@@ -1,24 +1,11 @@
 import { loginOverlay, promptOverlay } from "./app-state.js";
 import { activePane } from "./terminal-pane.js";
 
-/// 返回是否真的写进了剪贴板。调用方据此决定要不要清除终端选区，
-/// 复制失败时保留选区，下一次 Ctrl+C 还能重试。
-export function copyText(text) {
-  if (!text) return Promise.resolve(false);
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    try {
-      return navigator.clipboard.writeText(text).then(
-        () => true,
-        () => legacyCopy(text)
-      );
-    } catch (_) {
-      return Promise.resolve(legacyCopy(text));
-    }
-  }
-  return Promise.resolve(legacyCopy(text));
-}
-
-function legacyCopy(text) {
+/// 同步写剪贴板。只用于必须 preventDefault 的显式复制快捷键
+/// （Ctrl+Shift+C，避免触发 DevTools）；普通 Ctrl+C/Insert/Cmd+C 走浏览器
+/// 原生 copy 事件，不需要权限，也不会有异步失败窗口。
+export function copyTextSync(text) {
+  if (!text) return false;
   const previous = document.activeElement;
   const ta = document.createElement("textarea");
   ta.value = text;
@@ -36,19 +23,48 @@ function legacyCopy(text) {
   return ok;
 }
 
-// Windows 剪贴板历史（Win+V）关闭面板后，paste 事件有时落在 body，
-// 而不是 xterm 的 textarea；xterm 只监听自己的元素，会完全收不到。
-// 这不是普通 Ctrl+V 的路径（那条仍由 xterm 处理），只在目标不是输入框/终端时兜底。
+function isEditable(target) {
+  return target instanceof Element && !!target.closest("input, textarea, [contenteditable='true']");
+}
+
+/// 终端选区只在终端确实拥有焦点/事件来自终端区域时才参与复制，
+/// 避免页面其他地方的原生选择被终端选区抢走。
+function terminalSelectionForCopy(ev) {
+  if (!activePane) return null;
+  const textarea = activePane.term.textarea;
+  const target = ev.target;
+  const focusedTerminal = document.activeElement === textarea;
+  const insideTerminal = target instanceof Element && !!target.closest(".pane-term");
+  if (!focusedTerminal && !insideTerminal) return null;
+  if (isEditable(target) && target !== textarea) return null;
+  return activePane.term.getSelection() || null;
+}
+
+// 单一复制路径：浏览器发起 copy 事件时，把 xterm 的内部选区同步写进
+// clipboardData。Ctrl+C、Ctrl+Insert、macOS Cmd+C 都走这里，不依赖异步
+// Clipboard API，也不存在“写失败但选区已经清掉”的窗口。
+document.addEventListener(
+  "copy",
+  (ev) => {
+    if (!loginOverlay.hidden || !promptOverlay.hidden) return;
+    const text = terminalSelectionForCopy(ev);
+    if (!text || !ev.clipboardData) return;
+    ev.clipboardData.setData("text/plain", text);
+    ev.preventDefault();
+    activePane.term.clearSelection();
+  },
+  true
+);
+
+// 兜底：Win+V 等系统剪贴板面板关闭后，paste 可能落在 body 或已经失焦的
+// .xterm 区域。正常的 Ctrl+V 仍由 xterm 的 textarea 处理。
 document.addEventListener(
   "paste",
   (ev) => {
     if (ev.defaultPrevented || !activePane) return;
     if (!loginOverlay.hidden || !promptOverlay.hidden) return;
     const target = ev.target;
-    // 普通输入框/编辑器让浏览器自己处理。
-    if (target instanceof Element && target.closest("input, textarea, [contenteditable='true']")) return;
-    // xterm 的 textarea 有焦点时由 xterm 处理；Win+V 会先把焦点拿走，
-    // 此时事件可能落在 .xterm 区域但 textarea 已失焦，必须由这里兜底。
+    if (isEditable(target)) return;
     if (
       target instanceof Element &&
       target.closest(".xterm") &&
@@ -63,3 +79,20 @@ document.addEventListener(
   },
   true
 );
+
+// Win+V 会把焦点交给系统面板；面板关闭后浏览器窗口重新获得焦点时，
+// 如果丢失前焦点就在终端里，把焦点还给终端，下一次原生 paste 才有目标。
+let terminalWasFocused = false;
+document.addEventListener(
+  "focusin",
+  (ev) => {
+    terminalWasFocused = !!activePane && ev.target === activePane.term.textarea;
+  },
+  true
+);
+
+window.addEventListener("focus", () => {
+  if (!terminalWasFocused || !activePane) return;
+  if (!loginOverlay.hidden || !promptOverlay.hidden) return;
+  if (activePane.el.isConnected) activePane.term.focus();
+});
