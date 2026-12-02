@@ -535,7 +535,9 @@ function handleTermKey(event, pane) {
     (event.ctrlKey && !event.shiftKey && event.code === "Insert");
   if (explicitCopy) {
     consumeKey(event);
-    copyText(pane.term.getSelection());
+    copyText(pane.term.getSelection()).then((ok) => {
+      if (!ok) console.warn("copy to clipboard failed");
+    });
     return false;
   }
 
@@ -543,9 +545,11 @@ function handleTermKey(event, pane) {
     const selection = pane.term.getSelection();
     if (selection) {
       consumeKey(event);
-      copyText(selection);
-      // 复制后清掉选区：这样下一次 Ctrl+C 就是中断，而不是重复复制。
-      pane.term.clearSelection();
+      copyText(selection).then((ok) => {
+        // 只有确定写进剪贴板才清选区；失败时保留，下一次 Ctrl+C 可重试。
+        if (ok) pane.term.clearSelection();
+        else console.warn("copy to clipboard failed");
+      });
       return false;
     }
     // 没有选区：交回 xterm，正常发送 ^C。

@@ -101,6 +101,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert((await termText()).includes("PASTE_BODY_TOKEN"), "body-target paste reaches terminal");
   await page.keyboard.press("Control+U");
 
+  // Win+V 关闭面板时 xterm textarea 可能已经失焦，paste 事件却落在 .xterm 区域；
+  // 这种情况也必须送到当前终端，不能因为 target.closest('.xterm') 就跳过。
+  await page.evaluate(() => document.querySelector(".pane .xterm-helper-textarea").blur());
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "PASTE_BLURRED_XTERM_TOKEN");
+    document.querySelector(".xterm-screen").dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })
+    );
+  });
+  await page.waitForTimeout(400);
+  assert((await termText()).includes("PASTE_BLURRED_XTERM_TOKEN"), "paste inside .xterm after focus loss reaches terminal");
+  await page.keyboard.press("Control+U");
+
   // 浏览器没有 Clipboard API 时走 textarea 兜底；复制后必须把焦点还给终端。
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
@@ -114,6 +128,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     document.activeElement === document.querySelector(".pane .xterm-helper-textarea")
   );
   assert(focusBack, "legacy copy restores terminal focus");
+
+  // 两条复制路径都失败时，选区必须保留，否则用户没有重试机会。
+  await page.evaluate(() => {
+    document.execCommand = () => false;
+    window.__myttyDebug.panes[0].term.selectAll();
+  });
+  await page.keyboard.press("Control+C");
+  await page.waitForTimeout(300);
+  assert(
+    (await page.evaluate(() => window.__myttyDebug.panes[0].term.getSelection().length)) > 0,
+    "failed copy keeps the selection for retry"
+  );
 
   assert(errors.length === 0, "console errors: " + errors.join(" | "));
   console.log("terminal-clipboard: PASS");
