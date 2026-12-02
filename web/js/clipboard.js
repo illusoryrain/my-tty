@@ -56,25 +56,28 @@ document.addEventListener(
   true
 );
 
-// 兜底：Win+V 等系统剪贴板面板关闭后，paste 可能落在 body 或已经失焦的
-// .xterm 区域。正常的 Ctrl+V 仍由 xterm 的 textarea 处理。
+// 粘贴只有一个入口：所有落到当前终端的 paste 都由这里调用 term.paste()，
+// 不再让 xterm 的 textarea 焦点决定是否能粘贴。Ctrl+V、Shift+Insert、
+// Win+V 以及焦点丢失后落到 body 的事件都走同一条路径；其他输入框/编辑器
+// 和别的 pane 仍走浏览器原生粘贴。
 document.addEventListener(
   "paste",
   (ev) => {
-    if (ev.defaultPrevented || !activePane) return;
+    if (!activePane || !ev.clipboardData) return;
     if (!loginOverlay.hidden || !promptOverlay.hidden) return;
     const target = ev.target;
-    if (isEditable(target)) return;
-    if (
-      target instanceof Element &&
-      target.closest(".xterm") &&
-      document.activeElement === activePane.term.textarea
-    ) {
-      return;
+    const textarea = activePane.term.textarea;
+    const inActiveTerminal =
+      target === textarea ||
+      (target instanceof Element && activePane.termEl.contains(target));
+    if (!inActiveTerminal) {
+      if (isEditable(target)) return;
+      if (target instanceof Element && target.closest(".pane-term")) return;
     }
-    const text = ev.clipboardData && ev.clipboardData.getData("text/plain");
+    const text = ev.clipboardData.getData("text/plain");
     if (!text) return;
     ev.preventDefault();
+    ev.stopImmediatePropagation();
     activePane.term.paste(text);
   },
   true

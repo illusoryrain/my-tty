@@ -14,6 +14,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   await login(page, BASE + "/?debug=1");
 
+  // 所有终端粘贴都必须经过同一个 term.paste() 入口；记录实际路由。
+  await page.evaluate(() => {
+    const pane = window.__myttyDebug.panes[0];
+    const orig = pane.term.paste;
+    window.__termPasteCalls = [];
+    pane.term.paste = function (text) {
+      window.__termPasteCalls.push(text);
+      return orig.call(this, text);
+    };
+  });
+
   const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
   const writeClipboard = (text) => page.evaluate((t) => navigator.clipboard.writeText(t), text);
   const termText = () => page.locator(".xterm-rows").innerText();
@@ -122,6 +133,61 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await page.waitForTimeout(400);
   assert((await termText()).includes("PASTE_BLURRED_XTERM_TOKEN"), "paste inside .xterm after focus loss reaches terminal");
   await page.keyboard.press("Control+U");
+
+  // Win+V 也可能把 paste 直接投给已经失焦的 xterm textarea；这时不能因为
+  // target 是 textarea 就假设 xterm 会处理，必须主动调用 term.paste()。
+  assert(
+    await page.evaluate(() => {
+      const pane = window.__myttyDebug.panes[0];
+      const orig = pane.term.paste;
+      window.__pasteCalled = null;
+      pane.term.paste = function (text) {
+        window.__pasteCalled = text;
+        return orig.call(this, text);
+      };
+      pane.term.textarea.blur();
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "PASTE_BLURRED_TEXTAREA_TOKEN");
+      pane.term.textarea.dispatchEvent(
+        new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })
+      );
+      return true;
+    })
+  );
+  await page.waitForTimeout(400);
+  assert(
+    (await page.evaluate(() => window.__pasteCalled)) === "PASTE_BLURRED_TEXTAREA_TOKEN",
+    "paste targeted at a blurred xterm textarea is routed to term.paste"
+  );
+  assert((await termText()).includes("PASTE_BLURRED_TEXTAREA_TOKEN"), "blurred textarea paste reaches terminal");
+  await page.keyboard.press("Control+U");
+
+  const pastedText = await page.evaluate(() => window.__termPasteCalls.join("\u0000"));
+  for (const token of [
+    "PASTE_V_TOKEN",
+    "PASTE_CSV_TOKEN",
+    "PASTE_INSERT_TOKEN",
+    "PASTE_BODY_TOKEN",
+    "PASTE_BLURRED_XTERM_TOKEN",
+    "PASTE_BLURRED_TEXTAREA_TOKEN",
+  ]) {
+    assert(pastedText.includes(token), `paste routed through term.paste: ${token}`);
+  }
+
+  // 普通输入框不能被终端粘贴入口劫持：查找框仍走浏览器原生粘贴。
+  await page.locator(".pane-term").click();
+  await page.keyboard.press("Control+Shift+F");
+  await page.waitForSelector("#find-bar:not([hidden])");
+  await page.locator("#find-input").focus();
+  await writeClipboard("FIND_INPUT_PASTE_TOKEN");
+  await page.keyboard.press("Control+V");
+  await page.waitForTimeout(300);
+  assert(
+    (await page.locator("#find-input").inputValue()).includes("FIND_INPUT_PASTE_TOKEN"),
+    "paste into the find input stays native"
+  );
+  await page.keyboard.press("Escape");
+  await page.locator(".pane-term").click();
 
   // Ctrl+Shift+C 必须走同步 execCommand，不依赖 Clipboard API；复制后焦点回终端。
   await page.evaluate(() => {
