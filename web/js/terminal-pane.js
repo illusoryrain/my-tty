@@ -87,6 +87,39 @@ export function createPane(initialSession = "", tab = activeTab) {
   term.loadAddon(new WebLinksAddon.WebLinksAddon());
   term.open(termEl);
 
+  // xterm 的 DOM renderer 把 .xterm-screen 和 .xterm-viewport 放在同一层，
+  // 触摸落在 screen 上不会滚动 viewport。把单指纵向拖动换算成 scrollLines。
+  let touchY = 0;
+  let touchScrolling = false;
+  termEl.addEventListener(
+    "touchstart",
+    (ev) => {
+      touchScrolling = false;
+      if (ev.touches.length === 1) touchY = ev.touches[0].clientY;
+    },
+    { passive: true }
+  );
+  termEl.addEventListener(
+    "touchmove",
+    (ev) => {
+      if (ev.touches.length !== 1) return;
+      const screen = termEl.querySelector(".xterm-screen");
+      const cell = screen && term.rows ? screen.getBoundingClientRect().height / term.rows : 0;
+      if (!cell) return;
+      const y = ev.touches[0].clientY;
+      if (!touchScrolling) {
+        if (Math.abs(y - touchY) < 4) return;
+        touchScrolling = true;
+      }
+      const lines = Math.trunc((touchY - y) / cell);
+      if (lines === 0) return;
+      term.scrollLines(lines);
+      touchY -= lines * cell;
+      ev.preventDefault();
+    },
+    { passive: false }
+  );
+
   // xterm 6.0 用 _keyDownSeen 去重：composed 的 insertText 只要该标记为真
   // 就会被忽略。Safari/输入法会出现 keydown 是 229/Process、字符只能靠随后的
   // input 送达；移动端浏览器又可能在 keydown/keypress 已经发出字符后，再派发
