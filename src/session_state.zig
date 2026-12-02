@@ -194,15 +194,13 @@ pub const Session = struct {
     /// 从创建到现在累计输出的字节数。
     total: u64 = 0,
     attachment: ?*Attachment = null,
-    /// 仍可能持有本 Session 指针的 Attachment 数量（包括被顶掉的旧前端）。
-    /// 只有它为 0 时才可以释放 Session。
-    attachments: u32 = 0,
-    /// 已决定销毁，但还有旧 Attachment 未 detach；最后一个 ref 负责真正回收。
+    /// 唯一的生命周期引用计数：sessions 列表、每个 Attachment、每次 stop
+    /// 各持有一个；最后一个 release 负责 join pump、reap 并释放内存。
+    refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    /// 已决定销毁，但还有引用未释放。
     closing: bool = false,
     /// destroy 时置位，让 pump 的 poll 循环尽快退出。
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// 正在 stop 的调用者数量；sweep 看到非 0 时不能回收 Session。
-    stop_refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stop_mutex: Io.Mutex = .init,
     /// 唤醒 pump 的 eventfd；-1 表示创建失败，退回 poll 超时。
     wake_fd: posix.fd_t = -1,

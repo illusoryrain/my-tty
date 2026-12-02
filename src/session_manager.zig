@@ -137,10 +137,8 @@ pub const Manager = struct {
         owner: ?[16]u8,
         auth_state: ?*auth.Auth,
     ) void {
-        var to_stop: std.ArrayList(*Session) = .empty;
-        defer to_stop.deinit(self.gpa);
-        var to_destroy: std.ArrayList(*Session) = .empty;
-        defer to_destroy.deinit(self.gpa);
+        var victims: std.ArrayList(*Session) = .empty;
+        defer victims.deinit(self.gpa);
 
         self.mutex.lockUncancelable(self.io);
         var i: usize = 0;
@@ -153,40 +151,35 @@ pub const Manager = struct {
             else
                 !(auth_state orelse unreachable).sessionValid(&s.auth_session);
 
-            // 同一轮里可能已经标记过；不要每秒重复扫 /proc、重复杀进程。
-            const first = revoke and !s.closing;
-            if (first) {
-                if (s.attachment) |att| self.shutAttachment(att);
-                s.closing = true;
+            if (!revoke) {
+                s.mutex.unlock(self.io);
+                i += 1;
+                continue;
             }
-            const destroy_now = revoke and s.attachment == null and s.attachments == 0;
+
+            if (s.attachment) |att| self.shutAttachment(att);
+            s.closing = true;
+            // 持有一个临时引用，保证 stop/join 期间结构体不会被别的线程回收。
+            self.retain(s);
+            const removed = self.removeLocked(s);
             s.mutex.unlock(self.io);
 
-            if (first) {
-                _ = s.stop_refs.fetchAdd(1, .acq_rel);
-                to_stop.append(self.gpa, s) catch {
-                    _ = s.stop_refs.fetchSub(1, .acq_rel);
-                    // 控制结构 OOM 时退回同步停止；不能把已标记的会话留在列表外。
-                    self.stopSession(s, true);
-                };
-            }
-            if (destroy_now) {
-                // 先成功加入销毁列表，再从会话表移除；加入失败就让 sweep 稍后处理。
-                if (to_destroy.append(self.gpa, s)) |_| {
-                    _ = self.removeLocked(s);
-                } else |_| {
-                    i += 1;
-                }
+            if (removed) {
+                self.release(s);
             } else {
                 i += 1;
             }
+            victims.append(self.gpa, s) catch {
+                // 控制结构 OOM 时退回同步停止；临时引用仍然有效。
+                self.stopSession(s, true);
+                self.release(s);
+            };
         }
         self.mutex.unlock(self.io);
 
         // 所有待停止会话只扫一遍 /proc；真正的 join 也在 manager 锁外完成。
-        self.stopBatch(to_stop.items);
-        for (to_stop.items) |s| _ = s.stop_refs.fetchSub(1, .acq_rel);
-        for (to_destroy.items) |s| self.destroySession(s);
+        self.stopBatch(victims.items);
+        for (victims.items) |s| self.release(s);
 
         // 被接管、正在 retire 的旧前端也要按同一个登录会话关掉。
         self.retire_mutex.lockUncancelable(self.io);
@@ -241,7 +234,7 @@ pub const Manager = struct {
                     const owned = std.mem.eql(u8, &found.auth_session, &att.auth_session);
                     // closed/closing 的会话不能再接；但旧前端可能还持有指针。
                     const reusable = owned and !found.closed and !found.closing;
-                    const busy = found.attachment != null or found.attachments > 0;
+                    const busy = found.attachment != null or found.refs.load(.acquire) > 1;
                     found.mutex.unlock(self.io);
                     if (reusable) break :blk found;
                     // 只回收自己会话组里已经空闲的旧壳；不能销毁别的登录会话。
@@ -279,12 +272,12 @@ pub const Manager = struct {
         }
 
         att.session = session;
-        session.attachments += 1;
+        self.retain(session);
         session.last_activity_ns = self.now();
         _ = self.live_attachments.fetchAdd(1, .acq_rel);
         errdefer {
             att.session = null;
-            if (session.attachments > 0) session.attachments -= 1;
+            self.release(session);
             _ = self.live_attachments.fetchSub(1, .acq_rel);
         }
 
@@ -327,10 +320,10 @@ pub const Manager = struct {
         att.session = null;
         if (session.attachment == att) session.attachment = null;
         session.last_activity_ns = self.now();
-        if (session.attachments > 0) session.attachments -= 1;
         session.mutex.unlock(self.io);
 
         _ = self.live_attachments.fetchSub(1, .acq_rel);
+        self.release(session);
         // closing 且 refs 变为 0 的会话交给 sweep 回收。不在这里拿着裸 Session*
         // 去抢 manager 锁：sweep 可能已经先把它释放，指针身份比较虽然不 deref，
         // 但多一次跨锁生命周期判断只会更脆弱。
@@ -347,38 +340,22 @@ pub const Manager = struct {
         // 先叫醒可能正卡在写终端输出的 pump，再拿 session 锁，避免关闭分屏被慢客户端拖住。
         att.stream.shutdown(self.io, .both) catch {};
 
+        var release_list = false;
         self.mutex.lockUncancelable(self.io);
-
-        // 释放引用必须和 session 的事件在同一把锁下；释放后不再解引用 session。
-        var destroy_now = false;
-        var stop_now = false;
         if (self.containsLocked(session)) {
             session.mutex.lockUncancelable(self.io);
-            const was_current = session.attachment == att;
-            if (was_current) session.attachment = null;
-            if (session.attachments > 0) session.attachments -= 1;
-            const left = session.attachments;
-            if (was_current and left > 0) {
-                // 旧前端被顶掉后还没 detach；先把 shell/pump 停掉，等最后一个 ref。
-                session.closing = true;
-                _ = session.stop_refs.fetchAdd(1, .acq_rel);
-                stop_now = true;
-            } else if (left == 0 and session.attachment == null and
-                (was_current or session.closing))
-            {
-                if (self.removeLocked(session)) destroy_now = true;
-            }
+            if (session.attachment == att) session.attachment = null;
+            session.closing = true;
             session.mutex.unlock(self.io);
+            release_list = self.removeLocked(session);
         }
-
         self.mutex.unlock(self.io);
         _ = self.live_attachments.fetchSub(1, .acq_rel);
 
-        if (stop_now) {
-            self.stopSession(session, true);
-            _ = session.stop_refs.fetchSub(1, .acq_rel);
-        }
-        if (destroy_now) self.destroySession(session);
+        // 先把 shell/pump 停掉；结构体由引用计数保住，最后一次 release 才回收。
+        self.stopSession(session, true);
+        if (release_list) self.release(session);
+        self.release(session);
     }
 
     /// 定期回收：没有前端且空闲超过 pty_idle_minutes 的会话，以及已经退出的会话。
@@ -401,13 +378,8 @@ pub const Manager = struct {
                 i += 1;
                 continue;
             }
-            // 有 stop 调用正在进行时，它的指针还可能被调用方使用，不能回收。
-            if (s.stop_refs.load(.acquire) != 0) {
-                s.mutex.unlock(self.io);
-                i += 1;
-                continue;
-            }
-            const detached = s.attachment == null and s.attachments == 0;
+            // 只有列表这一个引用时才安全回收；还有 Attachment/stop 持有时下一轮再说。
+            const detached = s.attachment == null and s.refs.load(.acquire) == 1;
             const expired = if (s.closing)
                 true
             else if (s.closed)
@@ -419,9 +391,12 @@ pub const Manager = struct {
             s.mutex.unlock(self.io);
 
             if (detached and expired) {
+                self.retain(s);
                 _ = self.removeLocked(s);
+                self.release(s);
                 victims.append(self.gpa, s) catch {
-                    self.destroySession(s);
+                    self.stopSession(s, true);
+                    self.release(s);
                 };
             } else {
                 i += 1;
@@ -430,7 +405,7 @@ pub const Manager = struct {
         self.mutex.unlock(self.io);
 
         self.stopBatch(victims.items);
-        for (victims.items) |s| self.destroySession(s);
+        for (victims.items) |s| self.release(s);
     }
 
     /// 退出兜底：只杀 shell（连同后台作业），不释放任何会话结构。
@@ -492,15 +467,18 @@ pub const Manager = struct {
         self.mutex.lockUncancelable(self.io);
         while (self.sessions.items.len > 0) {
             const s = self.sessions.pop() orelse break;
+            self.retain(s);
+            self.release(s); // drop the list ref; the temporary ref keeps it alive
             victims.append(self.gpa, s) catch {
                 // 控制结构 OOM 时退回同步销毁；这是退出路径，宁可慢也要收干净。
-                self.destroySession(s);
+                self.stopSession(s, true);
+                self.release(s);
             };
         }
         self.mutex.unlock(self.io);
 
         self.stopBatch(victims.items);
-        for (victims.items) |s| self.destroySession(s);
+        for (victims.items) |s| self.release(s);
     }
 
     fn containsLocked(self: *Manager, needle: *Session) bool {
@@ -521,7 +499,7 @@ pub const Manager = struct {
         var victim_score: i96 = std.math.maxInt(i96);
         for (self.sessions.items) |s| {
             if (!s.mutex.tryLock()) continue;
-            const free = s.attachment == null and s.attachments == 0;
+            const free = s.attachment == null and s.refs.load(.acquire) == 1;
             const score: i96 = if (s.closed or s.closing) 0 else s.last_activity_ns;
             s.mutex.unlock(self.io);
             if (free and score < victim_score) {
@@ -619,9 +597,6 @@ pub const Manager = struct {
     /// 停 shell 和 pump，但不回收内存；可以在 manager 锁外执行。
     /// scan=false 表示调用方已经批量扫过 /proc。
     fn stopSession(self: *Manager, s: *Session, scan: bool) void {
-        _ = s.stop_refs.fetchAdd(1, .acq_rel);
-        defer _ = s.stop_refs.fetchSub(1, .acq_rel);
-
         s.stop_mutex.lockUncancelable(self.io);
         defer s.stop_mutex.unlock(self.io);
 
@@ -667,13 +642,17 @@ pub const Manager = struct {
         }
     }
 
+    fn retain(_: *Manager, s: *Session) void {
+        _ = s.refs.fetchAdd(1, .acq_rel);
+    }
+
+    /// 释放一个生命周期引用；最后一个引用负责真正回收。
+    fn release(self: *Manager, s: *Session) void {
+        if (s.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.destroySession(s);
+    }
+
     fn destroySession(self: *Manager, s: *Session) void {
-        // 另一个线程可能已经加了 stop_refs、正在 stopSession 里 join pump，
-        // 而且它要等 join 返回后才递减。此时 free 会让它踩到已释放内存。
-        // 会话已经从 sessions 列表移除，不会再有新的 stop 调用，等旧的全部退出即可。
-        while (s.stop_refs.load(.acquire) != 0) {
-            Io.sleep(self.io, Io.Duration.fromMilliseconds(2), .real) catch {};
-        }
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
         std.debug.print("会话回收 sid={s} pid={d}\n", .{ sid[0..], s.child });
         self.stopSession(s, true);
@@ -687,6 +666,6 @@ pub const Manager = struct {
     /// createLocked 的淘汰路径仍持有 manager 锁；只在这里保留同步销毁。
     fn destroyLocked(self: *Manager, s: *Session) void {
         _ = self.removeLocked(s);
-        self.destroySession(s);
+        self.release(s);
     }
 };
