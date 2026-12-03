@@ -400,8 +400,9 @@ To debug input, add `?debug-input=1` to the URL; the page logs raw
 `web/vendor/fonts/` bundles JetBrains Mono v2.304 (OFL 1.1), JetBrainsMono
 Nerd Font Mono and JuliaMono. The DOM renderer draws box/block characters
 with the font; icons and standard symbols missing from JetBrains Mono come from
-the other two. All fonts load before the terminal is created, keeping TUI
-borders, blocks and icons continuous and unclipped.
+the other two. The primary font loads before the terminal is created; the two
+fallbacks load asynchronously, keeping TUI borders, blocks and icons continuous
+and unclipped.
 
 ## Verification
 

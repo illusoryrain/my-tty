@@ -328,8 +328,8 @@ composed `insertText`，无条件清标记会让字符变成两个（`ls` → `l
 
 `web/vendor/fonts/` 内置 JetBrains Mono v2.304（OFL 1.1）、JetBrainsMono
 Nerd Font Mono 和 JuliaMono。DOM 渲染器只能靠字体绘制方框/方块字符；
-JetBrains Mono 没有的图标和标准符号分别由后两个字体补，三者都在创建终端前加载，
-TUI 的边框、色块和图标才能连续且不被右边裁掉。
+JetBrains Mono 没有的图标和标准符号分别由后两个字体补。主字体在创建终端前加载，
+两个回退字体异步加载，TUI 的边框、色块和图标才能连续且不被右边裁掉。
 
 ## 验证
 

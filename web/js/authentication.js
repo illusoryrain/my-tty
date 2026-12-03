@@ -31,12 +31,11 @@ async function startApp() {
     return;
   }
   started = true;
-  // 终端字体必须在创建 Terminal 之前就绪，否则 xterm 会按回退字体算字宽，
-  // 之后字体加载完也不会重算 letter-spacing，方框/方块字符会出现缝隙。
+  // 主字体决定单元格宽度，只需等它；两个回退字体异步加载，不阻塞终端。
   try {
-    await Promise.all([...document.fonts].map((face) => face.load()));
-    await document.fonts.ready;
+    await document.fonts.load('14px "JetBrains Mono"');
   } catch (_) {}
+  [...document.fonts].forEach((face) => face.load().catch(() => {}));
   if (tabs.length === 0) {
     const restored = restoreTabs();
     if (!restored) newTab();
