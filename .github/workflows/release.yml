@@ -95,7 +95,7 @@ jobs:
           cp web/vendor/xterm/LICENSE.addon-web-links "dist/$pkg/licenses/xterm-addon-web-links.txt"
           cp web/vendor/fonts/OFL.txt "dist/$pkg/licenses/JetBrainsMono-OFL.txt"
           cp web/vendor/fonts/LICENSE.NerdFonts.txt "dist/$pkg/licenses/NerdFonts.txt"
-          cp web/vendor/fonts/LICENSE.DejaVu.txt "dist/$pkg/licenses/DejaVu.txt"
+          cp web/vendor/fonts/LICENSE.JuliaMono.txt "dist/$pkg/licenses/JuliaMono.txt"
           cp licenses/zig.txt "dist/$pkg/licenses/zig.txt"
           # 固定 mtime/owner/排序，让同一 tag 重建得到同样的 tar.gz。
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"

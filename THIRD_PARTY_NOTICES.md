@@ -30,11 +30,11 @@
 - 许可证：SIL Open Font License 1.1（Nerd Fonts 补丁部分见下）
 - 完整文本：`web/vendor/fonts/LICENSE.NerdFonts.txt`
 
-## DejaVu Sans Mono
+## JuliaMono
 
-- 组件：DejaVu Sans Mono（完整字体，woff2）
-- 许可证：Bitstream Vera Fonts License（DejaVu 修改部分为 public domain）
-- 完整文本：`web/vendor/fonts/LICENSE.DejaVu.txt`
+- 组件：JuliaMono（完整字体，woff2）
+- 许可证：SIL Open Font License 1.1（Reserved Font Name: JuliaMono）
+- 完整文本：`web/vendor/fonts/LICENSE.JuliaMono.txt`
 
 ---
 
@@ -50,5 +50,5 @@ repository paths listed here.
   `web/vendor/fonts/OFL.txt`.
 - **JetBrainsMono Nerd Font Mono** — SIL Open Font License 1.1; see
   `web/vendor/fonts/LICENSE.NerdFonts.txt`.
-- **DejaVu Sans Mono** — Bitstream Vera Fonts License; see
-  `web/vendor/fonts/LICENSE.DejaVu.txt`.
+- **JuliaMono** — SIL Open Font License 1.1; see
+  `web/vendor/fonts/LICENSE.JuliaMono.txt`.

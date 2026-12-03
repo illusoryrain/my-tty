@@ -15,8 +15,8 @@
 }
 
 @font-face {
-  font-family: "DejaVu Sans Mono";
-  src: url("/vendor/fonts/DejaVuSansMono.woff2") format("woff2");
+  font-family: "JuliaMono";
+  src: url("/vendor/fonts/JuliaMono-Regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: block;

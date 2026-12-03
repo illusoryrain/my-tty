@@ -4,7 +4,7 @@
 |---|---|---|---|
 | `JetBrainsMono-Regular.woff2` | JetBrains Mono v2.304，子集化 | SIL OFL 1.1（`OFL.txt`） | 约 40 KB |
 | `JetBrainsMonoNerdFontMono.woff2` | JetBrainsMono Nerd Font Mono v3.4.0，完整字体 | SIL OFL 1.1（`LICENSE.NerdFonts.txt`） | 约 950 KB |
-| `DejaVuSansMono.woff2` | DejaVu Sans Mono，完整字体 | Bitstream Vera（`LICENSE.DejaVu.txt`） | 约 133 KB |
+| `JuliaMono-Regular.woff2` | JuliaMono，完整字体 | SIL OFL 1.1（`LICENSE.JuliaMono.txt`） | 约 972 KB |
 
 ## 为什么有三套
 
@@ -17,30 +17,30 @@ xterm.js 6 的 DOM 渲染器按主字体测量单元格宽度。JetBrains Mono �
 
 1. `JetBrains Mono`：正常文字；
 2. `JetBrainsMono Nerd Font Mono`：Nerd Font 图标；
-3. `DejaVu Sans Mono`：前两者都没有的标准符号。
+3. `JuliaMono`：前两者都没有的标准符号，包括 `⎇`（U+2387）。
 
-不做子集、不写 `unicode-range`，完全由字体自己的字符表决定覆盖；以后加符号
-只要字体里有就不需要改代码。
+JuliaMono 是等宽字体，这些符号的 advance 约 0.6em，和 JetBrains Mono 的单元格
+一致，所以不会右边被裁。不做子集、不写 `unicode-range`，完全由字体自己的字符表
+决定覆盖；以后加符号只要字体里有就不需要改代码。
 
 ## 为什么不只用 Nerd Font
 
 Nerd Font 补丁主要增加私有区图标，不补 `▤`、`⌫`、`⎇`、`❖`、`⚙` 这类标准
-Unicode 符号，所以还需要 DejaVu。
+Unicode 符号，所以还需要 JuliaMono。
 
 ## 升级 / 重新生成
 
 ```sh
 # JetBrains Mono：见上游 tag 对应的 TTF，子集化后放这里。
-# Nerd Font：从 Nerd Fonts release 取 JetBrainsMonoNerdFontMono-Regular.ttf，
-# 转成 woff2，保留全部字形。
-# DejaVu：从系统 /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf 转 woff2。
+# Nerd Font：从 Nerd Fonts release 取 JetBrainsMonoNerdFontMono-Regular.ttf。
+# JuliaMono：从 https://github.com/cormullion/juliamono 取 JuliaMono-Regular.ttf。
 node - <<'EOF'
 const fs = require("fs");
 const subsetFont = require("subset-font");
 (async () => {
   for (const [src, dst] of [
     ["JetBrainsMonoNerdFontMono-Regular.ttf", "web/vendor/fonts/JetBrainsMonoNerdFontMono.woff2"],
-    ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "web/vendor/fonts/DejaVuSansMono.woff2"],
+    ["JuliaMono-Regular.ttf", "web/vendor/fonts/JuliaMono-Regular.woff2"],
   ]) {
     const buf = fs.readFileSync(src);
     const out = await subsetFont(buf, undefined, { targetFormat: "woff2", keepAllGlyphs: true });

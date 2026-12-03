@@ -398,7 +398,7 @@ To debug input, add `?debug-input=1` to the URL; the page logs raw
 `keydown`/`keypress`/`beforeinput`/`input` fields.
 
 `web/vendor/fonts/` bundles JetBrains Mono v2.304 (OFL 1.1), JetBrainsMono
-Nerd Font Mono and DejaVu Sans Mono. The DOM renderer draws box/block characters
+Nerd Font Mono and JuliaMono. The DOM renderer draws box/block characters
 with the font; icons and standard symbols missing from JetBrains Mono come from
 the other two. All fonts load before the terminal is created, keeping TUI
 borders, blocks and icons continuous and unclipped.
@@ -409,7 +409,7 @@ borders, blocks and icons continuous and unclipped.
 zig test src/tests.zig        # config, auth/sessions, PTY env, protocol, file paths
 ./scripts/smoke.sh            # real process: auth, files/upload/archive, WS+PTY, graceful shutdown
 ./scripts/browser-test.sh     # browser regression (npm --prefix tests/browser ci + chromium first)
-./scripts/build-release.sh    # ReleaseSafe + strip, ~1.4 MiB
+./scripts/build-release.sh    # ReleaseSafe + strip, ~2.5 MiB
 ```
 
 CI lives in `.github/workflows/ci.yml`: format check, build, unit tests, smoke,
@@ -419,6 +419,6 @@ and a separate browser job.
 
 Released under the MIT License; see [LICENSE](LICENSE). The embedded xterm.js
 (MIT), JetBrains Mono (OFL 1.1), JetBrainsMono Nerd Font Mono and
-DejaVu Sans Mono notices are in
+JuliaMono notices are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); release archives also ship the
 full texts in their `licenses/` directory.

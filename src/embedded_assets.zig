@@ -189,9 +189,9 @@ pub var all = [_]Asset{
         .body = web.jetbrains_mono_nerd_woff2,
     },
     .{
-        .path = "/vendor/fonts/DejaVuSansMono.woff2",
+        .path = "/vendor/fonts/JuliaMono-Regular.woff2",
         .mime = "font/woff2",
-        .body = web.dejavu_sans_mono_woff2,
+        .body = web.julia_mono_woff2,
     },
 };
 

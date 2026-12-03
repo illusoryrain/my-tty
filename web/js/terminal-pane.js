@@ -72,7 +72,7 @@ export function createPane(initialSession = "", tab = activeTab) {
     cursorBlink: true,
     cursorStyle: "block",
     fontFamily:
-      '"JetBrains Mono", "JetBrainsMono Nerd Font Mono", "DejaVu Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
+      '"JetBrains Mono", "JetBrainsMono Nerd Font Mono", "JuliaMono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
     fontSize: fontsize,
     scrollback: 5000,
     allowProposedApi: false,
