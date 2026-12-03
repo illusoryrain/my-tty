@@ -34,7 +34,7 @@ async function startApp() {
   // 终端字体必须在创建 Terminal 之前就绪，否则 xterm 会按回退字体算字宽，
   // 之后字体加载完也不会重算 letter-spacing，方框/方块字符会出现缝隙。
   try {
-    await document.fonts.load('14px "JetBrains Mono"');
+    await Promise.all([...document.fonts].map((face) => face.load()));
     await document.fonts.ready;
   } catch (_) {}
   if (tabs.length === 0) {

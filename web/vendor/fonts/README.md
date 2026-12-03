@@ -1,32 +1,54 @@
-# JetBrains Mono（终端字体）
+# 终端字体
 
-| 项 | 值 |
-|---|---|
-| 文件 | `JetBrainsMono-Regular.woff2`（由完整 TTF 子集化，仅保留终端需要的字符，约 40 KB） |
-| 版本 | v2.304 |
-| 来源 | https://github.com/JetBrains/JetBrainsMono/tree/v2.304 |
-| 许可证 | SIL Open Font License 1.1（见 `OFL.txt`） |
+| 文件 | 来源 | 许可证 | 大小 |
+|---|---|---|---|
+| `JetBrainsMono-Regular.woff2` | JetBrains Mono v2.304，子集化 | SIL OFL 1.1（`OFL.txt`） | 约 40 KB |
+| `JetBrainsMonoNerdFontMono.woff2` | JetBrainsMono Nerd Font Mono v3.4.0，完整字体 | SIL OFL 1.1（`LICENSE.NerdFonts.txt`） | 约 950 KB |
+| `DejaVuSansMono.woff2` | DejaVu Sans Mono，完整字体 | Bitstream Vera（`LICENSE.DejaVu.txt`） | 约 133 KB |
 
-## 为什么要内置字体
+## 为什么有三套
 
-xterm.js 6 的 DOM 渲染器不支持 `customGlyphs`，方框线（U+2500–U+257F）和
-方块（U+2580–U+259F）只能交给字体绘制。系统常见等宽字体（如 DejaVu Sans Mono）
-的方块字形高度小于行高，`█` 会按行出现 1–2px 的横向缝隙，TUI 边框也会断线。
+xterm.js 6 的 DOM 渲染器按主字体测量单元格宽度。JetBrains Mono 覆盖方框线、
+方块和部分箭头，但 Nerd Font 图标以及几何图形、数学符号、杂项技术符号等并不
+完整。缺字时如果由系统字体补，字形宽度经常不是一格，右边会被下一格背景或行尾
+裁掉。
 
-JetBrains Mono 的方块/制表符字形能填满单元格，配合 `document.fonts.load` 在创建
-Terminal 之前完成字体加载，TUI 边框与色块就是连续的。
+三套字体按顺序配合：
 
-## 升级
+1. `JetBrains Mono`：正常文字；
+2. `JetBrainsMono Nerd Font Mono`：Nerd Font 图标；
+3. `DejaVu Sans Mono`：前两者都没有的标准符号。
+
+不做子集、不写 `unicode-range`，完全由字体自己的字符表决定覆盖；以后加符号
+只要字体里有就不需要改代码。
+
+## 为什么不只用 Nerd Font
+
+Nerd Font 补丁主要增加私有区图标，不补 `▤`、`⌫`、`⎇`、`❖`、`⚙` 这类标准
+Unicode 符号，所以还需要 DejaVu。
+
+## 升级 / 重新生成
 
 ```sh
-# 1) 下载完整字体
-curl -L -o /tmp/JetBrainsMono-Regular.ttf \
-  https://raw.githubusercontent.com/JetBrains/JetBrainsMono/<tag>/fonts/ttf/JetBrainsMono-Regular.ttf
-# 2) 子集化为 woff2（npx subset-font 或自写脚本，保留 ASCII/Latin-1/
-#    General Punctuation/Arrows/Box Drawing/Block Elements/Geometric/Braille）
-# 3) 放到 web/vendor/fonts/JetBrainsMono-Regular.woff2
-curl -L -o web/vendor/fonts/OFL.txt \
-  https://raw.githubusercontent.com/JetBrains/JetBrainsMono/<tag>/OFL.txt
+# JetBrains Mono：见上游 tag 对应的 TTF，子集化后放这里。
+# Nerd Font：从 Nerd Fonts release 取 JetBrainsMonoNerdFontMono-Regular.ttf，
+# 转成 woff2，保留全部字形。
+# DejaVu：从系统 /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf 转 woff2。
+node - <<'EOF'
+const fs = require("fs");
+const subsetFont = require("subset-font");
+(async () => {
+  for (const [src, dst] of [
+    ["JetBrainsMonoNerdFontMono-Regular.ttf", "web/vendor/fonts/JetBrainsMonoNerdFontMono.woff2"],
+    ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "web/vendor/fonts/DejaVuSansMono.woff2"],
+  ]) {
+    const buf = fs.readFileSync(src);
+    const out = await subsetFont(buf, undefined, { targetFormat: "woff2", keepAllGlyphs: true });
+    fs.writeFileSync(dst, out);
+  }
+})();
+EOF
 ```
 
-升级后跑 `zig test src/tests.zig`、`scripts/smoke.sh`，并在浏览器里确认方框与 `█` 连续。
+升级后跑 `zig test src/tests.zig`、`scripts/browser-test.sh`，并确认图标和标准符号
+不再被右边裁掉。

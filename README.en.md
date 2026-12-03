@@ -397,10 +397,11 @@ typing emits no `input` events, so behavior is unchanged.
 To debug input, add `?debug-input=1` to the URL; the page logs raw
 `keydown`/`keypress`/`beforeinput`/`input` fields.
 
-`web/vendor/fonts/` bundles JetBrains Mono v2.304 (OFL 1.1). The DOM renderer
-draws box/block characters with the font; system fonts (e.g., DejaVu) leave gaps
-in `█` and borders, so the bundled font is loaded before the terminal is
-created, keeping TUI borders and blocks continuous.
+`web/vendor/fonts/` bundles JetBrains Mono v2.304 (OFL 1.1), JetBrainsMono
+Nerd Font Mono and DejaVu Sans Mono. The DOM renderer draws box/block characters
+with the font; icons and standard symbols missing from JetBrains Mono come from
+the other two. All fonts load before the terminal is created, keeping TUI
+borders, blocks and icons continuous and unclipped.
 
 ## Verification
 
@@ -417,6 +418,7 @@ and a separate browser job.
 ## License
 
 Released under the MIT License; see [LICENSE](LICENSE). The embedded xterm.js
-(MIT) and JetBrains Mono font (OFL 1.1) notices are in
+(MIT), JetBrains Mono (OFL 1.1), JetBrainsMono Nerd Font Mono and
+DejaVu Sans Mono notices are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); release archives also ship the
 full texts in their `licenses/` directory.

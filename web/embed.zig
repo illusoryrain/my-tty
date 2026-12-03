@@ -42,3 +42,5 @@ pub const xterm_js = @embedFile("vendor/xterm/xterm.js");
 pub const addon_search_js = @embedFile("vendor/xterm/addon-search.js");
 pub const addon_web_links_js = @embedFile("vendor/xterm/addon-web-links.js");
 pub const jetbrains_mono_woff2 = @embedFile("vendor/fonts/JetBrainsMono-Regular.woff2");
+pub const jetbrains_mono_nerd_woff2 = @embedFile("vendor/fonts/JetBrainsMonoNerdFontMono.woff2");
+pub const dejavu_sans_mono_woff2 = @embedFile("vendor/fonts/DejaVuSansMono.woff2");

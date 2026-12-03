@@ -42,7 +42,7 @@ release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，避�
 指令集特性带进发布包。32 位 ARM 没有原生 runner，需要的话可以用上面的交叉编译
 参数自行构建。
 
-前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip（整体约 730 KiB → 218 KiB，字体本身已是压缩格式），并生成
+前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip（整体约 1.9 MiB → 1.4 MiB，字体本身已是压缩格式），并生成
 本进程唯一的 ETag。入口脚本、样式和字体的引用会带上内容哈希（`/app.js?v=…`），
 这类 URL 以 `immutable` 强缓存一年，打开页面不再逐个发 304 校验；内容一变 URL 就变。
 前端 JS 是原生 ES module，模块之间按裸路径引用，仍然用 `no-cache` + ETag 校验。
@@ -326,9 +326,10 @@ composed `insertText`，无条件清标记会让字符变成两个（`ls` → `l
 排查输入问题可以在 URL 加 `?debug-input=1`，页面会在控制台打印
 `keydown`/`keypress`/`beforeinput`/`input` 的原始字段。
 
-`web/vendor/fonts/` 内置 JetBrains Mono v2.304（OFL 1.1）。DOM 渲染器只能靠
-字体绘制方框/方块字符，系统字体（如 DejaVu）会让 `█` 和边框出现缝隙；
-内置字体在创建终端前完成加载，TUI 的边框与色块才能连续。
+`web/vendor/fonts/` 内置 JetBrains Mono v2.304（OFL 1.1）、JetBrainsMono
+Nerd Font Mono 和 DejaVu Sans Mono。DOM 渲染器只能靠字体绘制方框/方块字符；
+JetBrains Mono 没有的图标和标准符号分别由后两个字体补，三者都在创建终端前加载，
+TUI 的边框、色块和图标才能连续且不被右边裁掉。
 
 ## 验证
 
@@ -344,5 +345,5 @@ CI 在 `.github/workflows/ci.yml`：格式检查、构建、单测、smoke，以
 ## 许可证
 
 本项目以 MIT 许可证发布，见 [LICENSE](LICENSE)。二进制内嵌的 xterm.js（MIT）
-和 JetBrains Mono 字体（OFL 1.1）许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，
+JetBrains Mono（OFL 1.1）、JetBrainsMono Nerd Font Mono 和 DejaVu Sans Mono 许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，
 发布包的 `licenses/` 目录里也带完整文本。
