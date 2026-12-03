@@ -42,7 +42,7 @@ release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，避�
 指令集特性带进发布包。32 位 ARM 没有原生 runner，需要的话可以用上面的交叉编译
 参数自行构建。
 
-前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip（整体约 1.9 MiB → 1.4 MiB，字体本身已是压缩格式），并生成
+前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip；WOFF2 字体已经压缩，按原样内嵌，并生成
 本进程唯一的 ETag。入口脚本、样式和字体的引用会带上内容哈希（`/app.js?v=…`），
 这类 URL 以 `immutable` 强缓存一年，打开页面不再逐个发 304 校验；内容一变 URL 就变。
 前端 JS 是原生 ES module，模块之间按裸路径引用，仍然用 `no-cache` + ETag 校验。
@@ -337,7 +337,7 @@ TUI 的边框、色块和图标才能连续且不被右边裁掉。
 zig test src/tests.zig        # 配置、认证/会话、PTY 环境、协议、文件边界
 ./scripts/smoke.sh            # 真实进程：认证、文件/上传/归档、WS+PTY、优雅退出
 ./scripts/browser-test.sh     # 浏览器回归（先 npm --prefix tests/browser ci 并装 chromium）
-./scripts/build-release.sh    # ReleaseSafe + strip，约 2.5 MiB
+./scripts/build-release.sh    # ReleaseSafe + strip，约 3.4 MiB
 ```
 
 CI 在 `.github/workflows/ci.yml`：格式检查、构建、单测、smoke，以及独立的浏览器任务。

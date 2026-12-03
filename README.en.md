@@ -409,7 +409,7 @@ borders, blocks and icons continuous and unclipped.
 zig test src/tests.zig        # config, auth/sessions, PTY env, protocol, file paths
 ./scripts/smoke.sh            # real process: auth, files/upload/archive, WS+PTY, graceful shutdown
 ./scripts/browser-test.sh     # browser regression (npm --prefix tests/browser ci + chromium first)
-./scripts/build-release.sh    # ReleaseSafe + strip, ~2.5 MiB
+./scripts/build-release.sh    # ReleaseSafe + strip, ~3.4 MiB
 ```
 
 CI lives in `.github/workflows/ci.yml`: format check, build, unit tests, smoke,
