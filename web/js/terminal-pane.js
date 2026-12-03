@@ -86,7 +86,7 @@ export function createPane(initialSession = "", tab = activeTab) {
   term.open(termEl);
 
   // xterm 的 DOM renderer 把 .xterm-screen 和 .xterm-viewport 放在同一层，
-  // 触摸落在 screen 上不会滚动 viewport。把单指纵向拖动换算成 scrollLines。
+  // 触摸落在 screen 上不会滚动 viewport。把单指纵向拖动换算成滚动。
   let touchY = 0;
   let touchScrolling = false;
   termEl.addEventListener(
@@ -111,8 +111,25 @@ export function createPane(initialSession = "", tab = activeTab) {
       }
       const lines = Math.trunc((touchY - y) / cell);
       if (lines === 0) return;
-      term.scrollLines(lines);
       touchY -= lines * cell;
+      if (term.buffer.active.type === "alternate") {
+        // TUI 没有本地回滚，scrollLines 不会有反应。合成滚轮事件交给 xterm：
+        // 开了鼠标模式的应用收到滚轮，没开的收到上下方向键。
+        for (let i = 0; i < Math.abs(lines); i += 1) {
+          screen.dispatchEvent(
+            new WheelEvent("wheel", {
+              deltaY: lines > 0 ? 1 : -1,
+              deltaMode: WheelEvent.DOM_DELTA_LINE,
+              bubbles: true,
+              cancelable: true,
+              clientX: ev.touches[0].clientX,
+              clientY: y,
+            })
+          );
+        }
+      } else {
+        term.scrollLines(lines);
+      }
       ev.preventDefault();
     },
     { passive: false }
