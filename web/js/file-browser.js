@@ -619,17 +619,17 @@ export function scrollTreeToSelected(alignTop = false) {
   const rowHeight = treeRowHeight();
   const index = selectedIndex();
   if (index < 0) return;
-  const top = index * rowHeight;
+  const padTop = parseFloat(getComputedStyle(fileList).paddingTop) || 0;
+  const top = padTop + index * rowHeight;
   if (alignTop) {
-    // cwd 同步时尽量把目标放到列表顶部，下面直接露出目录内容。
-    fileList.scrollTop = Math.max(0, top);
+    // cwd 同步时把目标放到列表最顶部，下面直接露出目录内容。
+    fileList.scrollTop = top;
   } else {
     const viewTop = fileList.scrollTop;
     const viewBottom = viewTop + fileList.clientHeight;
-    // 4px 是 #file-list 的 padding-top。
-    if (top + 4 < viewTop) fileList.scrollTop = top;
-    else if (top + 4 + rowHeight > viewBottom) {
-      fileList.scrollTop = top + 4 + rowHeight - fileList.clientHeight;
+    if (top < viewTop) fileList.scrollTop = top;
+    else if (top + rowHeight > viewBottom) {
+      fileList.scrollTop = top + rowHeight - fileList.clientHeight;
     }
   }
   renderWindow(true);

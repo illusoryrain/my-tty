@@ -121,6 +121,13 @@ button.icon {
   scrollbar-color: var(--scroll) transparent;
 }
 
+/* 底部留一屏的滚动余量：目录跟随可以把最后一项也顶到列表最上面。 */
+#file-list::after {
+  content: "";
+  display: block;
+  height: calc(100% - var(--tree-row-height));
+}
+
 #file-list ul {
   list-style: none;
   margin: 0;
