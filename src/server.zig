@@ -41,6 +41,34 @@ fn installSignalHandlers() void {
     posix.sigaction(.TERM, &act, null);
     posix.sigaction(.INT, &act, null);
 }
+/// Zig 的 `reuse_address` 在 Linux 上同时设置 SO_REUSEADDR 和 SO_REUSEPORT。
+/// SO_REUSEPORT 允许两个 my-tty 绑定同一个端口，内核会把新连接分给任意一个；
+/// 登录会话只存在各自进程的内存里，刷新页面落到另一个进程时就会表现为“登录
+/// 自己掉了”。这里只开 SO_REUSEADDR：重启可以复用端口，第二个实例 bind 失败。
+fn listenReuseAddr(addr: net.IpAddress) !net.Server {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+    if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.fd_t = @intCast(rc);
+    errdefer _ = linux.close(fd);
+
+    const on = std.mem.toBytes(@as(c_int, 1));
+    if (posix.errno(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, &on, on.len)) != .SUCCESS)
+        return error.SocketFailed;
+
+    var sa = std.mem.zeroes(linux.sockaddr.in);
+    sa.family = linux.AF.INET;
+    sa.port = std.mem.nativeToBig(u16, addr.ip4.port);
+    sa.addr = @bitCast(addr.ip4.bytes);
+    switch (posix.errno(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)))) {
+        .SUCCESS => {},
+        .ADDRINUSE => return error.AddressInUse,
+        else => return error.BindFailed,
+    }
+    if (posix.errno(linux.listen(fd, 128)) != .SUCCESS) return error.ListenFailed;
+
+    return .{ .socket = .{ .handle = fd, .address = addr }, .options = {} };
+}
+
 pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     var auth_state = auth.Auth.init(io, cfg.password orelse unreachable, cfg.session_ttl_days, cfg.session_idle_hours);
     var manager = session.Manager.init(io, gpa, cfg);
@@ -48,7 +76,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     defer manager.deinit();
 
     const addr = try net.IpAddress.parseIp4(cfg.host, cfg.port);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
+    var listener = try listenReuseAddr(addr);
     defer listener.deinit(io);
     listen_handle.store(listener.socket.handle, .release);
     defer listen_handle.store(-1, .release);
