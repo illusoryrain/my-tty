@@ -137,10 +137,10 @@
   --term-cursor: #0969da;
   --term-selection: #dbe4eb;
   --term-min-contrast: 4.5;
-  --search-match-bg: #dbeafe;
-  --search-match-border: #a8c7f0;
-  --search-active-bg: #ffedd5;
-  --search-active-border: #1d4ed8;
+  --search-match-bg: #dcfce7;
+  --search-match-border: #86efac;
+  --search-active-bg: #dcfce7;
+  --search-active-border: #be185d;
 
   --ansi-black: #24292f;
   --ansi-red: #cf222e;
