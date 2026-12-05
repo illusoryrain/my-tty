@@ -68,6 +68,7 @@ export function applyTheme(persist) {
     themeBtn.title = light ? "切换主题：当前浅色" : "切换主题：当前深色";
     themeBtn.setAttribute("aria-pressed", light ? "true" : "false");
   }
+  window.dispatchEvent(new Event("myttty:theme"));
   if (persist) store.set("myttty.theme", theme);
 }
 

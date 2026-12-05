@@ -1,5 +1,5 @@
 // 字号、搜索、拖拽分栏、编辑器行号与 Tab。
-const { launch, login, watchErrors, assert } = require("./test-harness.cjs");
+const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs");
 const fs = require("fs");
 const path = require("path");
 
@@ -12,7 +12,7 @@ const ROOT_NAME = path.basename(ROOT);
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
   const errors = watchErrors(page);
 
-  await login(page);
+  await login(page, BASE + "/?debug=1");
 
   const before = await page.evaluate(() => getComputedStyle(document.querySelector(".xterm-rows")).fontSize);
   await page.click("#font-size");
@@ -145,7 +145,16 @@ const ROOT_NAME = path.basename(ROOT);
     { timeout: 8000 }
   );
   assert((await page.locator(".xterm-decoration").count()) > 0, "search highlights matches");
-  await page.keyboard.press("Escape");
+  const beforeTheme = await page.evaluate(() => window.__myttyDebug.panes[0].term.getSelectionPosition());
+  await page.click("#toggle-theme");
+  await page.waitForTimeout(300);
+  const afterTheme = await page.evaluate(() => window.__myttyDebug.panes[0].term.getSelectionPosition());
+  assert(
+    JSON.stringify(beforeTheme) === JSON.stringify(afterTheme),
+    "theme toggle keeps the active search match"
+  );
+  await page.click("#toggle-theme");
+  await page.click(".pane-bar .pane-search-close");
   await page.waitForFunction(() => !document.querySelector(".pane-bar").classList.contains("searching"));
 
   await page.click("#add-pane");

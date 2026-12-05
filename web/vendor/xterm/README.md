@@ -29,7 +29,11 @@ cp package/lib/xterm.js package/css/xterm.css package/LICENSE web/vendor/xterm/
 
 升级后跑 `zig test src/tests.zig` 和 `scripts/smoke.sh`，并在浏览器里确认选择/复制仍然可用。
 
-**注意私有字段**：`web/js/terminal-pane.js` 的输入法/移动端去重直接读写 xterm 内部的
+**注意私有字段**：`web/js/terminal-search.js` 为了在主题切换后重建搜索高亮，直接调用
+addon-search 的 `_highlightAllMatches`、`_resultTracker` 和 `_decorationManager`；
+升级 addon-search 后必须重新验证主题切换时高亮颜色会更新且当前匹配不跳位。
+
+`web/js/terminal-pane.js` 的输入法/移动端去重直接读写 xterm 内部的
 `term._core._keyDownSeen` 和 `term._core._keyDownHandled`；`web/js/pane-layout.js`
 读取 `term._core._renderService.dimensions.css.cell` 来计算整格尺寸。它们不是公开
 API，升级后可能改名或语义变化而不报错。升级时务必跑 `scripts/browser-test.sh`：其中
