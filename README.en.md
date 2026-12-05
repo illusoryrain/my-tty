@@ -253,8 +253,9 @@ writer racing the same instant can still be overwritten.
 pane spans the full height and the right side is split vertically with a
 draggable splitter; with 4 it is a 2×2 grid, both splitters draggable. Each pane
 has its own terminal, WebSocket, and PTY; closing a pane reaps its shell.
-`Ctrl+Shift+F` searches, `Ctrl+Shift+±` adjusts font size, `F3` jumps to the next
-match. On mobile an Esc/Tab/Ctrl/arrow/^C/^D/^L key bar is shown; on desktop the
+Each pane's floating bar has a 🔍 that opens search for that pane only;
+`Ctrl+Shift+±` adjusts font size. On mobile an Esc/Tab/Ctrl/arrow/^C/^D/^L key
+bar is shown; on desktop the
 top bar becomes a narrow 44px icon rail on the left; mobile keeps the top bar
 and the bottom key bar and reserves the bottom safe area. On touch devices,
 download/rename/delete buttons on file rows are always visible. Pane headers are

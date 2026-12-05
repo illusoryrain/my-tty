@@ -16,7 +16,7 @@
         <span class="brand">my-tty</span>
         <span id="status"></span>
         <span class="spacer"></span>
-        <span id="hint">Ctrl+C 复制选中 / 中断 · Ctrl+V 粘贴 · Ctrl+Shift+F 查找</span>
+        <span id="hint">Ctrl+C 复制选中 / 中断 · Ctrl+V 粘贴</span>
         <button id="ssh-hosts" type="button" title="远程主机" aria-label="远程主机"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="4" rx="1"/><rect x="2.5" y="9" width="11" height="4" rx="1"/><path d="M4.5 5h.01M4.5 11h.01"/></svg></button>
         <button id="toggle-files" type="button" title="文件" aria-label="文件"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9z"/><path d="M9.5 2.5v3h3"/><path d="M5.5 8.5h5M5.5 11h5"/></svg></button>
         <button id="add-pane" type="button" title="新建分屏" aria-label="新建分屏"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1"/><path d="M8 3.5v9"/></svg></button>
@@ -41,14 +41,6 @@
             <button id="tab-add" type="button" title="新建标签页" aria-label="新建标签页"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>
           </div>
           <div id="tab-menu" hidden></div>
-        </div>
-
-        <div id="find-bar" hidden>
-          <input id="find-input" type="text" placeholder="在当前终端中查找…" autocomplete="off" spellcheck="false" />
-          <span id="find-count"></span>
-          <button id="find-prev" class="icon" type="button" title="上一个 (Shift+F3)" aria-label="上一个"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9"/><path d="M4.5 7 8 3.5 11.5 7"/></svg></button>
-          <button id="find-next" class="icon" type="button" title="下一个 (F3)" aria-label="下一个"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9"/><path d="M4.5 9 8 12.5 11.5 9"/></svg></button>
-          <button id="find-close" class="icon" type="button" title="关闭 (Esc)" aria-label="关闭查找"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg></button>
         </div>
 
         <div id="body">

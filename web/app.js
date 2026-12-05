@@ -11,7 +11,6 @@ import "./js/file-transfer.js";
 import "./js/file-actions.js";
 import "./js/text-editor.js";
 import "./js/app-events.js";
-import "./js/terminal-search.js";
 import "./js/clipboard.js";
 import "./js/mobile-key-bar.js";
 import "./js/editor-line-numbers.js";

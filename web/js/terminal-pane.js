@@ -1,11 +1,11 @@
-import { MAX_PANES, clampFont, coarsePointer, findBar, interruptBtn, keysBar, statusEl, store } from "./app-state.js";
+import { MAX_PANES, clampFont, coarsePointer, interruptBtn, keysBar, statusEl, store } from "./app-state.js";
 import { started } from "./authentication.js";
 import { copyText } from "./clipboard.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { fitPane, layout } from "./pane-layout.js";
 import { activateTab, activeTab, closeTab, tabs } from "./tab-bar.js";
 import { connectPane, sendInput, sendResize, stopHeartbeat } from "./terminal-connection.js";
-import { closeFind, openFind, runFind } from "./terminal-search.js";
+import { closePaneSearch, openPaneSearch, runPaneSearch } from "./terminal-search.js";
 import { currentMinContrast, currentTerminalTheme, theme } from "./theme.js";
 
 export let panes = [];
@@ -58,6 +58,14 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
       <span class="pane-grip" title="拖动调整位置" aria-hidden="true"></span>
       <span class="pane-dot"></span>
       <span class="pane-status">连接中…</span>
+      <button class="pane-search-toggle" type="button" title="搜索当前分屏" aria-label="搜索当前分屏" aria-expanded="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="3.5"/><path d="M9.6 9.6 13 13"/></svg></button>
+      <div class="pane-search" hidden>
+        <input class="pane-search-input" type="text" placeholder="搜索" autocomplete="off" spellcheck="false" aria-label="搜索当前分屏" />
+        <span class="pane-search-status"></span>
+        <button class="pane-search-prev" type="button" title="上一个" aria-label="上一个"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9"/><path d="M4.5 7 8 3.5 11.5 7"/></svg></button>
+        <button class="pane-search-next" type="button" title="下一个" aria-label="下一个"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9"/><path d="M4.5 9 8 12.5 11.5 9"/></svg></button>
+        <button class="pane-search-close" type="button" title="关闭搜索" aria-label="关闭搜索"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg></button>
+      </div>
       <button class="pane-close" type="button" title="关闭此分屏" aria-label="关闭此分屏"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg></button>
     </div>
     <div class="pane-term"></div>`;
@@ -67,6 +75,10 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
   const bar = el.querySelector(".pane-bar");
   const status = el.querySelector(".pane-status");
   const dot = el.querySelector(".pane-dot");
+  const searchToggle = bar.querySelector(".pane-search-toggle");
+  const searchBox = bar.querySelector(".pane-search");
+  const searchInput = bar.querySelector(".pane-search-input");
+  const searchStatus = bar.querySelector(".pane-search-status");
 
   const term = new Terminal({
     cursorBlink: true,
@@ -282,6 +294,10 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     bar,
     status,
     dot,
+    searchToggle,
+    searchBox,
+    searchInput,
+    searchStatus,
     sessionId: initialSession,
     remoteTarget,
     remotePassword,
@@ -330,6 +346,24 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     ev.stopPropagation();
     removePane(pane);
   });
+  searchToggle.addEventListener("click", () => {
+    focusPane(pane);
+    openPaneSearch(pane);
+  });
+  searchInput.addEventListener("input", () => runPaneSearch(pane, false, true));
+  searchInput.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    closePaneSearch(pane);
+    pane.term.focus();
+  });
+  bar.querySelector(".pane-search-prev").addEventListener("click", () => runPaneSearch(pane, true, false));
+  bar.querySelector(".pane-search-next").addEventListener("click", () => runPaneSearch(pane, false, false));
+  bar.querySelector(".pane-search-close").addEventListener("click", () => {
+    closePaneSearch(pane);
+    pane.term.focus();
+  });
   el.querySelector(".pane-grip").addEventListener("pointerdown", (ev) => startPaneBarDrag(ev, pane));
   status.addEventListener("click", () => {
     if (!pane.alive && pane.reconnect) pane.reconnect();
@@ -375,6 +409,7 @@ export function removePane(pane, respawn = true) {
     } catch (_) {}
     pane.ws = null;
   }
+  closePaneSearch(pane);
   pane.term.dispose();
   pane.el.remove();
   list.splice(idx, 1);
@@ -562,10 +597,6 @@ function handleTermKey(event, pane) {
     return false;
   }
   if (event.type !== "keydown") return true;
-  if (event.key === "Escape" && !findBar.hidden) {
-    closeFind();
-    return false;
-  }
 
   // 系统注入的快捷键可能没有 event.code，用 key/keyCode 兜底识别。
   const key = event.key && event.key.toLowerCase();
@@ -592,18 +623,6 @@ function handleTermKey(event, pane) {
     return false;
   }
   if (event.shiftKey && !event.ctrlKey && !event.altKey && isInsert) return false;
-
-  if (event.ctrlKey && event.shiftKey && event.code === "KeyF") {
-    consumeKey(event);
-    openFind();
-    return false;
-  }
-  if (event.key === "F3") {
-    consumeKey(event);
-    if (findBar.hidden) openFind();
-    else runFind(event.shiftKey, false);
-    return false;
-  }
   return true;
 }
 

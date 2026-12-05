@@ -294,11 +294,6 @@ button:focus-visible {
   height: 11px;
 }
 
-#find-bar .icon .ico {
-  width: 12px;
-  height: 12px;
-}
-
 /* PC 细指针：顶栏改成窄图标侧栏，省出垂直和水平空间。 */
 @media (min-width: 900px) and (pointer: fine) {
   #app {

@@ -1,47 +1,40 @@
-import { findBar, findCount, findInput } from "./app-state.js";
-import { fitPane } from "./pane-layout.js";
-import { activePane, panes } from "./terminal-pane.js";
+import { positionPaneBar } from "./terminal-pane.js";
 
-export function openFind() {
-  if (!activePane) return;
-  findBar.hidden = false;
-  findCount.textContent = "";
-  findInput.focus();
-  findInput.select();
+let searchingPane = null;
+
+export function openPaneSearch(pane) {
+  if (searchingPane === pane) return;
+  if (searchingPane) closePaneSearch(searchingPane);
+  searchingPane = pane;
+  pane.bar.classList.add("searching");
+  pane.searchBox.hidden = false;
+  pane.searchToggle.setAttribute("aria-expanded", "true");
+  positionPaneBar(pane);
+  pane.searchInput.focus();
+  pane.searchInput.select();
 }
 
-export function closeFind() {
-  findBar.hidden = true;
-  findCount.textContent = "";
-  for (const p of panes) {
-    p.search.clearDecorations();
-    p.term.clearSelection();
-  }
-  if (activePane) activePane.term.focus();
-  requestAnimationFrame(() => panes.forEach(fitPane));
+export function closePaneSearch(pane) {
+  if (searchingPane === pane) searchingPane = null;
+  pane.search.clearDecorations();
+  pane.term.clearSelection();
+  pane.searchStatus.textContent = "";
+  pane.searchBox.hidden = true;
+  pane.bar.classList.remove("searching");
+  pane.searchToggle.setAttribute("aria-expanded", "false");
+  positionPaneBar(pane);
 }
 
-export function runFind(backwards, incremental) {
-  const pane = activePane;
-  if (!pane) return;
-  const query = findInput.value;
+export function runPaneSearch(pane, backwards, incremental) {
+  const query = pane.searchInput.value;
   if (!query) {
     pane.search.clearDecorations();
     pane.term.clearSelection();
-    findCount.textContent = "";
+    pane.searchStatus.textContent = "";
     return;
   }
-  const options = { caseSensitive: false, incremental };
-  let found = backwards
-    ? pane.search.findPrevious(query, options)
-    : pane.search.findNext(query, options);
-  if (!found && incremental) {
-    // 输入时是增量查找（从上次结果继续）；没找到就从缓冲区头/尾再兜底一次，
-    // 否则光标后方的历史输出会看起来像“没有结果”。
-    const wrap = { caseSensitive: false };
-    found = backwards
-      ? pane.search.findPrevious(query, wrap)
-      : pane.search.findNext(query, wrap);
-  }
-  findCount.textContent = found ? "" : incremental ? "" : "无结果";
+  const found = backwards
+    ? pane.search.findPrevious(query, { caseSensitive: false, incremental })
+    : pane.search.findNext(query, { caseSensitive: false, incremental });
+  pane.searchStatus.textContent = found ? "" : "无结果";
 }

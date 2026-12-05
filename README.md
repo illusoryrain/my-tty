@@ -211,8 +211,8 @@ HTTP API：`GET /api/fs/list|read|download`、`PUT /api/fs/write|upload`、
 
 `+ 分屏` 最多 4 个：2 屏左右均分；3 屏左边一个占满整高、右边上下可拖拽；
 4 屏 2×2，横竖分栏都可以拖拽。每个 pane 是独立的终端、WebSocket 和 PTY，
-关闭 pane 会回收对应 shell。`Ctrl+Shift+F` 搜索，`Ctrl+Shift+±` 调整字号，
-`F3` 下一个匹配。移动端会显示 Esc/Tab/Ctrl/方向键/^C/^D/^L 按键条；
+关闭 pane 会回收对应 shell。每个 pane 的悬浮栏里有 🔍，点开后只搜索这个 pane；
+`Ctrl+Shift+±` 调整字号。移动端会显示 Esc/Tab/Ctrl/方向键/^C/^D/^L 按键条；
 PC 上顶栏变成左侧窄图标栏（44px）；移动端保留顶栏和底部按键条，并预留底部安全区；
 触摸设备上文件行的下载/重命名/删除按钮常显；
 pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。

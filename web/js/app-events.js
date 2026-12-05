@@ -1,4 +1,4 @@
-import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, findBar, findInput, fontPopover, fontSizeBtn, fontSlider, fontValue, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
+import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, fontPopover, fontSizeBtn, fontSlider, fontValue, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
 import { newDir, newFile } from "./file-actions.js";
 import { cwdSyncEnabled, filesWidth, refreshFiles, renderWindow, resetTreeViewport, scrollTreeToSelected, setCwdSync, setFilesWidth, startFilesResize, treeExpanded } from "./file-browser.js";
 import { uploadFiles, uploader } from "./file-transfer.js";
@@ -7,7 +7,6 @@ import { fitPane } from "./pane-layout.js";
 import { activeTab, closeTab, closeTabMenu, layoutTabs, newTab, openTabMenu, tabs } from "./tab-bar.js";
 import { flushOutput, reconnectWaitingPanes, sendPing } from "./terminal-connection.js";
 import { activePane, createPane, fontsize, panes, setFontSize } from "./terminal-pane.js";
-import { closeFind, openFind, runFind } from "./terminal-search.js";
 
 let resizeFrame = 0;
 window.addEventListener("resize", () => {
@@ -111,20 +110,6 @@ document.addEventListener(
   true
 );
 
-findInput.addEventListener("input", () => runFind(false, true));
-findInput.addEventListener("keydown", (ev) => {
-  if (ev.key === "Enter") {
-    ev.preventDefault();
-    runFind(ev.shiftKey, false);
-  } else if (ev.key === "Escape") {
-    ev.preventDefault();
-    closeFind();
-  }
-});
-document.getElementById("find-prev").addEventListener("click", () => runFind(true, false));
-document.getElementById("find-next").addEventListener("click", () => runFind(false, false));
-document.getElementById("find-close").addEventListener("click", closeFind);
-
 interruptBtn.addEventListener("click", () => sendKey("ctrlc"));
 
 keysBar.addEventListener("click", (ev) => {
@@ -145,25 +130,10 @@ window.addEventListener("keydown", (ev) => {
     applyFontSize(fontsize - 1);
     return;
   }
-  if (ev.key === "F3") {
-    ev.preventDefault();
-    if (findBar.hidden) openFind();
-    else runFind(ev.shiftKey, false);
-    return;
-  }
   if (ev.key === "Escape") {
-    if (!findBar.hidden) {
-      ev.preventDefault();
-      closeFind();
-      return;
-    }
     if (!promptOverlay.hidden || !loginOverlay.hidden) return;
     // 焦点在编辑器工具栏（例如刚点过保存）时，Esc 也要能关闭编辑标签。
-    if (
-      activeTab &&
-      activeTab.kind === "editor" &&
-      !(ev.target instanceof Element && ev.target.closest("#find-bar"))
-    ) {
+    if (activeTab && activeTab.kind === "editor") {
       ev.preventDefault();
       closeTab(activeTab);
     }

@@ -145,6 +145,82 @@
   background: transparent;
 }
 
+.pane-search-toggle,
+.pane-search > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+}
+
+.pane-search-toggle:hover,
+.pane-search > button:hover {
+  color: var(--fg);
+  background: transparent;
+}
+
+.pane-search-toggle .ico,
+.pane-search > button .ico {
+  width: 11px;
+  height: 11px;
+}
+
+.pane-bar.searching {
+  width: min(320px, calc(100% - 12px));
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+/* 搜索展开时把连接状态和关闭 pane 的位置让给输入框。 */
+.pane-bar.searching .pane-dot,
+.pane-bar.searching .pane-status,
+.pane-bar.searching .pane-search-toggle,
+.pane-bar.searching .pane-close {
+  display: none;
+}
+
+.pane-search {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pane-search[hidden] {
+  display: none;
+}
+
+.pane-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--pane-bar-line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 11px;
+  outline: none;
+}
+
+.pane-search-input:focus {
+  border-color: var(--accent);
+}
+
+.pane-search-status {
+  flex: 0 0 auto;
+  color: var(--err);
+  white-space: nowrap;
+}
+
 .pane-term {
   --pane-pad-x: 8px;
   --pane-pad-y: 6px;

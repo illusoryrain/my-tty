@@ -136,20 +136,36 @@ const ROOT_NAME = path.basename(ROOT);
   );
   // 等提示符输出稳定后再搜索，避免刚加上的 selection 被后续渲染清掉。
   await page.waitForTimeout(300);
-  await page.keyboard.press("Control+Shift+F");
-  await page.waitForSelector("#find-bar:not([hidden])");
-  await page.fill("#find-input", "FIND");
+  await page.click(".pane-bar .pane-search-toggle");
+  await page.waitForSelector(".pane-bar.searching .pane-search-input");
+  await page.fill(".pane-bar.searching .pane-search-input", "FIND");
   await page.waitForFunction(
     () => document.querySelectorAll(".xterm-selection div").length > 0,
     null,
     { timeout: 8000 }
   );
   await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".pane-bar").classList.contains("searching"));
 
   await page.click("#add-pane");
   await page.waitForTimeout(600);
   const splitter = page.locator(".splitter.v");
   assert(await splitter.isVisible(), "splitter visible");
+
+  // 搜索属于各自 pane：第二个分屏里搜第一个分屏的输出必须无结果。
+  const secondBar = page.locator(".pane").nth(1).locator(".pane-bar");
+  await secondBar.hover();
+  await secondBar.locator(".pane-search-toggle").click();
+  await secondBar.locator(".pane-search-input").fill("FIND");
+  await page.waitForFunction(
+    () => {
+      const status = document.querySelector(".pane-bar.searching .pane-search-status");
+      return status && status.textContent === "无结果";
+    },
+    null,
+    { timeout: 8000 }
+  );
+  await secondBar.locator(".pane-search-close").click();
   const box = await splitter.boundingBox();
   const ws = await page.evaluate(() => { const r = document.querySelector("#workspace").getBoundingClientRect(); return { x: r.x, w: r.width, y: r.y, h: r.height }; });
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);

@@ -34,7 +34,6 @@ pub const style_css =
     @embedFile("css/terminal-panes.css") ++
     @embedFile("css/text-editor.css") ++
     @embedFile("css/dialogs.css") ++
-    @embedFile("css/terminal-search.css") ++
     @embedFile("css/mobile-key-bar.css") ++
     @embedFile("css/upload-progress.css") ++
     @embedFile("css/pane-splitters.css") ++
