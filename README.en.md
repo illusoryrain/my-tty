@@ -16,6 +16,7 @@ Status:
 | Built-in session persistence (refresh/automatic reconnect to the same shell, incremental replay) | ✅ |
 | Multiple tabs, each with independent 1–4 panes and draggable splitters | ✅ |
 | Font size adjustment | ✅ |
+| Remote SSH: list hosts from `~/.ssh/config`, add and connect in a dialog (requires system `ssh`) | ✅ |
 | Terminal search / links / mobile key bar | ✅ |
 | File manager, text editor, single-PUT upload / download / directory tar | ✅ |
 | Config file / environment / command-line precedence | ✅ |
@@ -289,6 +290,42 @@ Copy/paste follows terminal semantics:
   RDP/remote-desktop setups that swallow Ctrl or when you do not want the
   keyboard. On mobile only the bottom key bar keeps a `^C`; the top-bar one is
   hidden.
+
+## Remote SSH
+
+The **Remote hosts** button opens a host list whose only source is the service
+user's `~/.ssh/config`.
+
+- **Add host** accepts a command such as `ssh root@10.0.0.12 -p 2222` and appends
+  it to `~/.ssh/config`:
+
+  ```text
+  # Added by my-tty
+  Host 10.0.0.12
+      HostName 10.0.0.12
+      User root
+      Port 2222
+  ```
+
+  A duplicate Host name is an error and nothing is written. If the file is
+  missing it is created; existing contents are never rewritten.
+- Clicking a host opens a password field. The password is used only for that
+  connection; it is not saved and never appears in a URL or log. Leave it blank
+  to use keys/agent and let the terminal prompt when needed.
+- The command is:
+
+  ```sh
+  /usr/bin/ssh -F ~/.ssh/config [-p port] [-o PreferredAuthentications=password,keyboard-interactive] -t -- [user@]host
+  ```
+
+- Remote sessions live in a server-side PTY like local ones. Refresh or reconnect
+  attaches to the same ssh process. After a server restart the session is gone,
+  the pane shows "remote session expired", and clicking it reopens the host list.
+- **+ Split** in a remote tab reopens the host list instead of creating a local
+  shell.
+- `/usr/bin/ssh` must be installed on the server. The list reads Host entries from
+  the main config file only; files pulled in by `Include` are not expanded in the
+  list, but `ssh` itself still processes them when connecting.
 
 ## Session persistence
 

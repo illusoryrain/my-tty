@@ -399,8 +399,9 @@ pub fn pump(s: *Session) void {
         if (s.attachment) |att| {
             if (att.alive.load(.acquire)) {
                 att.sendText("{\"t\":\"exit\"}") catch {};
+                // 退出帧和 close 帧都走写线程；这里不能先 shutdown，否则慢一步
+                // 的写线程还没 flush，浏览器只会看到一个没有原因的断开。
                 att.sendRaw("", .connection_close) catch {};
-                att.stream.shutdown(io, .both) catch {};
             }
         }
     }

@@ -26,6 +26,7 @@ pub const js_clipboard = @embedFile("js/clipboard.js");
 pub const js_mobile_key_bar = @embedFile("js/mobile-key-bar.js");
 pub const js_editor_line_numbers = @embedFile("js/editor-line-numbers.js");
 pub const js_authentication = @embedFile("js/authentication.js");
+pub const js_ssh_hosts = @embedFile("js/ssh-hosts.js");
 pub const style_css =
     @embedFile("css/app-shell.css") ++
     @embedFile("css/file-manager.css") ++

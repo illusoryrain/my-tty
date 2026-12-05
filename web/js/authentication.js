@@ -67,8 +67,12 @@ function restoreTabs() {
       // 先让标签页可见再创建终端，避免在 display:none 的容器里 open()。
       activateTab(tab);
       const ids = Array.isArray(t && t.s) ? t.s.slice(0, MAX_PANES) : [];
-      for (const sid of ids) {
-        if (validSessionId(sid)) createPane(sid, tab);
+      const remotes = Array.isArray(t && t.r) ? t.r.slice(0, MAX_PANES) : [];
+      const count = Math.max(ids.length, remotes.length);
+      for (let i = 0; i < count; i += 1) {
+        const remote = typeof remotes[i] === "string" ? remotes[i] : "";
+        if (validSessionId(ids[i])) createPane(ids[i], tab, remote);
+        else if (remote) createPane("", tab, remote);
       }
       if (tab.panes.length === 0) createPane("", tab);
       restoreActivePane(tab, t && t.a);

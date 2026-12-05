@@ -29,10 +29,20 @@ pub const SpawnError = error{
     PtyNumberFailed,
     OpenSlaveFailed,
     ForkFailed,
+    EmptyArgv,
 } || std.mem.Allocator.Error;
+
+pub const EnvVar = struct {
+    key: []const u8,
+    value: []const u8,
+};
 
 pub const SpawnOptions = struct {
     shell: []const u8,
+    /// 非空时直接执行这组参数（argv[0] 是程序路径），不再启动 login shell。
+    argv: ?[]const []const u8 = null,
+    /// 只给这个子进程追加/覆盖的环境变量。
+    extra_env: ?[]const EnvVar = null,
     environ: std.process.Environ,
     cols: u16 = 80,
     rows: u16 = 24,
@@ -54,16 +64,44 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
     const home_z = try chooseHome(io, gpa, account, opts.environ);
     defer gpa.free(home_z);
 
-    // argv[0] 用 "-bash" 这种形式，再补一个 -l：login shell 才会读
-    // /etc/profile 和 ~/.profile，PATH/EDITOR 等变量才会像 SSH 登录一样加载。
-    const base = std.fs.path.basename(opts.shell);
-    const login_z = try std.fmt.allocPrintSentinel(gpa, "-{s}", .{if (base.len > 0) base else opts.shell}, 0);
-    defer gpa.free(login_z);
+    var argv: [32]?[*:0]const u8 = undefined;
+    var argv_len: usize = 0;
+    var exec_z: [*:0]const u8 = shell_z.ptr;
+    var owned_argv: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (owned_argv.items) |arg| gpa.free(arg);
+        owned_argv.deinit(gpa);
+    }
+    var login_z: ?[:0]u8 = null;
+    defer if (login_z) |arg| gpa.free(arg);
 
-    var argv = [_]?[*:0]const u8{ login_z.ptr, "-l", null };
+    if (opts.argv) |args| {
+        if (args.len == 0) return error.EmptyArgv;
+        for (args) |arg| {
+            if (argv_len + 1 >= argv.len) return error.EmptyArgv;
+            const arg_z = try gpa.dupeSentinel(u8, arg, 0);
+            owned_argv.append(gpa, arg_z) catch {
+                gpa.free(arg_z);
+                return error.OutOfMemory;
+            };
+            argv[argv_len] = arg_z.ptr;
+            argv_len += 1;
+        }
+        exec_z = argv[0].?;
+    } else {
+        // argv[0] 用 "-bash" 这种形式，再补一个 -l：login shell 才会读
+        // /etc/profile 和 ~/.profile，PATH/EDITOR 等变量才会像 SSH 登录一样加载。
+        const base = std.fs.path.basename(opts.shell);
+        login_z = try std.fmt.allocPrintSentinel(gpa, "-{s}", .{if (base.len > 0) base else opts.shell}, 0);
+        argv[0] = login_z.?.ptr;
+        argv[1] = "-l";
+        argv_len = 2;
+    }
+    argv[argv_len] = null;
+
     var env = EnvBuilder{ .gpa = gpa };
     defer env.deinit();
-    try env.build(io, account, home_z, opts.shell, opts.environ);
+    try env.build(io, account, home_z, opts.shell, opts.environ, opts.extra_env);
 
     const master = posix.openat(posix.AT.FDCWD, "/dev/ptmx", .{
         .ACCMODE = .RDWR,
@@ -115,7 +153,7 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
         if (linux.errno(linux.chdir(home_z.ptr)) != .SUCCESS) {
             _ = linux.chdir("/");
         }
-        _ = linux.execve(shell_z.ptr, @ptrCast(&argv), @ptrCast(&env.slots[0]));
+        _ = linux.execve(exec_z, @ptrCast(&argv), @ptrCast(&env.slots[0]));
         linux.exit(127);
     }
 
@@ -149,6 +187,23 @@ const EnvBuilder = struct {
         self.addRaw(text.ptr);
     }
 
+    fn setPair(self: *EnvBuilder, key: []const u8, value: []const u8) !void {
+        const text = try std.fmt.allocPrintSentinel(self.gpa, "{s}={s}", .{ key, value }, 0);
+        self.owned.append(self.gpa, text) catch {
+            self.gpa.free(text);
+            return error.OutOfMemory;
+        };
+        for (self.slots[0..self.n]) |*slot| {
+            const current = std.mem.span(slot.*.?);
+            const eq = std.mem.indexOfScalar(u8, current, '=') orelse continue;
+            if (std.mem.eql(u8, current[0..eq], key)) {
+                slot.* = text.ptr;
+                return;
+            }
+        }
+        self.addRaw(text.ptr);
+    }
+
     fn hasKey(self: *const EnvBuilder, key: []const u8) bool {
         for (self.slots[0..self.n]) |slot| {
             const text = std.mem.span(slot.?);
@@ -170,6 +225,7 @@ const EnvBuilder = struct {
         home: []const u8,
         shell: []const u8,
         environ: std.process.Environ,
+        extra_env: ?[]const EnvVar,
     ) !void {
         try self.addPair("HOME", home);
         if (account) |a| {
@@ -202,6 +258,9 @@ const EnvBuilder = struct {
         try self.addPair("COLORTERM", "truecolor");
         self.addEnvironmentFile(io) catch {};
         if (!self.hasKey("LANG") and !self.hasKey("LC_ALL")) try self.addPair("LANG", "C.UTF-8");
+        if (extra_env) |vars| {
+            for (vars) |var_| try self.setPair(var_.key, var_.value);
+        }
         self.slots[self.n] = null;
     }
 
@@ -263,6 +322,13 @@ fn passwdEntry(line_raw: []const u8, uid: u32) ?PasswdEntry {
     return .{ .home = home, .user = name };
 }
 
+/// 解析当前进程用户的 home，供 PTY 和 SSH config 共用。
+pub fn resolveHome(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ) ![:0]const u8 {
+    const account = resolveAccount(io, gpa) catch null;
+    defer if (account) |a| a.deinit(gpa);
+    return chooseHome(io, gpa, account, environ);
+}
+
 /// 家目录优先级：可访问的 $HOME > passwd（当前 uid）> /。
 ///
 /// 显式设置的 HOME 优先（便于测试/临时目录）；但守护进程常见的 HOME 缺失、
@@ -307,7 +373,9 @@ fn parseEnvLine(line_raw: []const u8) ?EnvPair {
 /// 服务端自己的凭据不能出现在用户 shell 的环境里；否则 `env` 或任何子进程
 /// 都能直接读到登录密码。配置文件路径等非机密变量仍可继承。
 fn isServerSecret(key: []const u8) bool {
-    return std.mem.eql(u8, key, "MYTTY_PASSWORD");
+    return std.mem.eql(u8, key, "MYTTY_PASSWORD") or
+        std.mem.eql(u8, key, "MYTTY_SSH_PASSWORD") or
+        std.mem.eql(u8, key, "MYTTY_SSH_ASKPASS");
 }
 
 fn isEnvName(key: []const u8) bool {
@@ -387,7 +455,7 @@ test "env builder overrides identity and terminal variables" {
     const block: std.process.Environ.Block = .{ .slice = fake[0..5 :null] };
     const environ: std.process.Environ = .{ .block = block };
 
-    try env.build(std.testing.io, null, "/home/tester", "/bin/bash", environ);
+    try env.build(std.testing.io, null, "/home/tester", "/bin/bash", environ, null);
 
     var saw_home = false;
     var saw_custom = false;

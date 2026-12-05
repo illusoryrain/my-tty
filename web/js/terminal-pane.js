@@ -3,7 +3,7 @@ import { started } from "./authentication.js";
 import { copyText } from "./clipboard.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { fitPane, layout } from "./pane-layout.js";
-import { activateTab, activeTab, tabs } from "./tab-bar.js";
+import { activateTab, activeTab, closeTab, tabs } from "./tab-bar.js";
 import { connectPane, sendInput, sendResize, stopHeartbeat } from "./terminal-connection.js";
 import { closeFind, openFind, runFind } from "./terminal-search.js";
 import { currentMinContrast, currentTerminalTheme, theme } from "./theme.js";
@@ -48,7 +48,7 @@ export function clearPanes() {
   activePane = null;
 }
 
-export function createPane(initialSession = "", tab = activeTab) {
+export function createPane(initialSession = "", tab = activeTab, remoteTarget = "", remotePassword = undefined) {
   if (!tab || tab.panes.length >= MAX_PANES) return;
 
   const el = document.createElement("section");
@@ -283,6 +283,8 @@ export function createPane(initialSession = "", tab = activeTab) {
     status,
     dot,
     sessionId: initialSession,
+    remoteTarget,
+    remotePassword,
     offset: 0,
     cwd: null,
     ws: null,
@@ -305,6 +307,11 @@ export function createPane(initialSession = "", tab = activeTab) {
   tab.panes.push(pane);
   tab.activePane = pane;
   if (tab === activeTab) panes = tab.panes;
+  if (remoteTarget) {
+    tab.remoteTarget = remoteTarget;
+    tab.label.textContent = remoteTarget;
+    tab.label.title = `远程 ${remoteTarget}`;
+  }
 
   term.attachCustomKeyEventHandler((event) => handleTermKey(event, pane));
   term.onData((data) => sendInput(pane, data));
@@ -383,7 +390,14 @@ export function removePane(pane, respawn = true) {
   pane.sessionId = "";
   saveSessions();
   if (list.length === 0) {
-    if (respawn && started && tab) createPane("", tab);
+    if (respawn && started && tab) {
+      if (tab.remoteTarget) {
+        closeTab(tab);
+        window.dispatchEvent(new Event("myttty:ssh-open"));
+      } else {
+        createPane("", tab);
+      }
+    }
   } else if (tab === activeTab) {
     layout(tab);
   }
@@ -403,6 +417,7 @@ export function saveSessions() {
           y: t.splitY,
           a: Math.max(0, t.panes.indexOf(t.activePane)),
           s: t.panes.map((p) => p.sessionId || ""),
+          r: t.panes.map((p) => p.remoteTarget || ""),
         })),
       })
     );

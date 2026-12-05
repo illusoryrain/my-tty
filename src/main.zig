@@ -8,6 +8,16 @@ const config = @import("config.zig");
 const server = @import("server.zig");
 
 pub fn main(init: std.process.Init) !void {
+    // ssh 通过 SSH_ASKPASS 调起本进程：只把密码写到 stdout，不能走正常启动路径。
+    if (init.environ_map.get("MYTTY_SSH_ASKPASS")) |flag| {
+        if (std.mem.eql(u8, flag, "1")) {
+            const password = init.environ_map.get("MYTTY_SSH_PASSWORD") orelse std.process.exit(1);
+            if (!writeAllFd(1, password)) std.process.exit(1);
+            if (!writeAllFd(1, "\n")) std.process.exit(1);
+            std.process.exit(0);
+        }
+    }
+
     const arena = init.arena.allocator();
     const args = init.minimal.args.toSlice(arena) catch {
         std.debug.print("无法解析命令行参数\n", .{});
@@ -52,6 +62,17 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("启动失败: {t}\n", .{err});
         std.process.exit(1);
     };
+}
+
+fn writeAllFd(fd: std.posix.fd_t, data: []const u8) bool {
+    var offset: usize = 0;
+    while (offset < data.len) {
+        const rc = std.os.linux.write(fd, data.ptr + offset, data.len - offset);
+        const signed: isize = @bitCast(rc);
+        if (signed <= 0) return false;
+        offset += @intCast(signed);
+    }
+    return true;
 }
 
 fn argsContain(args: []const [:0]const u8, needle: []const u8) bool {

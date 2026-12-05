@@ -73,6 +73,7 @@ run_test terminal-clipboard
 run_test terminal-session
 run_test file-manager
 run_test cwd-sync
+run_test ssh-remote
 run_test text-editor
 
 if [ "$failures" -ne 0 ]; then

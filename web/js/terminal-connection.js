@@ -25,7 +25,22 @@ export function connectPane(pane) {
   // 浏览器会在同源 WebSocket 握手里自动带 HttpOnly Cookie，把票据从 URL
   // 里去掉，代理日志和网络抓包就看不到任何可用凭据。
   let url = `${wsBase}?offset=${pane.offset}`;
-  if (pane.sessionId) url += `&session=${encodeURIComponent(pane.sessionId)}`;
+  if (pane.remoteTarget) {
+    if (pane.sessionId) url += `&session=${encodeURIComponent(pane.sessionId)}&remote=1`;
+    else url += `&ssh=${encodeURIComponent(pane.remoteTarget)}`;
+  } else if (pane.sessionId) {
+    url += `&session=${encodeURIComponent(pane.sessionId)}`;
+  }
+
+  // 刷新页面后远程会话可能已经随着服务端重启消失；没有密码就不能重连，
+  // 直接回到主机列表，不在后台新建本地 shell。
+  if (pane.remoteTarget && !pane.sessionId && pane.remotePassword === undefined) {
+    pane.retryable = false;
+    pane.reconnect = () => window.dispatchEvent(new Event("myttty:ssh-open"));
+    setPaneStatus(pane, "远程会话已失效（重新连接）", "error");
+    window.dispatchEvent(new Event("myttty:ssh-open"));
+    return;
+  }
 
   let ws;
   try {
@@ -45,6 +60,12 @@ export function connectPane(pane) {
     pane.dropping = false;
     pane.retryAttempt = 0;
     pane.retryable = true;
+    // 新远程连接的第一帧就是密码；密钥认证传空字符串。
+    if (pane.remoteTarget && !pane.sessionId) {
+      try {
+        ws.send(JSON.stringify({ t: "password", password: pane.remotePassword || "" }));
+      } catch (_) {}
+    }
     startHeartbeat(pane);
     setPaneStatus(pane, "已连接", "ok");
     fitPane(pane);
@@ -78,6 +99,7 @@ export function connectPane(pane) {
       if (msg.session && msg.session !== pane.sessionId) {
         const replaced = !!pane.sessionId;
         pane.sessionId = msg.session;
+        if (pane.remoteTarget) pane.remotePassword = "";
         // 新会话意味着旧 PTY 已经没了。TUI 应用可能把终端留在备用屏幕
         // （或残留滚动区域），新 shell 的提示符只写在顶部，底部会空一块。
         // 这里直接重置终端状态，让新会话从正常的全屏缓冲开始。
@@ -97,17 +119,38 @@ export function connectPane(pane) {
       pane.sessionId = "";
       pane.offset = 0;
       pane.retryable = false;
+      if (pane.remoteTarget) pane.remotePassword = undefined;
       saveSessions();
       setPaneStatus(pane, "Shell 已退出（点击重连）", "error");
     } else if (msg.t === "error") {
-      // 会话数满了再自动重连只会一直撞墙，交给用户点。
-      if (msg.reason === "too_many_sessions") pane.retryable = false;
+      if (msg.reason === "remote_session_expired") {
+        pane.retryable = false;
+        pane.sessionId = "";
+        pane.remotePassword = undefined;
+        saveSessions();
+        pane.reconnect = () => window.dispatchEvent(new Event("myttty:ssh-open"));
+        setPaneStatus(pane, "远程会话已失效（重新连接）", "error");
+        window.dispatchEvent(new Event("myttty:ssh-open"));
+        return;
+      }
+      // 会话数满了、ssh 不可用或启动失败，再自动重连只会一直撞墙。
+      if (
+        msg.reason === "too_many_sessions" ||
+        msg.reason === "ssh_unavailable" ||
+        msg.reason === "ssh_failed"
+      ) {
+        pane.retryable = false;
+      }
       setPaneStatus(
         msg.reason === "too_many_sessions"
           ? "会话数已满（点击重试）"
           : msg.reason === "session_busy"
             ? "会话正忙（点击重试）"
-            : "会话异常（点击重连）",
+            : msg.reason === "ssh_unavailable"
+              ? "服务器没有可用的 ssh（点击重试）"
+              : msg.reason === "ssh_failed"
+                ? "SSH 启动失败（点击重试）"
+                : "会话异常（点击重连）",
         "error"
       );
     }

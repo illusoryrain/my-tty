@@ -14,6 +14,7 @@ const conn = @import("connection_pool.zig");
 const peer_mod = @import("peer.zig");
 const respond = @import("reply.zig");
 const auth_routes = @import("auth_routes.zig");
+const ssh_routes = @import("ssh_routes.zig");
 const static = @import("static_assets.zig");
 
 pub fn handle(
@@ -82,6 +83,11 @@ pub fn handle(
         }
         if (std.mem.eql(u8, path, "/api/auth/status")) return auth_routes.handleStatus(request);
         if (std.mem.eql(u8, path, "/api/auth/ticket")) return auth_routes.handleTicket(auth_state, request);
+        if (std.mem.eql(u8, path, "/api/ssh/hosts")) {
+            conn.connSetDeadline(io, fd, 15);
+            defer conn.connClearDeadline(io, fd);
+            return ssh_routes.handleHosts(io, gpa, cfg, request);
+        }
         if (std.mem.startsWith(u8, path, "/api/fs/")) {
             // 所有已认证 API 都有总上限；下载/归档没有 body 长度，没有它慢客户端
             // 可以永久占住连接槽。上传/写入再按体积收紧。
@@ -114,6 +120,7 @@ pub fn handle(
 /// 只允许这些端点自己读取 body；其余请求体一律拒绝。
 pub fn acceptsRequestBody(path: []const u8, method: http.Method) bool {
     if (std.mem.eql(u8, path, "/api/auth/login")) return method == .POST;
+    if (std.mem.eql(u8, path, "/api/ssh/hosts")) return method == .POST;
     if (std.mem.eql(u8, path, "/api/fs/write")) return method == .PUT;
     if (std.mem.eql(u8, path, "/api/fs/upload")) return method == .PUT;
     return false;

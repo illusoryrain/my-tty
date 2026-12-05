@@ -191,6 +191,16 @@ export function newTab() {
   createPane("", tab);
 }
 
+export function newRemoteTab(target, password) {
+  const tab = addTab("terminal");
+  if (!tab) return;
+  activateTab(tab);
+  createPane("", tab, target, password);
+  tab.label.textContent = target;
+  tab.label.title = `远程 ${target}`;
+  return tab;
+}
+
 function focusActive() {
   if (!activeTab) return;
   if (activeTab.kind === "editor" && activeTab.editor) activeTab.editor.textarea.focus();

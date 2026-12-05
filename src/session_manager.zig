@@ -26,6 +26,7 @@ const posix = std.posix;
 const Io = std.Io;
 
 const pty = @import("pty.zig");
+const ssh = @import("ssh.zig");
 const config = @import("config.zig");
 const process = @import("term/process_cleanup.zig");
 const ids = @import("term/protocol_ids.zig");
@@ -208,13 +209,16 @@ pub const Manager = struct {
         return true;
     }
 
-    /// 找到已有会话就 attach；否则创建新会话。整个过程持有 manager 锁，
-    /// 保证 sweep 不会在 attach 期间释放会话。
+    pub const AttachMode = enum { local, remote };
+
+    /// 找到已有会话就 attach；本地模式找不到时创建本地 shell。
+    /// 远程模式找不到时直接报错，绝不退回本地 shell。
     pub fn attach(
         self: *Manager,
         att: *Attachment,
         session_id: ?[16]u8,
         offset: u64,
+        mode: AttachMode,
     ) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -241,9 +245,30 @@ pub const Manager = struct {
                     if (owned and !busy) self.destroyLocked(found);
                 }
             }
-            break :blk try self.createLocked(att.auth_session);
+            if (mode == .remote) return error.RemoteSessionExpired;
+            break :blk try self.createLocked(att.auth_session, null);
         };
 
+        try self.attachSessionLocked(att, session, offset);
+    }
+
+    /// 新建 SSH 会话并立即 attach。manager 锁一直持有，ssh 进程不会在
+    /// “创建”和“attach”之间被回收。
+    pub fn attachSsh(
+        self: *Manager,
+        att: *Attachment,
+        params: ssh.Params,
+        offset: u64,
+    ) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const session = try self.createLocked(att.auth_session, params);
+        errdefer self.destroyLocked(session);
+        try self.attachSessionLocked(att, session, offset);
+    }
+
+    fn attachSessionLocked(self: *Manager, att: *Attachment, session: *Session, offset: u64) !void {
         if (!self.lockSessionBounded(session, 250)) return error.SessionBusy;
         defer session.mutex.unlock(self.io);
 
@@ -306,6 +331,11 @@ pub const Manager = struct {
         }
 
         session.attachment = att;
+        if (session.closed) {
+            // ssh 可能在 attach 之前就结束；回放完输出后补上退出帧。
+            att.sendText("{\"t\":\"exit\"}") catch {};
+            att.sendRaw("", .connection_close) catch {};
+        }
     }
 
     pub fn detach(self: *Manager, att: *Attachment) void {
@@ -519,7 +549,7 @@ pub const Manager = struct {
         _ = linux.close(spawned.master);
     }
 
-    fn createLocked(self: *Manager, auth_session: [16]u8) !*Session {
+    fn createLocked(self: *Manager, auth_session: [16]u8, ssh_params: ?ssh.Params) !*Session {
         const cap = self.cfg.max_terminals;
         if (cap != 0 and self.sessions.items.len >= cap) {
             if (self.evictOneLocked()) |victim| {
@@ -529,8 +559,71 @@ pub const Manager = struct {
             }
         }
 
+        var target_owned: ?[]u8 = null;
+        defer if (target_owned) |target| self.gpa.free(target);
+        var config_owned: ?[]u8 = null;
+        defer if (config_owned) |path| self.gpa.free(path);
+        var port_text: ?[]u8 = null;
+        defer if (port_text) |text| self.gpa.free(text);
+        var askpass: ?[]u8 = null;
+        defer if (askpass) |path| self.gpa.free(path);
+
+        var ssh_argv: [12][]const u8 = undefined;
+        var ssh_argc: usize = 0;
+        var extra_env: [4]pty.EnvVar = undefined;
+        var extra_n: usize = 0;
+
+        if (ssh_params) |params| {
+            std.Io.Dir.accessAbsolute(self.io, ssh.program, .{ .execute = true }) catch
+                return error.SshUnavailable;
+
+            target_owned = if (params.user.len > 0)
+                try std.fmt.allocPrint(self.gpa, "{s}@{s}", .{ params.user, params.host })
+            else
+                try self.gpa.dupe(u8, params.host);
+
+            ssh_argv[ssh_argc] = ssh.program;
+            ssh_argc += 1;
+            // 列表和连接必须读同一个文件；sshd 的默认读取不一定认 $HOME。
+            config_owned = try ssh.configPath(self.io, self.gpa, self.cfg.environ);
+            ssh_argv[ssh_argc] = "-F";
+            ssh_argc += 1;
+            ssh_argv[ssh_argc] = config_owned.?;
+            ssh_argc += 1;
+            if (params.port != 22) {
+                port_text = try std.fmt.allocPrint(self.gpa, "{d}", .{params.port});
+                ssh_argv[ssh_argc] = "-p";
+                ssh_argc += 1;
+                ssh_argv[ssh_argc] = port_text.?;
+                ssh_argc += 1;
+            }
+            if (params.password) |password| {
+                if (password.len > 0) {
+                    askpass = try ssh.askpassPath(self.gpa);
+                    extra_env[0] = .{ .key = "SSH_ASKPASS", .value = askpass.? };
+                    extra_env[1] = .{ .key = "SSH_ASKPASS_REQUIRE", .value = "force" };
+                    extra_env[2] = .{ .key = "MYTTY_SSH_ASKPASS", .value = "1" };
+                    extra_env[3] = .{ .key = "MYTTY_SSH_PASSWORD", .value = password };
+                    extra_n = 4;
+
+                    ssh_argv[ssh_argc] = "-o";
+                    ssh_argc += 1;
+                    ssh_argv[ssh_argc] = "PreferredAuthentications=password,keyboard-interactive";
+                    ssh_argc += 1;
+                }
+            }
+            ssh_argv[ssh_argc] = "-t";
+            ssh_argc += 1;
+            ssh_argv[ssh_argc] = "--";
+            ssh_argc += 1;
+            ssh_argv[ssh_argc] = target_owned.?;
+            ssh_argc += 1;
+        }
+
         const spawned = pty.spawn(self.io, self.gpa, .{
             .shell = self.cfg.shell,
+            .argv = if (ssh_params != null) ssh_argv[0..ssh_argc] else null,
+            .extra_env = if (extra_n > 0) extra_env[0..extra_n] else null,
             .environ = self.cfg.environ,
             .cols = 80,
             .rows = 24,

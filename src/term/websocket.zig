@@ -3,6 +3,7 @@ const http = std.http;
 const net = std.Io.net;
 const Io = std.Io;
 const session = @import("../session_manager.zig");
+const ssh = @import("../ssh.zig");
 const pty = @import("../pty.zig");
 const Manager = session.Manager;
 const Attachment = session.Attachment;
@@ -11,12 +12,22 @@ pub const Control = struct {
     t: []const u8 = "",
     cols: ?u16 = null,
     rows: ?u16 = null,
+    password: ?[]const u8 = null,
 };
 
 /// 解析一条控制消息。分配只发生在调用方提供的栈缓冲里，消息用完即弃。
 pub fn parseControl(scratch: []u8, data: []const u8) !Control {
     var fba: std.heap.FixedBufferAllocator = .init(scratch);
     return std.json.parseFromSliceLeaky(Control, fba.allocator(), data, .{ .ignore_unknown_fields = true });
+}
+
+/// 远程连接的第一帧：{"t":"password","password":"..."}。密钥认证传空字符串。
+fn readPassword(ws: *http.Server.WebSocket, scratch: []u8) ![]const u8 {
+    const msg = ws.readSmallMessage() catch return error.PasswordMissing;
+    if (msg.opcode != .text) return error.PasswordMissing;
+    const control = parseControl(scratch, msg.data) catch return error.PasswordMissing;
+    if (!std.mem.eql(u8, control.t, "password")) return error.PasswordMissing;
+    return control.password orelse "";
 }
 
 /// 接管一条已升级的 WebSocket：attach 到会话、转发输入与 resize，断开时 detach。
@@ -28,6 +39,8 @@ pub fn serve(
     auth_session: [16]u8,
     session_id: ?[16]u8,
     offset: u64,
+    ssh_target: ?[]const u8,
+    remote_only: bool,
 ) !void {
     var att: Attachment = .{
         .io = io,
@@ -40,13 +53,41 @@ pub fn serve(
     try att.startWriter();
     defer att.stopWriter();
 
-    manager.attach(&att, session_id, offset) catch |err| {
+    // 远程连接要先读密码帧。升级响应还在缓冲里没 flush 时，浏览器不会触发
+    // onopen，也就不会发密码，双方会一直等到超时。
+    try ws.flush();
+
+    const attach_result = blk: {
+        if (ssh_target) |target| {
+            if (session_id != null) break :blk error.InvalidSshParams;
+            // 远程连接只有一次握手：第一帧必须带密码（密钥认证传空字符串）。
+            var password_scratch: [8192]u8 = undefined;
+            const password = readPassword(ws, &password_scratch) catch break :blk error.InvalidSshParams;
+            const params = ssh.Params{
+                .host = target,
+                .password = if (password.len > 0) password else null,
+            };
+            break :blk manager.attachSsh(&att, params, offset);
+        }
+        break :blk manager.attach(
+            &att,
+            session_id,
+            offset,
+            if (remote_only) .remote else .local,
+        );
+    };
+    attach_result catch |err| {
         const body = switch (err) {
             error.TooManySessions => "{\"t\":\"error\",\"reason\":\"too_many_sessions\"}",
             error.SessionBusy => "{\"t\":\"error\",\"reason\":\"session_busy\"}",
             error.PtySpawnFailed => "{\"t\":\"error\",\"reason\":\"pty_failed\"}",
+            error.SshUnavailable => "{\"t\":\"error\",\"reason\":\"ssh_unavailable\"}",
+            error.RemoteSessionExpired => "{\"t\":\"error\",\"reason\":\"remote_session_expired\"}",
             error.Unauthorized => "{\"t\":\"error\",\"reason\":\"unauthorized\"}",
-            else => "{\"t\":\"error\"}",
+            else => if (ssh_target != null)
+                "{\"t\":\"error\",\"reason\":\"ssh_failed\"}"
+            else
+                "{\"t\":\"error\"}",
         };
         att.dropQueued();
         // writerLoop 可能正拿着 send_mutex 写队列里的帧；错误帧必须排队，
@@ -109,6 +150,15 @@ test "control message parsing" {
     try std.testing.expectEqualStrings("resize", parsed.t);
     try std.testing.expectEqual(@as(?u16, 120), parsed.cols);
     try std.testing.expectEqual(@as(?u16, 40), parsed.rows);
+}
+
+test "password control parsing" {
+    var scratch: [1024]u8 = undefined;
+    const parsed = try parseControl(&scratch,
+        \\{"t":"password","password":"p@ss word"}
+    );
+    try std.testing.expectEqualStrings("password", parsed.t);
+    try std.testing.expectEqualStrings("p@ss word", parsed.password.?);
 }
 
 test "unknown control fields are ignored" {

@@ -149,6 +149,11 @@ pub var all = [_]Asset{
         .body = web.js_editor_line_numbers,
     },
     .{
+        .path = "/js/ssh-hosts.js",
+        .mime = js,
+        .body = web.js_ssh_hosts,
+    },
+    .{
         .path = "/js/authentication.js",
         .mime = js,
         .body = web.js_authentication,

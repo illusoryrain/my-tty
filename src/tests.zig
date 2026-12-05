@@ -11,6 +11,7 @@ const std = @import("std");
 test {
     _ = @import("config.zig");
     _ = @import("pty.zig");
+    _ = @import("ssh.zig");
     _ = @import("session_manager.zig");
     _ = @import("session_state.zig");
     _ = @import("http_request.zig");

@@ -15,6 +15,7 @@ import "./js/terminal-search.js";
 import "./js/clipboard.js";
 import "./js/mobile-key-bar.js";
 import "./js/editor-line-numbers.js";
+import "./js/ssh-hosts.js";
 import "./js/authentication.js";
 
 import { applyTheme } from "./js/theme.js";
