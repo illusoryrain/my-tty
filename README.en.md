@@ -293,8 +293,8 @@ Copy/paste follows terminal semantics:
 
 ## Remote SSH
 
-The **Remote hosts** button opens a host list whose only source is the service
-user's `~/.ssh/config`.
+The **Remote hosts** button opens the host list in the left sidebar. Its only
+source is the service user's `~/.ssh/config`, and it does not open on login.
 
 - **Add host** accepts a command such as `ssh root@10.0.0.12 -p 2222` and appends
   it to `~/.ssh/config`:

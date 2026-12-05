@@ -37,8 +37,7 @@ export function connectPane(pane) {
   if (pane.remoteTarget && !pane.sessionId && pane.remotePassword === undefined) {
     pane.retryable = false;
     pane.reconnect = () => window.dispatchEvent(new Event("myttty:ssh-open"));
-    setPaneStatus(pane, "远程会话已失效（重新连接）", "error");
-    window.dispatchEvent(new Event("myttty:ssh-open"));
+    setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
     return;
   }
 
@@ -129,8 +128,7 @@ export function connectPane(pane) {
         pane.remotePassword = undefined;
         saveSessions();
         pane.reconnect = () => window.dispatchEvent(new Event("myttty:ssh-open"));
-        setPaneStatus(pane, "远程会话已失效（重新连接）", "error");
-        window.dispatchEvent(new Event("myttty:ssh-open"));
+        setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
         return;
       }
       // 会话数满了、ssh 不可用或启动失败，再自动重连只会一直撞墙。

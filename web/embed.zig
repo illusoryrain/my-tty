@@ -30,6 +30,7 @@ pub const js_ssh_hosts = @embedFile("js/ssh-hosts.js");
 pub const style_css =
     @embedFile("css/app-shell.css") ++
     @embedFile("css/file-manager.css") ++
+    @embedFile("css/remote.css") ++
     @embedFile("css/terminal-panes.css") ++
     @embedFile("css/text-editor.css") ++
     @embedFile("css/dialogs.css") ++

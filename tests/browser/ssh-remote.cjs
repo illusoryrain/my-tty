@@ -1,6 +1,6 @@
 // Remote SSH: add a host by writing ~/.ssh/config, then connect through the
 // existing terminal WebSocket. The test host points at 127.0.0.1:1 so ssh
-// exits immediately; this checks the config list, the add flow and session
+// exits immediately; this checks the sidebar list, the add flow and session
 // wiring, not a real SSH server.
 const fs = require("fs");
 const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs");
@@ -12,15 +12,17 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
   const errors = watchErrors(page);
 
   await login(page, BASE + "/?debug=1");
-  await page.click("#ssh-hosts");
-  await page.waitForSelector("#ssh-overlay:not([hidden])");
-  await page.waitForSelector("#ssh-empty:not([hidden])");
+  assert(await page.locator("#remote").isHidden(), "remote sidebar must stay closed after login");
 
-  await page.click("#ssh-add");
-  await page.fill("#ssh-command", "ssh root@127.0.0.1 -p 1");
-  await page.click("#ssh-add-save");
-  await page.waitForSelector(".ssh-host");
-  const host = await page.locator(".ssh-host").textContent();
+  await page.click("#ssh-hosts");
+  await page.waitForSelector("#remote:not([hidden])");
+  await page.waitForSelector("#remote-empty:not([hidden])");
+
+  await page.click("#remote-add");
+  await page.fill("#remote-command", "ssh root@127.0.0.1 -p 1");
+  await page.click("#remote-add-save");
+  await page.waitForSelector(".remote-host");
+  const host = await page.locator(".remote-host").textContent();
   assert(host === "127.0.0.1", "host list: " + host);
 
   const config = fs.readFileSync(process.env.ROOT + "/.ssh/config", "utf8");
@@ -29,16 +31,16 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
   assert(config.includes("User root"), config);
   assert(config.includes("Port 1"), config);
 
-  await page.click(".ssh-host");
-  await page.waitForSelector("#ssh-connect-form:not([hidden])");
-  await page.fill("#ssh-password", "wrong");
+  await page.click(".remote-host");
+  await page.waitForSelector("#remote-password:not([hidden])");
+  await page.fill("#remote-password-input", "wrong");
 
   const remoteWs = page.waitForEvent(
     "websocket",
     (ws) => ws.url().includes("ssh=127.0.0.1"),
     { timeout: 10000 }
   );
-  await page.click("#ssh-connect");
+  await page.click("#remote-password-connect");
 
   await page.waitForFunction(
     () => window.__myttyDebug.panes.some((pane) => pane.remoteTarget === "127.0.0.1"),
@@ -61,20 +63,22 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
     { timeout: 15000 }
   );
 
+  // 侧栏重新打开时能看到刚写入的主机；连接后侧栏已经关闭。
+  assert(await page.locator("#remote").isHidden(), "sidebar closes after connect");
   await page.click("#ssh-hosts");
-  await page.waitForSelector("#ssh-overlay:not([hidden])");
-  const saved = await page.locator(".ssh-host").allTextContents();
+  await page.waitForSelector("#remote:not([hidden])");
+  const saved = await page.locator(".remote-host").allTextContents();
   assert(saved.includes("127.0.0.1"), "saved host: " + JSON.stringify(saved));
 
-  // 关掉远程 tab 的最后一个分屏时，回到主机列表，不能生成一个没有 session 的本地 pane。
-  await page.click("#ssh-close");
+  // 关掉远程 tab 的最后一个分屏：只关标签页，不自动打开侧栏或生成本地远程 pane。
+  await page.click("#ssh-hosts");
   await page.click(".tab-workspace:not([hidden]) .pane-close");
-  await page.waitForSelector("#ssh-overlay:not([hidden])");
   await page.waitForFunction(
     () => ![...document.querySelectorAll(".tab-label")].some((el) => el.textContent === "127.0.0.1"),
     null,
     { timeout: 5000 }
   );
+  assert(await page.locator("#remote").isHidden(), "sidebar must not auto-open after closing a pane");
 
   assert(errors.length === 0, "page errors: " + JSON.stringify(errors));
   console.log("ssh-remote: PASS");

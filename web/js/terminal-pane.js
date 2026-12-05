@@ -391,12 +391,8 @@ export function removePane(pane, respawn = true) {
   saveSessions();
   if (list.length === 0) {
     if (respawn && started && tab) {
-      if (tab.remoteTarget) {
-        closeTab(tab);
-        window.dispatchEvent(new Event("myttty:ssh-open"));
-      } else {
-        createPane("", tab);
-      }
+      if (tab.remoteTarget) closeTab(tab);
+      else createPane("", tab);
     }
   } else if (tab === activeTab) {
     layout(tab);

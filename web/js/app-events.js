@@ -1,4 +1,4 @@
-import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, findBar, findInput, fontDecBtn, fontIncBtn, interruptBtn, keysBar, loginOverlay, promptOverlay, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
+import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, findBar, findInput, fontDecBtn, fontIncBtn, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
 import { newDir, newFile } from "./file-actions.js";
 import { cwdSyncEnabled, filesWidth, refreshFiles, renderWindow, resetTreeViewport, scrollTreeToSelected, setCwdSync, setFilesWidth, startFilesResize, treeExpanded } from "./file-browser.js";
 import { uploadFiles, uploader } from "./file-transfer.js";
@@ -115,6 +115,7 @@ filesBtn.addEventListener("click", () => {
   filesEl.hidden = !filesEl.hidden;
   filesResizeEl.hidden = filesEl.hidden;
   if (!filesEl.hidden) {
+    remoteEl.hidden = true;
     refreshFiles([...treeExpanded])
       .then(() => {
         if (!filesEl.hidden) scrollTreeToSelected(true);
