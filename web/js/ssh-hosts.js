@@ -2,6 +2,7 @@ import {
   filesEl,
   filesResizeEl,
   remoteAdd,
+  remoteEdit,
   remoteEl,
   remoteEmpty,
   remoteError,
@@ -50,17 +51,6 @@ function renderHosts() {
     button.textContent = host;
     button.addEventListener("click", () => showConnect(host));
 
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "icon remote-edit";
-    edit.title = "编辑配置文件";
-    edit.setAttribute("aria-label", "编辑配置文件");
-    edit.append(iconNode("rename"));
-    edit.addEventListener("click", (event) => {
-      event.stopPropagation();
-      if (configPath) openEditor(configPath);
-    });
-
     const del = document.createElement("button");
     del.type = "button";
     del.className = "icon remote-delete";
@@ -88,7 +78,7 @@ function renderHosts() {
       }
     });
 
-    row.append(button, edit, del);
+    row.append(button, del);
     remoteList.append(row);
   }
   remoteEmpty.hidden = hosts.length > 0;
@@ -303,6 +293,9 @@ sshHostsBtn.addEventListener("click", () => {
   else closeSidebar();
 });
 remoteRefresh.addEventListener("click", loadHosts);
+remoteEdit.addEventListener("click", () => {
+  if (configPath) openEditor(configPath);
+});
 remoteAdd.addEventListener("click", showAdd);
 sshCancel.addEventListener("click", closeModal);
 sshAddForm.addEventListener("submit", saveAdd);

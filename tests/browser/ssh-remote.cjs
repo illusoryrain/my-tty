@@ -35,7 +35,7 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
   assert(config.includes("Port 1"), config);
 
   // 编辑直接打开现有的文件编辑器，而不是另一套主机编辑接口。
-  await page.click(".remote-edit");
+  await page.click("#remote-edit");
   await page.waitForSelector(".tab-workspace:not([hidden]) .editor-text");
   const editedText = await page.inputValue(".tab-workspace:not([hidden]) .editor-text");
   assert(editedText.includes("Host 127.0.0.1"), editedText);

@@ -62,7 +62,6 @@
   background: var(--btn-hover);
 }
 
-.remote-edit,
 .remote-delete {
   flex: 0 0 auto;
   padding: 4px 6px;

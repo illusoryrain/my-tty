@@ -10,6 +10,7 @@ export const addPaneBtn = document.getElementById("add-pane");
 export const sshHostsBtn = document.getElementById("ssh-hosts");
 export const remoteEl = document.getElementById("remote");
 export const remoteRefresh = document.getElementById("remote-refresh");
+export const remoteEdit = document.getElementById("remote-edit");
 export const remoteAdd = document.getElementById("remote-add");
 export const remoteList = document.getElementById("remote-list");
 export const remoteEmpty = document.getElementById("remote-empty");
