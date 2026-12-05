@@ -37,8 +37,14 @@
   overflow-y: auto;
 }
 
+.remote-host-row {
+  display: flex;
+  gap: 4px;
+}
+
 .remote-host {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 7px 8px;
   overflow: hidden;
   text-align: left;
@@ -54,6 +60,12 @@
 
 .remote-host:hover {
   background: var(--btn-hover);
+}
+
+.remote-edit {
+  flex: 0 0 auto;
+  padding: 4px 7px;
+  color: var(--dim);
 }
 
 #remote-empty {

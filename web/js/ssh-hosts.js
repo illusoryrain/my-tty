@@ -31,20 +31,37 @@ import {
 } from "./app-state.js";
 import { fetchJsonWithTimeout } from "./http-client.js";
 import { newRemoteTab } from "./tab-bar.js";
+import { openEditor } from "./text-editor.js";
 
 let hosts = [];
+let configPath = "";
 let selectedHost = "";
 let busy = false;
 
 function renderHosts() {
   remoteList.replaceChildren();
   for (const host of hosts) {
+    const row = document.createElement("div");
+    row.className = "remote-host-row";
+
     const button = document.createElement("button");
     button.type = "button";
     button.className = "remote-host";
     button.textContent = host;
     button.addEventListener("click", () => showConnect(host));
-    remoteList.append(button);
+
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "remote-edit";
+    edit.title = "编辑配置文件";
+    edit.textContent = "✎";
+    edit.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (configPath) openEditor(configPath);
+    });
+
+    row.append(button, edit);
+    remoteList.append(row);
   }
   remoteEmpty.hidden = hosts.length > 0;
 }
@@ -61,11 +78,12 @@ async function loadHosts() {
       remoteError.textContent = "登录已失效，请刷新页面后重试。";
       return;
     }
-    if (!res.ok || !Array.isArray(data)) {
+    if (!res.ok || !data || !Array.isArray(data.hosts)) {
       remoteError.textContent = `读取 ~/.ssh/config 失败（HTTP ${res.status}）。`;
       return;
     }
-    hosts = data.filter((host) => typeof host === "string" && host.length > 0);
+    configPath = typeof data.path === "string" ? data.path : "";
+    hosts = data.hosts.filter((host) => typeof host === "string" && host.length > 0);
     renderHosts();
   } catch (_) {
     remoteError.textContent = "读取 ~/.ssh/config 失败，请检查网络。";

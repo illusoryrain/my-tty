@@ -309,6 +309,8 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
 
   A duplicate Host name is an error and nothing is written. If the file is
   missing it is created; existing contents are never rewritten.
+- The `✎` button on each row opens `~/.ssh/config` in the existing file editor;
+  saving uses the editor's normal write path.
 - Clicking a host opens a **Connect** popup. Password mode is the default;
   **Test connection** and **Connect** stay disabled until a password is entered.
   Key/agent auth is an explicit option.

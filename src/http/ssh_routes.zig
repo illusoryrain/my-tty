@@ -14,8 +14,6 @@ const TestRequest = struct {
     password: []const u8 = "",
 };
 
-
-
 /// GET  /api/ssh/hosts  -> 读取 ~/.ssh/config 的 Host 名字
 /// POST /api/ssh/hosts  -> 解析 “ssh user@host -p 22” 并追加到 ~/.ssh/config
 pub fn handleHosts(
@@ -25,6 +23,11 @@ pub fn handleHosts(
     request: *http.Server.Request,
 ) !void {
     if (request.head.method == .GET or request.head.method == .HEAD) {
+        const config_path = ssh.configPath(io, gpa, cfg.environ) catch
+            return api_response.respondStatic(request, .internal_server_error, "{\"error\":\"ssh_config\"}\n");
+        defer gpa.free(config_path);
+        const rel = if (config_path.len > 0 and config_path[0] == '/') config_path[1..] else config_path;
+
         var hosts: std.ArrayList([]const u8) = .empty;
         defer {
             for (hosts.items) |host| gpa.free(host);
@@ -32,7 +35,7 @@ pub fn handleHosts(
         }
         ssh.listHosts(io, gpa, cfg.environ, &hosts) catch
             return api_response.respondStatic(request, .internal_server_error, "{\"error\":\"ssh_config\"}\n");
-        return api_response.respondJson(request, gpa, .ok, hosts.items);
+        return api_response.respondJson(request, gpa, .ok, .{ .path = rel, .hosts = hosts.items });
     }
     if (request.head.method != .POST)
         return api_response.respondStatic(request, .method_not_allowed, "{\"error\":\"method_not_allowed\"}\n");
