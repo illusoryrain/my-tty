@@ -331,7 +331,9 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
 
 - Remote sessions live in a server-side PTY like local ones. Refresh or reconnect
   attaches to the same ssh process. After a server restart the session is gone,
-  the pane shows "remote session expired", and clicking it reopens the host list.
+  the pane shows "remote session expired"; clicking it opens that host's password
+  popup, and a successful reconnect reuses the existing tab instead of opening
+  a new one.
 - **+ Split** in a remote tab reopens the host list instead of creating a local
   shell.
 - `/usr/bin/ssh` must be installed on the server. The list reads Host entries from

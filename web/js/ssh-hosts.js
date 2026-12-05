@@ -31,12 +31,14 @@ import {
 } from "./app-state.js";
 import { askConfirm } from "./file-actions.js";
 import { fetchJsonWithTimeout } from "./http-client.js";
+import { connectPane } from "./terminal-connection.js";
 import { newRemoteTab } from "./tab-bar.js";
 import { openEditor } from "./text-editor.js";
 
 let hosts = [];
 let configPath = "";
 let selectedHost = "";
+let reconnectPane = null;
 let busy = false;
 
 function renderHosts() {
@@ -135,6 +137,7 @@ function updatePasswordMode() {
 
 function showAdd() {
   selectedHost = "";
+  reconnectPane = null;
   sshTitle.textContent = "添加连接";
   sshAddForm.hidden = false;
   sshConnectForm.hidden = true;
@@ -149,8 +152,9 @@ function showAdd() {
   sshAddHost.focus();
 }
 
-function showConnect(host) {
+function showConnect(host, pane = null) {
   selectedHost = host;
+  reconnectPane = pane;
   sshTitle.textContent = `连接到 ${host}`;
   sshAddForm.hidden = true;
   sshConnectForm.hidden = false;
@@ -171,6 +175,7 @@ function closeModal() {
   sshOverlay.hidden = true;
   sshPassword.value = "";
   selectedHost = "";
+  reconnectPane = null;
   busy = false;
 }
 
@@ -282,10 +287,19 @@ async function connect(event) {
   event.preventDefault();
   if (!selectedHost) return;
   const host = selectedHost;
+  const pane = reconnectPane;
   const password = sshAuthKey.checked ? "" : sshPassword.value;
   if (!(await testConnection())) return;
   closeModal();
-  newRemoteTab(host, password);
+  if (pane && pane.el && pane.el.isConnected) {
+    pane.sessionId = "";
+    pane.offset = 0;
+    pane.remotePassword = password;
+    pane.retryable = true;
+    connectPane(pane);
+  } else {
+    newRemoteTab(host, password);
+  }
 }
 
 sshHostsBtn.addEventListener("click", () => {
@@ -324,7 +338,10 @@ document.addEventListener("keydown", (event) => {
 // “+ 分屏”打开侧栏；失效会话的状态点击直接打开该主机的密码弹窗。
 window.addEventListener("myttty:ssh-open", openSidebar);
 window.addEventListener("myttty:ssh-connect", (event) => {
-  const host = typeof event.detail === "string" ? event.detail : "";
-  if (host) showConnect(host);
-  else openSidebar();
+  const pane = event.detail;
+  if (pane && typeof pane.remoteTarget === "string" && pane.remoteTarget) {
+    showConnect(pane.remoteTarget, pane);
+  } else {
+    openSidebar();
+  }
 });

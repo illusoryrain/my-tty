@@ -106,7 +106,45 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
     "expired pane opens the host password popup"
   );
   assert(await page.locator("#remote").isHidden(), "sidebar must stay closed for the password popup");
-  await page.click("#ssh-cancel");
+
+  // 重连必须复用原来的分屏，不能新开一个 tab。把测试接口 stub 成成功，
+  // 这样不用真的连上一台 SSH 服务器也能走到重连分支。
+  await page.evaluate(() => {
+    const realFetch = window.fetch;
+    window.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("/api/ssh/test")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return realFetch(input, init);
+    };
+    const pane = window.__myttyDebug.panes.find((item) => item.remoteTarget === "127.0.0.1");
+    pane.el.dataset.reused = "1";
+  });
+  await page.fill("#ssh-password", "wrong");
+  await page.click("#ssh-connect");
+  await page.waitForSelector("#ssh-overlay", { state: "hidden" });
+  await page.waitForFunction(
+    () => {
+      const pane = window.__myttyDebug.panes.find((item) => item.remoteTarget === "127.0.0.1");
+      return pane && !pane.status.textContent.includes("远程会话已失效");
+    },
+    null,
+    { timeout: 15000 }
+  );
+  assert((await page.locator(".tab-label").count()) === 1, "reconnect must not open a new tab");
+  assert(
+    await page.evaluate(() => {
+      const panes = window.__myttyDebug.panes.filter((item) => item.remoteTarget === "127.0.0.1");
+      return panes.length === 1 && panes[0].el.dataset.reused === "1";
+    }),
+    "reconnect must reuse the original pane"
+  );
 
   await page.click("#ssh-hosts");
   await page.waitForSelector("#remote:not([hidden])");

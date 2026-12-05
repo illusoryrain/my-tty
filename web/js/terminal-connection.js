@@ -9,7 +9,7 @@ import { activeTab, tabs } from "./tab-bar.js";
 import { activePane, markAuthStopped, saveSessions, setPaneStatus, updateSummary } from "./terminal-pane.js";
 
 function requestRemotePassword(pane) {
-  window.dispatchEvent(new CustomEvent("myttty:ssh-connect", { detail: pane.remoteTarget }));
+  window.dispatchEvent(new CustomEvent("myttty:ssh-connect", { detail: pane }));
 }
 
 // WebSocket 连接、输出队列、心跳与重连。
