@@ -15,11 +15,15 @@ const ROOT_NAME = path.basename(ROOT);
   await login(page);
 
   const before = await page.evaluate(() => getComputedStyle(document.querySelector(".xterm-rows")).fontSize);
-  await page.click("#font-inc");
+  await page.click("#font-size");
+  assert(!(await page.locator("#font-popover").isHidden()), "font popover opens");
+  await page.keyboard.press("ArrowRight");
   await page.waitForTimeout(400);
   const after = await page.evaluate(() => getComputedStyle(document.querySelector(".xterm-rows")).fontSize);
   assert(before === "14px" && after === "15px", `font size ${before} -> ${after}`);
-  await page.click("#font-dec");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Escape");
+  assert(await page.locator("#font-popover").isHidden(), "font popover closes on Escape");
 
   // 顶栏 ^C：不依赖键盘 Ctrl（RDP 等环境）
   await page.locator(".pane-term").click();

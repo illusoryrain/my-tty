@@ -488,6 +488,45 @@ button:focus-visible {
   display: none;
 }
 
+#font-popover {
+  position: fixed;
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--card);
+  border: 1px solid var(--card-line);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px var(--shadow);
+}
+
+#font-popover[hidden] {
+  display: none;
+}
+
+#font-popover .font-edge {
+  color: var(--dim);
+  font-size: 11px;
+  user-select: none;
+}
+
+#font-slider {
+  width: 110px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+#font-value {
+  min-width: 20px;
+  color: var(--fg);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 #tab-menu .menu-tab {
   display: flex;
   align-items: center;

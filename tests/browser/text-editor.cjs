@@ -108,8 +108,9 @@ const ROOT = path.join(process.env.ROOT, "editor-test"); const ROOT_NAME = "edit
   const ctx2 = await browser.newContext({ viewport: { width: 1200, height: 800 } });
   const p2 = await ctx2.newPage();
   await login(p2);
-  await p2.click("#font-inc");
-  await p2.click("#font-inc");
+  await p2.click("#font-size");
+  await p2.keyboard.press("ArrowRight");
+  await p2.keyboard.press("ArrowRight");
   await p2.click("#add-pane");
   await p2.waitForTimeout(600);
   const box = await p2.locator(".splitter.v").boundingBox();

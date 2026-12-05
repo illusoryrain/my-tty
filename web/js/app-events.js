@@ -1,4 +1,4 @@
-import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, findBar, findInput, fontDecBtn, fontIncBtn, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
+import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, findBar, findInput, fontPopover, fontSizeBtn, fontSlider, fontValue, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
 import { newDir, newFile } from "./file-actions.js";
 import { cwdSyncEnabled, filesWidth, refreshFiles, renderWindow, resetTreeViewport, scrollTreeToSelected, setCwdSync, setFilesWidth, startFilesResize, treeExpanded } from "./file-browser.js";
 import { uploadFiles, uploader } from "./file-transfer.js";
@@ -18,8 +18,68 @@ window.addEventListener("resize", () => {
     if (!filesEl.hidden) renderWindow(true);
     setFilesWidth(filesWidth);
     layoutTabs();
+    positionFontPopover();
   });
 });
+
+function positionFontPopover() {
+  if (fontPopover.hidden) return;
+  const r = fontSizeBtn.getBoundingClientRect();
+  const width = fontPopover.offsetWidth;
+  const height = fontPopover.offsetHeight;
+  // PC 侧栏是竖排，浮层放在按钮右侧；窄屏顶栏是横排，放在按钮下方。
+  const vertical = getComputedStyle(fontSizeBtn.parentElement).flexDirection === "column";
+  let left = vertical ? r.right + 6 : r.right - width;
+  let top = vertical ? r.top : r.bottom + 4;
+  left = Math.min(Math.max(4, left), window.innerWidth - width - 4);
+  top = Math.min(Math.max(4, top), window.innerHeight - height - 4);
+  fontPopover.style.left = `${Math.round(left)}px`;
+  fontPopover.style.top = `${Math.round(top)}px`;
+}
+
+function syncFontPopover() {
+  fontSlider.value = String(fontsize);
+  fontValue.textContent = String(fontsize);
+}
+
+function openFontPopover() {
+  fontPopover.hidden = false;
+  fontSizeBtn.setAttribute("aria-expanded", "true");
+  syncFontPopover();
+  positionFontPopover();
+  fontSlider.focus();
+}
+
+function closeFontPopover() {
+  fontPopover.hidden = true;
+  fontSizeBtn.setAttribute("aria-expanded", "false");
+}
+
+function applyFontSize(next) {
+  setFontSize(next);
+  if (!fontPopover.hidden) syncFontPopover();
+}
+
+fontSizeBtn.addEventListener("click", () => {
+  if (fontPopover.hidden) openFontPopover();
+  else closeFontPopover();
+});
+fontSlider.addEventListener("input", () => applyFontSize(Number(fontSlider.value)));
+document.addEventListener("click", (ev) => {
+  if (fontPopover.hidden) return;
+  if (fontSizeBtn.contains(ev.target) || fontPopover.contains(ev.target)) return;
+  closeFontPopover();
+});
+document.addEventListener(
+  "keydown",
+  (ev) => {
+    if (ev.key !== "Escape" || fontPopover.hidden) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeFontPopover();
+  },
+  true
+);
 
 addPaneBtn.addEventListener("click", () => {
   if (!activeTab || activeTab.kind !== "terminal") return;
@@ -66,8 +126,6 @@ document.getElementById("find-next").addEventListener("click", () => runFind(fal
 document.getElementById("find-close").addEventListener("click", closeFind);
 
 interruptBtn.addEventListener("click", () => sendKey("ctrlc"));
-fontDecBtn.addEventListener("click", () => setFontSize(fontsize - 1));
-fontIncBtn.addEventListener("click", () => setFontSize(fontsize + 1));
 
 keysBar.addEventListener("click", (ev) => {
   const btn = ev.target.closest("button[data-key]");
@@ -79,12 +137,12 @@ window.addEventListener("keydown", (ev) => {
   const mod = ev.ctrlKey || ev.metaKey;
   if (mod && ev.shiftKey && (ev.key === "+" || ev.key === "=" || ev.code === "Equal")) {
     ev.preventDefault();
-    setFontSize(fontsize + 1);
+    applyFontSize(fontsize + 1);
     return;
   }
   if (mod && ev.shiftKey && (ev.key === "-" || ev.key === "_" || ev.code === "Minus")) {
     ev.preventDefault();
-    setFontSize(fontsize - 1);
+    applyFontSize(fontsize - 1);
     return;
   }
   if (ev.key === "F3") {
