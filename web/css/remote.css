@@ -27,56 +27,6 @@
   flex: 1 1 auto;
 }
 
-#remote-add-form,
-#remote-password {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
-}
-
-#remote-add-form[hidden],
-#remote-password[hidden] {
-  display: none;
-}
-
-#remote-command,
-#remote-password-input {
-  width: 100%;
-  padding: 7px 8px;
-  border: 1px solid var(--field-line);
-  border-radius: 6px;
-  background: var(--field);
-  color: var(--fg);
-  font: inherit;
-  font-size: 13px;
-  outline: none;
-}
-
-#remote-command:focus,
-#remote-password-input:focus {
-  border-color: var(--accent);
-}
-
-.remote-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.remote-actions button {
-  min-width: 56px;
-  padding: 5px 10px;
-}
-
-#remote-password-title {
-  margin: 0;
-  color: var(--fg);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
 #remote-list {
   display: flex;
   flex: 1 1 auto;
@@ -117,18 +67,12 @@
   display: none;
 }
 
-#remote-error,
-#remote-add-error,
-#remote-password-error {
+#remote-error {
   min-height: 16px;
   margin: 0 8px;
   color: var(--err);
   font-size: 12px;
-}
-
-#remote-add-error,
-#remote-password-error {
-  margin: 0;
+  line-height: 1.4;
 }
 
 @media (max-width: 720px) {

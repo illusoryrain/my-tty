@@ -296,8 +296,8 @@ Copy/paste follows terminal semantics:
 The **Remote hosts** button opens the host list in the left sidebar. Its only
 source is the service user's `~/.ssh/config`, and it does not open on login.
 
-- **Add host** accepts a command such as `ssh root@10.0.0.12 -p 2222` and appends
-  it to `~/.ssh/config`:
+- The `+` button opens an **Add connection** popup with host, user and port.
+  Saving appends to `~/.ssh/config`:
 
   ```text
   # Added by my-tty
@@ -309,13 +309,20 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
 
   A duplicate Host name is an error and nothing is written. If the file is
   missing it is created; existing contents are never rewritten.
-- Clicking a host opens a password field. The password is used only for that
-  connection; it is not saved and never appears in a URL or log. Leave it blank
-  to use keys/agent and let the terminal prompt when needed.
+- Clicking a host opens a **Connect** popup. Password mode is the default;
+  **Test connection** and **Connect** stay disabled until a password is entered.
+  Key/agent auth is an explicit option.
+- **Test connection** actually runs `ssh ... true` and shows password, port or
+  host-key errors in the popup. **Connect** runs the same test first and only
+  opens a terminal when it succeeds; failures stay in the popup and never create
+  a tab.
+- The password is used only for that test and connection; it is not saved and
+  never appears in a URL or log.
 - The command is:
 
   ```sh
-  /usr/bin/ssh -F ~/.ssh/config [-p port] [-o PreferredAuthentications=password,keyboard-interactive] -t -- [user@]host
+  /usr/bin/ssh -F ~/.ssh/config -o UserKnownHostsFile=~/.ssh/known_hosts \
+      [-o PreferredAuthentications=password,keyboard-interactive] -t -- host
   ```
 
 - Remote sessions live in a server-side PTY like local ones. Refresh or reconnect

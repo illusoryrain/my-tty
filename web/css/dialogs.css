@@ -81,6 +81,129 @@
 }
 
 
+#ssh-overlay {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--overlay);
+  backdrop-filter: blur(2px);
+  z-index: 26;
+}
+
+#ssh-overlay[hidden] {
+  display: none;
+}
+
+.ssh-card {
+  display: flex;
+  flex-direction: column;
+  width: min(420px, calc(100vw - 32px));
+  max-height: min(680px, calc(100vh - 48px));
+  padding: 16px;
+  overflow-y: auto;
+  background: var(--card);
+  border: 1px solid var(--card-line);
+  border-radius: 10px;
+  box-shadow: 0 18px 60px var(--shadow);
+}
+
+.ssh-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ssh-head h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+#ssh-add-form,
+#ssh-connect-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+#ssh-add-form[hidden],
+#ssh-connect-form[hidden],
+#ssh-password-row[hidden] {
+  display: none;
+}
+
+.ssh-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--dim);
+  font-size: 11px;
+}
+
+.ssh-field input,
+.ssh-field select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--field-line);
+  border-radius: 7px;
+  background: var(--field);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.ssh-field input:focus,
+.ssh-field select:focus {
+  border-color: var(--accent);
+}
+
+.ssh-connect-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ssh-error {
+  min-height: 16px;
+  margin: 0;
+  color: var(--err);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
+.ssh-status {
+  min-height: 16px;
+  margin: 0;
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.ssh-status.ok {
+  color: var(--ok);
+}
+
+.ssh-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ssh-actions button {
+  min-width: 72px;
+  padding: 7px 12px;
+}
+
+#ssh-connect {
+  background: var(--strong-btn);
+  border-color: var(--strong-btn-line);
+}
+
 #login-overlay {
   position: fixed;
   inset: 0;

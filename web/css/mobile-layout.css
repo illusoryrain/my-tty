@@ -88,8 +88,10 @@
   #prompt-input,
   #login-password,
   #find-input,
-  #remote-command,
-  #remote-password-input,
+  #ssh-add-host,
+  #ssh-add-user,
+  #ssh-add-port,
+  #ssh-password,
   .editor-text,
   .editor-gutter {
     /* iOS 在字体小于 16px 时会自动放大页面。 */

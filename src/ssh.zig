@@ -140,6 +140,14 @@ pub fn configPath(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ) 
     return std.fmt.allocPrint(gpa, "{s}/.ssh/config", .{home});
 }
 
+/// 配置文件和 known_hosts 必须来自同一个 home，否则列出的主机和实际连接
+/// 会看到不同的 HostKey。
+pub fn knownHostsPath(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ) ![]u8 {
+    const home = try pty.resolveHome(io, gpa, environ);
+    defer gpa.free(home);
+    return std.fmt.allocPrint(gpa, "{s}/.ssh/known_hosts", .{home});
+}
+
 /// 读取当前进程用户 ~/.ssh/config 的 Host 名字。文件不存在时返回空列表。
 pub fn listHosts(
     io: Io,

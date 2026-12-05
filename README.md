@@ -248,7 +248,7 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 顶栏的“远程主机”在左侧打开主机列表，内容只有一处来源：服务端用户的
 `~/.ssh/config` 里的 `Host`。登录时不会自动打开。
 
-- “添加新主机”接受一条命令，例如 `ssh root@10.0.0.12 -p 2222`。保存后自动追加到
+- 侧栏的 `+` 打开“添加连接”弹窗，填主机、用户、端口。保存后自动追加到
   `~/.ssh/config`：
 
   ```text
@@ -260,12 +260,17 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
   ```
 
   同名 Host 已存在时直接报错，不重复写入；文件不存在时新建，已有内容不改动。
-- 点击主机后可以输入密码。密码只用于本次连接，不保存，也不进入 URL 或日志。
-  留空就使用密钥/agent，需要时由终端提示。
+- 点击侧栏里的主机打开“连接”弹窗。默认是密码模式，密码为空时“测试连接”和
+  “连接”都不能点；也可以显式选择“密钥 / agent”。
+- “测试连接”会实际执行一次 `ssh ... true`，把密码、端口、主机密钥的问题在
+  弹窗里显示出来。“连接”会先做同样的测试，只有成功才打开终端；失败时留在
+  弹窗里，不会新建标签页。
+- 密码只用于本次测试和连接，不保存，也不进入 URL 或日志。
 - 实际执行：
 
   ```sh
-  /usr/bin/ssh -F ~/.ssh/config [-p 端口] [-o PreferredAuthentications=password,keyboard-interactive] -t -- [user@]host
+  /usr/bin/ssh -F ~/.ssh/config -o UserKnownHostsFile=~/.ssh/known_hosts \
+      [-o PreferredAuthentications=password,keyboard-interactive] -t -- host
   ```
 
 - 远程会话和本地一样由服务端 PTY 持有；刷新或断线会接回同一个 ssh 进程。

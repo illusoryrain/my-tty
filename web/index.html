@@ -53,23 +53,6 @@
               <button id="remote-refresh" class="icon" type="button" title="刷新" aria-label="刷新"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.55-3.63"/><path d="M13 2.5V6h-3.5"/></svg></button>
               <button id="remote-add" class="icon" type="button" title="添加主机" aria-label="添加主机"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>
             </div>
-            <div id="remote-add-form" hidden>
-              <input id="remote-command" type="text" placeholder="ssh user@host -p 22" autocomplete="off" spellcheck="false" />
-              <p id="remote-add-error" class="ssh-error"></p>
-              <div class="remote-actions">
-                <button id="remote-add-cancel" type="button">取消</button>
-                <button id="remote-add-save" type="button">保存</button>
-              </div>
-            </div>
-            <div id="remote-password" hidden>
-              <p id="remote-password-title"></p>
-              <input id="remote-password-input" type="password" placeholder="密码（可留空）" autocomplete="off" />
-              <p id="remote-password-error" class="ssh-error"></p>
-              <div class="remote-actions">
-                <button id="remote-password-back" type="button">返回</button>
-                <button id="remote-password-connect" type="button">连接</button>
-              </div>
-            </div>
             <div id="remote-list"></div>
             <p id="remote-empty" hidden>没有可用的 SSH 主机。</p>
             <p id="remote-error" class="ssh-error"></p>
@@ -112,6 +95,52 @@
           <button type="button" data-key="ctrld">^D</button>
           <button type="button" data-key="ctrll">^L</button>
         </div>
+      </div>
+    </div>
+
+    <div id="ssh-overlay" hidden>
+      <div class="ssh-card" role="dialog" aria-modal="true" aria-labelledby="ssh-title">
+        <div class="ssh-head">
+          <h1 id="ssh-title">添加连接</h1>
+          <button id="ssh-close" class="icon" type="button" title="关闭" aria-label="关闭"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg></button>
+        </div>
+
+        <form id="ssh-add-form" autocomplete="off">
+          <label class="ssh-field">主机
+            <input id="ssh-add-host" type="text" placeholder="10.0.0.12 或 example.com" required />
+          </label>
+          <label class="ssh-field">用户
+            <input id="ssh-add-user" type="text" placeholder="可选，例如 root" />
+          </label>
+          <label class="ssh-field">端口
+            <input id="ssh-add-port" type="number" min="1" max="65535" value="22" required />
+          </label>
+          <p id="ssh-add-error" class="ssh-error"></p>
+          <div class="ssh-actions">
+            <button id="ssh-add-cancel" type="button">取消</button>
+            <button id="ssh-add-save" type="submit">保存</button>
+          </div>
+        </form>
+
+        <form id="ssh-connect-form" hidden autocomplete="off">
+          <p id="ssh-connect-title" class="ssh-connect-title"></p>
+          <label class="ssh-field">认证
+            <select id="ssh-auth-mode">
+              <option value="password">密码</option>
+              <option value="key">密钥 / agent</option>
+            </select>
+          </label>
+          <label class="ssh-field" id="ssh-password-row">密码
+            <input id="ssh-password" type="password" autocomplete="off" />
+          </label>
+          <p id="ssh-connect-error" class="ssh-error"></p>
+          <p id="ssh-connect-status" class="ssh-status"></p>
+          <div class="ssh-actions">
+            <button id="ssh-connect-cancel" type="button">取消</button>
+            <button id="ssh-test" type="button">测试连接</button>
+            <button id="ssh-connect" type="submit">连接</button>
+          </div>
+        </form>
       </div>
     </div>
 

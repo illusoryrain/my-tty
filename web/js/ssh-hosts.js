@@ -2,62 +2,39 @@ import {
   filesEl,
   filesResizeEl,
   remoteAdd,
-  remoteAddCancel,
-  remoteAddError,
-  remoteAddForm,
-  remoteAddSave,
-  remoteCommand,
   remoteEl,
   remoteEmpty,
   remoteError,
   remoteList,
-  remotePassword,
-  remotePasswordBack,
-  remotePasswordConnect,
-  remotePasswordError,
-  remotePasswordInput,
-  remotePasswordTitle,
   remoteRefresh,
+  sshAddCancel,
+  sshAddError,
+  sshAddForm,
+  sshAddHost,
+  sshAddPort,
+  sshAddSave,
+  sshAddUser,
+  sshAuthMode,
+  sshClose,
+  sshConnect,
+  sshConnectCancel,
+  sshConnectError,
+  sshConnectForm,
+  sshConnectStatus,
+  sshConnectTitle,
   sshHostsBtn,
+  sshOverlay,
+  sshPassword,
+  sshPasswordRow,
+  sshTest,
+  sshTitle,
 } from "./app-state.js";
 import { fetchJsonWithTimeout } from "./http-client.js";
 import { newRemoteTab } from "./tab-bar.js";
 
 let hosts = [];
 let selectedHost = "";
-
-function showList() {
-  selectedHost = "";
-  remotePassword.hidden = true;
-  remoteList.hidden = false;
-  remoteEmpty.hidden = hosts.length > 0;
-  remotePasswordInput.value = "";
-  remotePasswordError.textContent = "";
-}
-
-function showPassword(host) {
-  selectedHost = host;
-  remotePasswordTitle.textContent = `连接到 ${host}`;
-  remotePassword.hidden = false;
-  remoteList.hidden = true;
-  remoteEmpty.hidden = true;
-  remotePasswordInput.value = "";
-  remotePasswordError.textContent = "";
-  remotePasswordInput.focus();
-}
-
-function showAdd() {
-  selectedHost = "";
-  remoteAddForm.hidden = false;
-  remoteAddError.textContent = "";
-  remoteCommand.value = "";
-  remoteCommand.focus();
-}
-
-function hideAdd() {
-  remoteAddForm.hidden = true;
-  remoteAddError.textContent = "";
-}
+let busy = false;
 
 function renderHosts() {
   remoteList.replaceChildren();
@@ -66,7 +43,7 @@ function renderHosts() {
     button.type = "button";
     button.className = "remote-host";
     button.textContent = host;
-    button.addEventListener("click", () => showPassword(host));
+    button.addEventListener("click", () => showConnect(host));
     remoteList.append(button);
   }
   remoteEmpty.hidden = hosts.length > 0;
@@ -90,8 +67,6 @@ async function loadHosts() {
     }
     hosts = data.filter((host) => typeof host === "string" && host.length > 0);
     renderHosts();
-    if (!remotePassword.hidden) showPassword(selectedHost);
-    else showList();
   } catch (_) {
     remoteError.textContent = "读取 ~/.ssh/config 失败，请检查网络。";
   }
@@ -101,8 +76,6 @@ function openSidebar() {
   remoteEl.hidden = false;
   filesEl.hidden = true;
   filesResizeEl.hidden = true;
-  hideAdd();
-  showList();
   loadHosts();
 }
 
@@ -110,16 +83,72 @@ function closeSidebar() {
   remoteEl.hidden = true;
 }
 
-async function saveHost() {
-  const command = remoteCommand.value.trim();
-  if (!command) {
-    remoteAddError.textContent = "请输入 SSH 命令。";
-    remoteCommand.focus();
+function updateConnectButtons() {
+  const keyAuth = sshAuthMode.value === "key";
+  const ready = keyAuth || sshPassword.value.length > 0;
+  sshTest.disabled = busy || !ready;
+  sshConnect.disabled = busy || !ready;
+}
+
+function updatePasswordMode() {
+  const keyAuth = sshAuthMode.value === "key";
+  sshPasswordRow.hidden = keyAuth;
+  if (keyAuth) sshPassword.value = "";
+  updateConnectButtons();
+}
+
+function showAdd() {
+  selectedHost = "";
+  sshTitle.textContent = "添加连接";
+  sshAddForm.hidden = false;
+  sshConnectForm.hidden = true;
+  sshOverlay.hidden = false;
+  sshAddHost.value = "";
+  sshAddUser.value = "";
+  sshAddPort.value = "22";
+  sshAddError.textContent = "";
+  sshAddHost.focus();
+}
+
+function showConnect(host) {
+  selectedHost = host;
+  sshTitle.textContent = "连接";
+  sshAddForm.hidden = true;
+  sshConnectForm.hidden = false;
+  sshOverlay.hidden = false;
+  sshConnectTitle.textContent = host;
+  sshAuthMode.value = "password";
+  sshPassword.value = "";
+  sshConnectError.textContent = "";
+  sshConnectStatus.textContent = "";
+  sshConnectStatus.className = "ssh-status";
+  updatePasswordMode();
+  sshPassword.focus();
+}
+
+function closeModal() {
+  sshOverlay.hidden = true;
+  sshPassword.value = "";
+  selectedHost = "";
+  busy = false;
+}
+
+async function saveAdd(event) {
+  event.preventDefault();
+  const host = sshAddHost.value.trim();
+  const user = sshAddUser.value.trim();
+  const port = sshAddPort.value.trim() || "22";
+  if (!host) {
+    sshAddError.textContent = "请输入主机。";
+    sshAddHost.focus();
     return;
   }
 
-  remoteAddSave.disabled = true;
-  remoteAddError.textContent = "";
+  let command = `ssh ${user ? `${user}@` : ""}${host}`;
+  if (port !== "22") command += ` -p ${port}`;
+
+  sshAddSave.disabled = true;
+  sshAddError.textContent = "";
   try {
     const { res } = await fetchJsonWithTimeout(
       "/api/ssh/hosts",
@@ -131,35 +160,90 @@ async function saveHost() {
       15000
     );
     if (res.status === 401) {
-      remoteAddError.textContent = "登录已失效，请刷新页面后重试。";
+      sshAddError.textContent = "登录已失效，请刷新页面后重试。";
       return;
     }
     if (res.status === 400) {
-      remoteAddError.textContent = "命令格式应为 ssh user@host -p 22。";
+      sshAddError.textContent = "主机、用户或端口不合法。";
       return;
     }
     if (res.status === 409) {
-      remoteAddError.textContent = "该主机已存在。";
+      sshAddError.textContent = "该主机已存在。";
       return;
     }
     if (!res.ok) {
-      remoteAddError.textContent = "写入 ~/.ssh/config 失败。";
+      sshAddError.textContent = "写入 ~/.ssh/config 失败。";
       return;
     }
-    hideAdd();
+    closeModal();
     await loadHosts();
   } catch (_) {
-    remoteAddError.textContent = "保存失败，请检查网络。";
+    sshAddError.textContent = "保存失败，请检查网络。";
   } finally {
-    remoteAddSave.disabled = false;
+    sshAddSave.disabled = false;
   }
 }
 
-function connect() {
+async function testConnection() {
+  if (busy || !selectedHost) return false;
+  const keyAuth = sshAuthMode.value === "key";
+  const password = keyAuth ? "" : sshPassword.value;
+  if (!keyAuth && password.length === 0) {
+    sshConnectError.textContent = "请输入密码。";
+    return false;
+  }
+
+  busy = true;
+  updateConnectButtons();
+  sshConnectError.textContent = "";
+  sshConnectStatus.textContent = "正在测试连接…";
+  sshConnectStatus.className = "ssh-status";
+  try {
+    const { res, data } = await fetchJsonWithTimeout(
+      "/api/ssh/test",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host: selectedHost, password }),
+      },
+      20000
+    );
+    if (res.status === 401) {
+      sshConnectError.textContent = "登录已失效，请刷新页面后重试。";
+      sshConnectStatus.textContent = "";
+      return false;
+    }
+    if (!res.ok) {
+      sshConnectError.textContent = `测试失败（HTTP ${res.status}）。`;
+      sshConnectStatus.textContent = "";
+      return false;
+    }
+    if (data && data.ok === true) {
+      sshConnectStatus.textContent = "连接成功";
+      sshConnectStatus.className = "ssh-status ok";
+      return true;
+    }
+    sshConnectError.textContent =
+      data && typeof data.error === "string" ? data.error : "连接失败。";
+    sshConnectStatus.textContent = "";
+    return false;
+  } catch (_) {
+    sshConnectError.textContent = "测试失败，请检查网络。";
+    sshConnectStatus.textContent = "";
+    return false;
+  } finally {
+    busy = false;
+    updateConnectButtons();
+  }
+}
+
+async function connect(event) {
+  event.preventDefault();
   if (!selectedHost) return;
   const host = selectedHost;
-  const password = remotePasswordInput.value;
-  closeSidebar();
+  const password = sshAuthMode.value === "key" ? "" : sshPassword.value;
+  if (!(await testConnection())) return;
+  closeModal();
   newRemoteTab(host, password);
 }
 
@@ -169,31 +253,29 @@ sshHostsBtn.addEventListener("click", () => {
 });
 remoteRefresh.addEventListener("click", loadHosts);
 remoteAdd.addEventListener("click", showAdd);
-remoteAddCancel.addEventListener("click", hideAdd);
-remoteAddSave.addEventListener("click", saveHost);
-remotePasswordBack.addEventListener("click", showList);
-remotePasswordConnect.addEventListener("click", connect);
-
-remoteCommand.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    saveHost();
-  }
-});
-remotePasswordInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    connect();
-  }
+sshClose.addEventListener("click", closeModal);
+sshAddCancel.addEventListener("click", closeModal);
+sshConnectCancel.addEventListener("click", closeModal);
+sshAddForm.addEventListener("submit", saveAdd);
+sshConnectForm.addEventListener("submit", connect);
+sshTest.addEventListener("click", testConnection);
+sshAuthMode.addEventListener("change", updatePasswordMode);
+sshPassword.addEventListener("input", updateConnectButtons);
+sshOverlay.addEventListener("click", (event) => {
+  if (event.target === sshOverlay) closeModal();
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || remoteEl.hidden) return;
-  event.preventDefault();
-  event.stopPropagation();
-  if (!remoteAddForm.hidden) hideAdd();
-  else if (!remotePassword.hidden) showList();
-  else closeSidebar();
+  if (event.key !== "Escape") return;
+  if (!sshOverlay.hidden) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeModal();
+  } else if (!remoteEl.hidden) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeSidebar();
+  }
 });
 
 // “+ 分屏”和失效会话的状态点击会显式打开侧栏；登录时不自动打开。

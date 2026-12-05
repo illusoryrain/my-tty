@@ -88,6 +88,11 @@ pub fn handle(
             defer conn.connClearDeadline(io, fd);
             return ssh_routes.handleHosts(io, gpa, cfg, request);
         }
+        if (std.mem.eql(u8, path, "/api/ssh/test")) {
+            conn.connSetDeadline(io, fd, 20);
+            defer conn.connClearDeadline(io, fd);
+            return ssh_routes.handleTest(io, gpa, cfg, request);
+        }
         if (std.mem.startsWith(u8, path, "/api/fs/")) {
             // 所有已认证 API 都有总上限；下载/归档没有 body 长度，没有它慢客户端
             // 可以永久占住连接槽。上传/写入再按体积收紧。
@@ -121,6 +126,7 @@ pub fn handle(
 pub fn acceptsRequestBody(path: []const u8, method: http.Method) bool {
     if (std.mem.eql(u8, path, "/api/auth/login")) return method == .POST;
     if (std.mem.eql(u8, path, "/api/ssh/hosts")) return method == .POST;
+    if (std.mem.eql(u8, path, "/api/ssh/test")) return method == .POST;
     if (std.mem.eql(u8, path, "/api/fs/write")) return method == .PUT;
     if (std.mem.eql(u8, path, "/api/fs/upload")) return method == .PUT;
     return false;

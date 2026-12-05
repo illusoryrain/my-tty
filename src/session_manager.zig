@@ -563,6 +563,10 @@ pub const Manager = struct {
         defer if (target_owned) |target| self.gpa.free(target);
         var config_owned: ?[]u8 = null;
         defer if (config_owned) |path| self.gpa.free(path);
+        var known_owned: ?[]u8 = null;
+        defer if (known_owned) |path| self.gpa.free(path);
+        var known_opt: ?[]u8 = null;
+        defer if (known_opt) |value| self.gpa.free(value);
         var port_text: ?[]u8 = null;
         defer if (port_text) |text| self.gpa.free(text);
         var askpass: ?[]u8 = null;
@@ -589,6 +593,16 @@ pub const Manager = struct {
             ssh_argv[ssh_argc] = "-F";
             ssh_argc += 1;
             ssh_argv[ssh_argc] = config_owned.?;
+            ssh_argc += 1;
+            known_owned = try ssh.knownHostsPath(self.io, self.gpa, self.cfg.environ);
+            known_opt = try std.fmt.allocPrint(
+                self.gpa,
+                "UserKnownHostsFile={s}",
+                .{known_owned.?},
+            );
+            ssh_argv[ssh_argc] = "-o";
+            ssh_argc += 1;
+            ssh_argv[ssh_argc] = known_opt.?;
             ssh_argc += 1;
             if (params.port != 22) {
                 port_text = try std.fmt.allocPrint(self.gpa, "{d}", .{params.port});
