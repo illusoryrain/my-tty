@@ -113,6 +113,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin-bottom: 12px;
 }
 
 .ssh-head h1 {
@@ -125,8 +126,7 @@
 #ssh-connect-form {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 12px;
+  gap: 12px;
 }
 
 #ssh-add-form[hidden],
@@ -138,7 +138,7 @@
 .ssh-field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   color: var(--dim);
   font-size: 11px;
 }
@@ -169,7 +169,6 @@
 }
 
 .ssh-error {
-  min-height: 16px;
   margin: 0;
   color: var(--err);
   font-size: 12px;
@@ -178,10 +177,14 @@
 }
 
 .ssh-status {
-  min-height: 16px;
   margin: 0;
   color: var(--dim);
   font-size: 12px;
+}
+
+.ssh-error:empty,
+.ssh-status:empty {
+  display: none;
 }
 
 .ssh-status.ok {
