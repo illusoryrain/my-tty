@@ -281,9 +281,7 @@ Copy/paste follows terminal semantics:
   shell. Copying clears the selection, so the next `Ctrl+C` interrupts.
 - `Ctrl+V`, `Shift+Insert`: paste via the browser's native paste
   event (xterm handles bracketed paste); no clipboard read permission needed.
-- `Ctrl+Insert`, `Ctrl+Shift+C`: always copy; the latter also calls
-  `preventDefault` so Chrome/Edge DevTools' "inspect element" shortcut does not
-  steal it (DevTools still opens from the menu).
+- `Ctrl+Insert`: always copies.
 - Only Ctrl is bound; on macOS, `Cmd+C`/`Cmd+V` go through xterm's native
   copy/paste events and the frontend no longer checks `metaKey`.
 - The `^C` button on the desktop icon rail sends `0x03` to the active pane, for

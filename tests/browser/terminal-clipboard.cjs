@@ -1,5 +1,5 @@
 // 终端复制/粘贴：Ctrl+C 有选区复制、无选区中断；Ctrl+V / Shift+Insert 粘贴；
-// Ctrl+Shift+C 复制且挡掉浏览器 DevTools 快捷键；Ctrl+Shift+V 不再粘贴。
+// Ctrl+Shift+C / Ctrl+Shift+V 已移除，不再复制或粘贴。
 const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -50,15 +50,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert(copied.includes("COPY_TOKEN_123"), "Ctrl+C copied selection: " + JSON.stringify(copied.slice(0, 100)));
   assert((await page.evaluate(() => document.querySelectorAll(".xterm-selection div").length)) === 0, "copy clears selection");
 
-  // Ctrl+Shift+C 也复制，并且 preventDefault（不会落到浏览器的 DevTools 快捷键）
+  // Ctrl+Shift+C 已移除，不再复制，也不落到浏览器的 DevTools 快捷键。
   await selectAllWithMouse();
   await writeClipboard("SENTINEL_2");
   await page.keyboard.press("Control+Shift+C");
   await page.waitForTimeout(300);
-  const copied2 = await readClipboard();
-  assert(copied2 !== "SENTINEL_2" && copied2.includes("COPY_TOKEN_123"), "Ctrl+Shift+C copies");
+  assert((await readClipboard()) === "SENTINEL_2", "Ctrl+Shift+C no longer copies");
   const prevented = await page.evaluate(() => window.__keys);
-  assert(prevented.length > 0 && prevented.every((k) => k.prevented), "Ctrl+Shift+C preventDefault: " + JSON.stringify(prevented));
+  assert(prevented.length > 0 && prevented.every((k) => k.prevented), "Ctrl+Shift+C is consumed: " + JSON.stringify(prevented));
   await page.evaluate(() => { window.__keys = []; });
 
   // 无选区时 Ctrl+C = ^C

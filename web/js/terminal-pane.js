@@ -548,7 +548,8 @@ function isPrintableKeyEvent(event) {
 
 // 复制/粘贴只处理 Ctrl（Linux/Windows）：
 //   Ctrl+C  有选区 → 复制；没有选区 → 原样交给 shell（SIGINT）
-//   Ctrl+Insert / Ctrl+Shift+C → 复制（后者挡掉 Chrome 的 DevTools 快捷键）
+//   Ctrl+Insert → 复制
+//   Ctrl+Shift+C → 挡掉，不再作为复制快捷键。
 //   Ctrl+V / Shift+Insert → 不拦，交给浏览器原生 paste 事件，
 //   xterm 自己处理 bracketed paste，也不需要 clipboard-read 权限。
 //   Ctrl+Shift+V → 挡掉，不再作为粘贴快捷键。
@@ -571,15 +572,17 @@ function handleTermKey(event, pane) {
   const isC = event.code === "KeyC" || key === "c" || event.keyCode === 67;
   const isInsert = event.code === "Insert" || key === "insert" || event.keyCode === 45;
 
-  // Ctrl+C / Ctrl+Insert / Ctrl+Shift+C 共用一个复制入口。
-  // Ctrl+C 无选区时交回 xterm，正常发送 SIGINT。
-  if (event.ctrlKey && !event.altKey && (isC || isInsert)) {
-    const explicit = isInsert || event.shiftKey;
+  // Ctrl+C 有选区复制，无选区交回 xterm 发送 SIGINT；Ctrl+Insert 始终复制。
+  if (event.ctrlKey && !event.altKey && !event.shiftKey && (isC || isInsert)) {
     const selection = pane.term.getSelection();
-    if (!explicit && !selection) return true;
+    if (!isInsert && !selection) return true;
     consumeKey(event);
     // 写成功才清选区；失败保留，下一次可以重试。
     if (copyText(selection)) pane.term.clearSelection();
+    return false;
+  }
+  if (event.ctrlKey && !event.altKey && event.shiftKey && isC) {
+    consumeKey(event);
     return false;
   }
 
