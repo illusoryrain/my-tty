@@ -243,8 +243,7 @@ pub fn removeHost(
         var start = block.start;
         if (start > 0) {
             const before_end = start - 1;
-            const prev_nl = if (before_end == 0) null else
-                std.mem.lastIndexOfScalar(u8, data[0..before_end], '\n');
+            const prev_nl = if (before_end == 0) null else std.mem.lastIndexOfScalar(u8, data[0..before_end], '\n');
             const prev_start = if (prev_nl) |p| p + 1 else 0;
             if (std.mem.eql(u8, std.mem.trim(u8, data[prev_start..start], " \t\r\n"), "# Added by my-tty"))
                 start = prev_start;
