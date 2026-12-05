@@ -8,6 +8,10 @@ import { fitPane } from "./pane-layout.js";
 import { activeTab, tabs } from "./tab-bar.js";
 import { activePane, markAuthStopped, saveSessions, setPaneStatus, updateSummary } from "./terminal-pane.js";
 
+function requestRemotePassword(pane) {
+  window.dispatchEvent(new CustomEvent("myttty:ssh-connect", { detail: pane.remoteTarget }));
+}
+
 // WebSocket 连接、输出队列、心跳与重连。
 export function connectPane(pane) {
   if (!pane.el.isConnected) return;
@@ -36,7 +40,7 @@ export function connectPane(pane) {
   // 直接回到主机列表，不在后台新建本地 shell。
   if (pane.remoteTarget && !pane.sessionId && pane.remotePassword === undefined) {
     pane.retryable = false;
-    pane.reconnect = () => window.dispatchEvent(new Event("myttty:ssh-open"));
+    pane.reconnect = () => requestRemotePassword(pane);
     setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
     return;
   }
@@ -118,7 +122,10 @@ export function connectPane(pane) {
       pane.sessionId = "";
       pane.offset = 0;
       pane.retryable = false;
-      if (pane.remoteTarget) pane.remotePassword = undefined;
+      if (pane.remoteTarget) {
+        pane.remotePassword = undefined;
+        pane.reconnect = () => requestRemotePassword(pane);
+      }
       saveSessions();
       setPaneStatus(pane, "Shell 已退出（点击重连）", "error");
     } else if (msg.t === "error") {
@@ -127,7 +134,7 @@ export function connectPane(pane) {
         pane.sessionId = "";
         pane.remotePassword = undefined;
         saveSessions();
-        pane.reconnect = () => window.dispatchEvent(new Event("myttty:ssh-open"));
+        pane.reconnect = () => requestRemotePassword(pane);
         setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
         return;
       }

@@ -69,6 +69,47 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
 
   await page.click("#ssh-cancel");
   await page.waitForSelector("#ssh-overlay", { state: "hidden" });
+
+  // 恢复一个已经失效的远程会话；点状态栏应直接打开该主机的密码弹窗，
+  // 而不是先把 Remote Explorer 打开。
+  await page.evaluate(() => {
+    sessionStorage.setItem(
+      "myttty.tabs",
+      JSON.stringify({
+        active: 0,
+        tabs: [
+          {
+            x: 0.5,
+            y: 0.5,
+            a: 0,
+            s: ["00000000000000000000000000000000"],
+            r: ["127.0.0.1"],
+          },
+        ],
+      })
+    );
+  });
+  await page.reload();
+  await page.waitForFunction(
+    () => {
+      const pane = window.__myttyDebug.panes.find((item) => item.remoteTarget === "127.0.0.1");
+      return pane && pane.status.textContent.includes("远程会话已失效");
+    },
+    null,
+    { timeout: 15000 }
+  );
+  assert(await page.locator("#remote").isHidden(), "sidebar stays closed on login");
+  await page.click(".tab-workspace:not([hidden]) .pane-status");
+  await page.waitForSelector("#ssh-overlay:not([hidden])");
+  assert(
+    (await page.locator("#ssh-title").textContent()) === "连接到 127.0.0.1",
+    "expired pane opens the host password popup"
+  );
+  assert(await page.locator("#remote").isHidden(), "sidebar must stay closed for the password popup");
+  await page.click("#ssh-cancel");
+
+  await page.click("#ssh-hosts");
+  await page.waitForSelector("#remote:not([hidden])");
   await page.click(".remote-delete");
   await page.waitForSelector("#prompt-overlay:not([hidden])");
   await page.click("#prompt-ok");

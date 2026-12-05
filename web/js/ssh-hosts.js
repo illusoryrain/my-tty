@@ -321,5 +321,10 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-// “+ 分屏”和失效会话的状态点击会显式打开侧栏；登录时不自动打开。
+// “+ 分屏”打开侧栏；失效会话的状态点击直接打开该主机的密码弹窗。
 window.addEventListener("myttty:ssh-open", openSidebar);
+window.addEventListener("myttty:ssh-connect", (event) => {
+  const host = typeof event.detail === "string" ? event.detail : "";
+  if (host) showConnect(host);
+  else openSidebar();
+});
