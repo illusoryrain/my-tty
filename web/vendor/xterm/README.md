@@ -13,7 +13,7 @@
 - xterm 6 的默认渲染器就是 **DOM renderer**（`CoreBrowserTerminal._createRenderer()` 直接
   实例化 `DomRenderer`），不需要、也不引入 WebGL/Canvas addon。
   DOM 渲染保留浏览器原生文本选择，复制粘贴符合直觉。
-- `addon-search` 提供查找；因为 decorations 属于 proposed API，前端只用它做选择/滚动，不开启装饰。
+- `addon-search` 提供查找；搜索结果用 decorations 高亮，因此 `allowProposedApi` 为 `true`。
 - `addon-web-links` 把终端里的 URL 变成可点击链接（纯 DOM 覆盖层）。
 
 ## 升级方式

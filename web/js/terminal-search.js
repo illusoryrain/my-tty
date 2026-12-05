@@ -1,4 +1,5 @@
 import { positionPaneBar } from "./terminal-pane.js";
+import { currentSearchDecorations } from "./theme.js";
 
 let searchingPane = null;
 
@@ -33,8 +34,13 @@ export function runPaneSearch(pane, backwards, incremental) {
     pane.searchStatus.textContent = "";
     return;
   }
+  const options = {
+    caseSensitive: false,
+    incremental,
+    decorations: currentSearchDecorations(),
+  };
   const found = backwards
-    ? pane.search.findPrevious(query, { caseSensitive: false, incremental })
-    : pane.search.findNext(query, { caseSensitive: false, incremental });
+    ? pane.search.findPrevious(query, options)
+    : pane.search.findNext(query, options);
   pane.searchStatus.textContent = found ? "" : "无结果";
 }

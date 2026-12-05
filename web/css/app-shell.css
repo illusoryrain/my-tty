@@ -68,6 +68,10 @@
   --term-cursor: #58a6ff;
   --term-selection: #2b3444;
   --term-min-contrast: 1;
+  --search-match-bg: rgba(210, 153, 34, 0.34);
+  --search-match-border: rgba(210, 153, 34, 0.9);
+  --search-active-bg: rgba(88, 166, 255, 0.6);
+  --search-active-border: #58a6ff;
 
   --ansi-black: #484f58;
   --ansi-red: #ff7b72;
@@ -133,6 +137,10 @@
   --term-cursor: #0969da;
   --term-selection: #dbe4eb;
   --term-min-contrast: 4.5;
+  --search-match-bg: rgba(255, 213, 0, 0.5);
+  --search-match-border: #bf8700;
+  --search-active-bg: rgba(9, 105, 218, 0.38);
+  --search-active-border: #0969da;
 
   --ansi-black: #24292f;
   --ansi-red: #cf222e;

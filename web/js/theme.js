@@ -40,6 +40,17 @@ export function currentMinContrast() {
   return Number.isFinite(value) ? value : 1;
 }
 
+export function currentSearchDecorations() {
+  return {
+    matchBackground: cssVar("--search-match-bg"),
+    matchBorder: cssVar("--search-match-border"),
+    matchOverviewRuler: cssVar("--search-match-border"),
+    activeMatchBackground: cssVar("--search-active-bg"),
+    activeMatchBorder: cssVar("--search-active-border"),
+    activeMatchColorOverviewRuler: cssVar("--search-active-border"),
+  };
+}
+
 export function applyTheme(persist) {
   document.documentElement.dataset.theme = theme;
   if (schemeMeta) schemeMeta.content = theme;

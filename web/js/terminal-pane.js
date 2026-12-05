@@ -87,7 +87,7 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
       '"JetBrains Mono", "JetBrainsMono Nerd Font Mono", "JuliaMono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
     fontSize: fontsize,
     scrollback: 5000,
-    allowProposedApi: false,
+    allowProposedApi: true,
     macOptionIsMeta: true,
     minimumContrastRatio: currentMinContrast(),
     theme: currentTerminalTheme(),

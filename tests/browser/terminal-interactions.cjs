@@ -144,6 +144,7 @@ const ROOT_NAME = path.basename(ROOT);
     null,
     { timeout: 8000 }
   );
+  assert((await page.locator(".xterm-decoration").count()) > 0, "search highlights matches");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".pane-bar").classList.contains("searching"));
 
