@@ -148,6 +148,114 @@ pub fn knownHostsPath(io: Io, gpa: std.mem.Allocator, environ: std.process.Envir
     return std.fmt.allocPrint(gpa, "{s}/.ssh/known_hosts", .{home});
 }
 
+const Block = struct {
+    start: usize,
+    end: usize,
+};
+
+fn findHostBlock(data: []const u8, alias: []const u8) ?Block {
+    var pos: usize = 0;
+    var start: ?usize = null;
+    while (pos < data.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, data, pos, '\n') orelse data.len;
+        const line = std.mem.trim(u8, data[pos..line_end], " \t\r");
+        var tokens = std.mem.tokenizeAny(u8, line, " \t");
+        const key = tokens.next() orelse {
+            pos = if (line_end < data.len) line_end + 1 else line_end;
+            continue;
+        };
+        const is_host = std.ascii.eqlIgnoreCase(key, "Host");
+        const is_match = std.ascii.eqlIgnoreCase(key, "Match");
+        if (is_host or is_match) {
+            if (start) |s| return .{ .start = s, .end = pos };
+            if (is_host) {
+                while (tokens.next()) |token| {
+                    if (std.mem.eql(u8, token, alias)) {
+                        start = pos;
+                        break;
+                    }
+                }
+            }
+        }
+        pos = if (line_end < data.len) line_end + 1 else line_end;
+    }
+    if (start) |s| return .{ .start = s, .end = data.len };
+    return null;
+}
+
+fn readConfig(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ) !?[]u8 {
+    const path = try configPath(io, gpa, environ);
+    defer gpa.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
+fn replaceConfig(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ, data: []const u8) !void {
+    const path = try configPath(io, gpa, environ);
+    defer gpa.free(path);
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.ConfigWriteFailed;
+    var atomic = std.Io.Dir.cwd().createFileAtomic(io, path, .{
+        .replace = true,
+        .permissions = st.permissions,
+    }) catch return error.ConfigWriteFailed;
+    defer atomic.deinit(io);
+    atomic.file.writeStreamingAll(io, data) catch return error.ConfigWriteFailed;
+    atomic.replace(io) catch return error.ConfigWriteFailed;
+}
+
+/// 从 ~/.ssh/config 删除一个 Host。多别名行只删指定名字；否则整块删除。
+pub fn removeHost(
+    io: Io,
+    gpa: std.mem.Allocator,
+    environ: std.process.Environ,
+    alias: []const u8,
+) !void {
+    const data = try readConfig(io, gpa, environ) orelse return error.HostNotFound;
+    defer gpa.free(data);
+    const block = findHostBlock(data, alias) orelse return error.HostNotFound;
+
+    const line_end = std.mem.indexOfScalarPos(u8, data, block.start, '\n') orelse data.len;
+    var tokens = std.mem.tokenizeAny(u8, std.mem.trim(u8, data[block.start..line_end], " \t\r"), " \t");
+    _ = tokens.next();
+    var remaining: std.ArrayList([]const u8) = .empty;
+    defer remaining.deinit(gpa);
+    var total: usize = 0;
+    while (tokens.next()) |token| {
+        total += 1;
+        if (!std.mem.eql(u8, token, alias)) try remaining.append(gpa, token);
+    }
+    if (total == 0) return error.HostNotFound;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    if (remaining.items.len > 0) {
+        try out.appendSlice(gpa, data[0..block.start]);
+        try out.appendSlice(gpa, "Host");
+        for (remaining.items) |token| {
+            try out.append(gpa, ' ');
+            try out.appendSlice(gpa, token);
+        }
+        if (line_end < data.len) try out.appendSlice(gpa, data[line_end..]) else try out.append(gpa, '\n');
+    } else {
+        var start = block.start;
+        if (start > 0) {
+            const before_end = start - 1;
+            const prev_nl = if (before_end == 0) null else
+                std.mem.lastIndexOfScalar(u8, data[0..before_end], '\n');
+            const prev_start = if (prev_nl) |p| p + 1 else 0;
+            if (std.mem.eql(u8, std.mem.trim(u8, data[prev_start..start], " \t\r\n"), "# Added by my-tty"))
+                start = prev_start;
+        }
+        try out.appendSlice(gpa, data[0..start]);
+        try out.appendSlice(gpa, data[block.end..]);
+    }
+
+    try replaceConfig(io, gpa, environ, out.items);
+}
+
 /// 读取当前进程用户 ~/.ssh/config 的 Host 名字。文件不存在时返回空列表。
 pub fn listHosts(
     io: Io,

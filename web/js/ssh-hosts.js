@@ -26,7 +26,9 @@ import {
   sshPasswordRow,
   sshTest,
   sshTitle,
+  iconNode,
 } from "./app-state.js";
+import { askConfirm } from "./file-actions.js";
 import { fetchJsonWithTimeout } from "./http-client.js";
 import { newRemoteTab } from "./tab-bar.js";
 import { openEditor } from "./text-editor.js";
@@ -50,15 +52,43 @@ function renderHosts() {
 
     const edit = document.createElement("button");
     edit.type = "button";
-    edit.className = "remote-edit";
+    edit.className = "icon remote-edit";
     edit.title = "编辑配置文件";
-    edit.textContent = "✎";
+    edit.setAttribute("aria-label", "编辑配置文件");
+    edit.append(iconNode("rename"));
     edit.addEventListener("click", (event) => {
       event.stopPropagation();
       if (configPath) openEditor(configPath);
     });
 
-    row.append(button, edit);
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "icon remote-delete";
+    del.title = "删除主机";
+    del.setAttribute("aria-label", "删除主机");
+    del.append(iconNode("trash"));
+    del.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const ok = await askConfirm("删除主机", `删除 ${host}？`, "删除", true);
+      if (!ok) return;
+      try {
+        const { res } = await fetchJsonWithTimeout(
+          `/api/ssh/hosts?name=${encodeURIComponent(host)}`,
+          { method: "DELETE" },
+          15000
+        );
+        if (res.status === 404) {
+          remoteError.textContent = "主机已不存在。";
+        } else if (!res.ok) {
+          remoteError.textContent = `删除失败（HTTP ${res.status}）。`;
+        }
+        await loadHosts();
+      } catch (_) {
+        remoteError.textContent = "删除失败，请检查网络。";
+      }
+    });
+
+    row.append(button, edit, del);
     remoteList.append(row);
   }
   remoteEmpty.hidden = hosts.length > 0;

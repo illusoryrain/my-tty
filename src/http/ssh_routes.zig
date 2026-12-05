@@ -37,6 +37,29 @@ pub fn handleHosts(
             return api_response.respondStatic(request, .internal_server_error, "{\"error\":\"ssh_config\"}\n");
         return api_response.respondJson(request, gpa, .ok, .{ .path = rel, .hosts = hosts.items });
     }
+    if (request.head.method == .DELETE) {
+        const name_buf = http_request.queryParamDecoded(gpa, request.head.target, "name") catch |err| {
+            const status: http.Status = if (err == error.OutOfMemory)
+                .internal_server_error
+            else
+                .bad_request;
+            return api_response.respondStatic(request, status, "{\"error\":\"bad_query\"}\n");
+        };
+        defer if (name_buf) |name| gpa.free(name);
+        const name = name_buf orelse
+            return api_response.respondStatic(request, .bad_request, "{\"error\":\"missing_name\"}\n");
+        if (name.len == 0)
+            return api_response.respondStatic(request, .bad_request, "{\"error\":\"missing_name\"}\n");
+
+        ssh.removeHost(io, gpa, cfg.environ, name) catch |err| {
+            const status: http.Status = switch (err) {
+                error.HostNotFound => .not_found,
+                else => .internal_server_error,
+            };
+            return api_response.respondStatic(request, status, "{\"error\":\"ssh_config\"}\n");
+        };
+        return api_response.respondJson(request, gpa, .ok, .{ .ok = true });
+    }
     if (request.head.method != .POST)
         return api_response.respondStatic(request, .method_not_allowed, "{\"error\":\"method_not_allowed\"}\n");
 

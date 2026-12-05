@@ -67,6 +67,15 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
     "must not create a remote pane"
   );
 
+  await page.click("#ssh-cancel");
+  await page.waitForSelector("#ssh-overlay", { state: "hidden" });
+  await page.click(".remote-delete");
+  await page.waitForSelector("#prompt-overlay:not([hidden])");
+  await page.click("#prompt-ok");
+  await page.waitForSelector("#remote-empty:not([hidden])");
+  const deleted = fs.readFileSync(process.env.ROOT + "/.ssh/config", "utf8");
+  assert(!deleted.includes("Host 127.0.0.1"), deleted);
+
   assert(errors.length === 0, "page errors: " + JSON.stringify(errors));
   console.log("ssh-remote: PASS");
   await browser.close();

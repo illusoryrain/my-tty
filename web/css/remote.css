@@ -62,10 +62,15 @@
   background: var(--btn-hover);
 }
 
-.remote-edit {
+.remote-edit,
+.remote-delete {
   flex: 0 0 auto;
-  padding: 4px 7px;
+  padding: 4px 6px;
   color: var(--dim);
+}
+
+.remote-delete:hover {
+  color: var(--err);
 }
 
 #remote-empty {
