@@ -365,7 +365,8 @@ button:focus-visible {
     min-width: 0;
   }
 
-  #bar #toggle-theme {
+  /* ^C、字号和主题作为一组固定在侧栏底部。 */
+  #bar #send-interrupt {
     margin-top: auto;
   }
 }
