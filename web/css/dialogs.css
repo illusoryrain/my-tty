@@ -111,15 +111,30 @@
 .ssh-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   margin-bottom: 12px;
 }
 
 .ssh-head h1 {
+  flex: 1 1 auto;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
   font-size: 15px;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ssh-head-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.ssh-head-actions button[hidden] {
+  display: none;
 }
 
 #ssh-add-form,
@@ -135,16 +150,10 @@
   display: none;
 }
 
-.ssh-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  color: var(--dim);
-  font-size: 11px;
-}
-
-.ssh-field input,
-.ssh-field select {
+#ssh-add-host,
+#ssh-add-user,
+#ssh-add-port,
+#ssh-password {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--field-line);
@@ -156,9 +165,31 @@
   outline: none;
 }
 
-.ssh-field input:focus,
-.ssh-field select:focus {
+#ssh-add-host:focus,
+#ssh-add-user:focus,
+#ssh-add-port:focus,
+#ssh-password:focus {
   border-color: var(--accent);
+}
+
+.ssh-auth {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  color: var(--fg);
+  font-size: 13px;
+}
+
+.ssh-auth label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.ssh-auth input {
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .ssh-connect-title {
@@ -191,21 +222,7 @@
   color: var(--ok);
 }
 
-.ssh-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
 
-.ssh-actions button {
-  min-width: 72px;
-  padding: 7px 12px;
-}
-
-#ssh-connect {
-  background: var(--strong-btn);
-  border-color: var(--strong-btn-line);
-}
 
 #login-overlay {
   position: fixed;

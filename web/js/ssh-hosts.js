@@ -7,21 +7,19 @@ import {
   remoteError,
   remoteList,
   remoteRefresh,
-  sshAddCancel,
   sshAddError,
   sshAddForm,
   sshAddHost,
   sshAddPort,
   sshAddSave,
   sshAddUser,
-  sshAuthMode,
-  sshClose,
+  sshAuthKey,
+  sshAuthPassword,
+  sshCancel,
   sshConnect,
-  sshConnectCancel,
   sshConnectError,
   sshConnectForm,
   sshConnectStatus,
-  sshConnectTitle,
   sshHostsBtn,
   sshOverlay,
   sshPassword,
@@ -102,14 +100,14 @@ function closeSidebar() {
 }
 
 function updateConnectButtons() {
-  const keyAuth = sshAuthMode.value === "key";
+  const keyAuth = sshAuthKey.checked;
   const ready = keyAuth || sshPassword.value.length > 0;
   sshTest.disabled = busy || !ready;
   sshConnect.disabled = busy || !ready;
 }
 
 function updatePasswordMode() {
-  const keyAuth = sshAuthMode.value === "key";
+  const keyAuth = sshAuthKey.checked;
   sshPasswordRow.hidden = keyAuth;
   if (keyAuth) sshPassword.value = "";
   updateConnectButtons();
@@ -120,22 +118,27 @@ function showAdd() {
   sshTitle.textContent = "添加连接";
   sshAddForm.hidden = false;
   sshConnectForm.hidden = true;
+  sshAddSave.hidden = false;
+  sshTest.hidden = true;
+  sshConnect.hidden = true;
   sshOverlay.hidden = false;
   sshAddHost.value = "";
   sshAddUser.value = "";
-  sshAddPort.value = "22";
+  sshAddPort.value = "";
   sshAddError.textContent = "";
   sshAddHost.focus();
 }
 
 function showConnect(host) {
   selectedHost = host;
-  sshTitle.textContent = "连接";
+  sshTitle.textContent = `连接到 ${host}`;
   sshAddForm.hidden = true;
   sshConnectForm.hidden = false;
+  sshAddSave.hidden = true;
+  sshTest.hidden = false;
+  sshConnect.hidden = false;
   sshOverlay.hidden = false;
-  sshConnectTitle.textContent = host;
-  sshAuthMode.value = "password";
+  sshAuthPassword.checked = true;
   sshPassword.value = "";
   sshConnectError.textContent = "";
   sshConnectStatus.textContent = "";
@@ -204,7 +207,7 @@ async function saveAdd(event) {
 
 async function testConnection() {
   if (busy || !selectedHost) return false;
-  const keyAuth = sshAuthMode.value === "key";
+  const keyAuth = sshAuthKey.checked;
   const password = keyAuth ? "" : sshPassword.value;
   if (!keyAuth && password.length === 0) {
     sshConnectError.textContent = "请输入密码。";
@@ -259,7 +262,7 @@ async function connect(event) {
   event.preventDefault();
   if (!selectedHost) return;
   const host = selectedHost;
-  const password = sshAuthMode.value === "key" ? "" : sshPassword.value;
+  const password = sshAuthKey.checked ? "" : sshPassword.value;
   if (!(await testConnection())) return;
   closeModal();
   newRemoteTab(host, password);
@@ -271,13 +274,12 @@ sshHostsBtn.addEventListener("click", () => {
 });
 remoteRefresh.addEventListener("click", loadHosts);
 remoteAdd.addEventListener("click", showAdd);
-sshClose.addEventListener("click", closeModal);
-sshAddCancel.addEventListener("click", closeModal);
-sshConnectCancel.addEventListener("click", closeModal);
+sshCancel.addEventListener("click", closeModal);
 sshAddForm.addEventListener("submit", saveAdd);
 sshConnectForm.addEventListener("submit", connect);
 sshTest.addEventListener("click", testConnection);
-sshAuthMode.addEventListener("change", updatePasswordMode);
+sshAuthPassword.addEventListener("change", updatePasswordMode);
+sshAuthKey.addEventListener("change", updatePasswordMode);
 sshPassword.addEventListener("input", updateConnectButtons);
 sshOverlay.addEventListener("click", (event) => {
   if (event.target === sshOverlay) closeModal();

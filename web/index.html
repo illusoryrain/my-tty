@@ -102,44 +102,31 @@
       <div class="ssh-card" role="dialog" aria-modal="true" aria-labelledby="ssh-title">
         <div class="ssh-head">
           <h1 id="ssh-title">添加连接</h1>
-          <button id="ssh-close" class="icon" type="button" title="关闭" aria-label="关闭"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg></button>
+          <div class="ssh-head-actions">
+            <button id="ssh-add-save" class="icon" type="submit" form="ssh-add-form" title="保存" aria-label="保存"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2.5h7l3 3v8H3z"/><path d="M5.5 2.5v3.5h5V2.5"/><path d="M5 9.5h6"/></svg></button>
+            <button id="ssh-test" class="icon" type="button" title="测试连接" aria-label="测试连接" hidden><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M5.4 8.2 7.1 10 10.6 6.4"/></svg></button>
+            <button id="ssh-connect" class="icon" type="submit" form="ssh-connect-form" title="连接" aria-label="连接" hidden><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="1"/><path d="M5 6.5 7 8.5 5 10.5"/><path d="M8.5 10.5h3"/></svg></button>
+            <button id="ssh-cancel" class="icon" type="button" title="取消" aria-label="取消"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg></button>
+          </div>
         </div>
 
         <form id="ssh-add-form" autocomplete="off">
-          <label class="ssh-field">主机
-            <input id="ssh-add-host" type="text" placeholder="10.0.0.12 或 example.com" required />
-          </label>
-          <label class="ssh-field">用户
-            <input id="ssh-add-user" type="text" placeholder="可选，例如 root" />
-          </label>
-          <label class="ssh-field">端口
-            <input id="ssh-add-port" type="number" min="1" max="65535" value="22" required />
-          </label>
+          <input id="ssh-add-host" type="text" placeholder="主机" required />
+          <input id="ssh-add-user" type="text" placeholder="用户（可选）" />
+          <input id="ssh-add-port" type="number" min="1" max="65535" placeholder="端口（默认 22）" required />
           <p id="ssh-add-error" class="ssh-error"></p>
-          <div class="ssh-actions">
-            <button id="ssh-add-cancel" type="button">取消</button>
-            <button id="ssh-add-save" type="submit">保存</button>
-          </div>
         </form>
 
         <form id="ssh-connect-form" hidden autocomplete="off">
-          <p id="ssh-connect-title" class="ssh-connect-title"></p>
-          <label class="ssh-field">认证
-            <select id="ssh-auth-mode">
-              <option value="password">密码</option>
-              <option value="key">密钥 / agent</option>
-            </select>
-          </label>
-          <label class="ssh-field" id="ssh-password-row">密码
-            <input id="ssh-password" type="password" autocomplete="off" />
-          </label>
+          <div class="ssh-auth" role="radiogroup" aria-label="认证方式">
+            <label><input id="ssh-auth-password" type="radio" name="ssh-auth" value="password" checked />密码</label>
+            <label><input id="ssh-auth-key" type="radio" name="ssh-auth" value="key" />密钥 / agent</label>
+          </div>
+          <div id="ssh-password-row">
+            <input id="ssh-password" type="password" placeholder="密码" autocomplete="off" aria-label="密码" />
+          </div>
           <p id="ssh-connect-error" class="ssh-error"></p>
           <p id="ssh-connect-status" class="ssh-status"></p>
-          <div class="ssh-actions">
-            <button id="ssh-connect-cancel" type="button">取消</button>
-            <button id="ssh-test" type="button">测试连接</button>
-            <button id="ssh-connect" type="submit">连接</button>
-          </div>
         </form>
       </div>
     </div>
