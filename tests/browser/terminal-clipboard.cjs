@@ -1,5 +1,5 @@
-// 终端复制/粘贴：Ctrl+C 有选区复制、无选区中断；Ctrl+V / Ctrl+Shift+V /
-// Shift+Insert 粘贴；Ctrl+Shift+C 复制且挡掉浏览器 DevTools 快捷键。
+// 终端复制/粘贴：Ctrl+C 有选区复制、无选区中断；Ctrl+V / Shift+Insert 粘贴；
+// Ctrl+Shift+C 复制且挡掉浏览器 DevTools 快捷键；Ctrl+Shift+V 不再粘贴。
 const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -72,7 +72,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert((await termText()).includes("AFTER_INTERRUPT"), "Ctrl+C without selection interrupts");
   await page.keyboard.press("Control+U");
 
-  // 粘贴：Ctrl+V / Ctrl+Shift+V / Shift+Insert
+  // 粘贴：Ctrl+V / Shift+Insert；Ctrl+Shift+V 已移除。
   await writeClipboard("PASTE_V_TOKEN");
   await page.keyboard.press("Control+V");
   await page.waitForTimeout(400);
@@ -82,7 +82,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await writeClipboard("PASTE_CSV_TOKEN");
   await page.keyboard.press("Control+Shift+V");
   await page.waitForTimeout(400);
-  assert((await termText()).includes("PASTE_CSV_TOKEN"), "Ctrl+Shift+V pastes");
+  assert(!(await termText()).includes("PASTE_CSV_TOKEN"), "Ctrl+Shift+V no longer pastes");
   await page.keyboard.press("Control+U");
 
   await writeClipboard("PASTE_INSERT_TOKEN");

@@ -279,7 +279,7 @@ Copy/paste follows terminal semantics:
 
 - `Ctrl+C`: copies when there is a selection, otherwise sends SIGINT to the
   shell. Copying clears the selection, so the next `Ctrl+C` interrupts.
-- `Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`: paste via the browser's native paste
+- `Ctrl+V`, `Shift+Insert`: paste via the browser's native paste
   event (xterm handles bracketed paste); no clipboard read permission needed.
 - `Ctrl+Insert`, `Ctrl+Shift+C`: always copy; the latter also calls
   `preventDefault` so Chrome/Edge DevTools' "inspect element" shortcut does not
