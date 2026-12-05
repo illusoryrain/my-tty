@@ -508,10 +508,23 @@ button:focus-visible {
   display: none;
 }
 
-#font-popover .font-edge {
+#font-popover .font-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--dim);
-  font-size: 11px;
-  user-select: none;
+  font-size: 15px;
+  line-height: 1;
+}
+
+#font-popover .font-step:hover {
+  background: transparent;
+  color: var(--fg);
 }
 
 #font-slider {

@@ -22,6 +22,10 @@ const ROOT_NAME = path.basename(ROOT);
   const after = await page.evaluate(() => getComputedStyle(document.querySelector(".xterm-rows")).fontSize);
   assert(before === "14px" && after === "15px", `font size ${before} -> ${after}`);
   await page.keyboard.press("ArrowLeft");
+  await page.click("#font-inc");
+  assert((await page.locator("#font-value").textContent()) === "15", "font + button");
+  await page.click("#font-dec");
+  assert((await page.locator("#font-value").textContent()) === "14", "font - button");
   await page.keyboard.press("Escape");
   assert(await page.locator("#font-popover").isHidden(), "font popover closes on Escape");
 

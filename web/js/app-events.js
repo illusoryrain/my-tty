@@ -1,4 +1,4 @@
-import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, fontPopover, fontSizeBtn, fontSlider, fontValue, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
+import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, fontDecBtn, fontIncBtn, fontPopover, fontSizeBtn, fontSlider, fontValue, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
 import { newDir, newFile } from "./file-actions.js";
 import { cwdSyncEnabled, filesWidth, refreshFiles, renderWindow, resetTreeViewport, scrollTreeToSelected, setCwdSync, setFilesWidth, startFilesResize, treeExpanded } from "./file-browser.js";
 import { uploadFiles, uploader } from "./file-transfer.js";
@@ -64,6 +64,8 @@ fontSizeBtn.addEventListener("click", () => {
   else closeFontPopover();
 });
 fontSlider.addEventListener("input", () => applyFontSize(Number(fontSlider.value)));
+fontDecBtn.addEventListener("click", () => applyFontSize(fontsize - 1));
+fontIncBtn.addEventListener("click", () => applyFontSize(fontsize + 1));
 document.addEventListener("click", (ev) => {
   if (fontPopover.hidden) return;
   if (fontSizeBtn.contains(ev.target) || fontPopover.contains(ev.target)) return;
