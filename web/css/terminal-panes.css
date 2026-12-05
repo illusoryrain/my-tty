@@ -28,6 +28,7 @@
   min-height: 0;
   background: var(--bg);
   border: 1px solid transparent;
+  container-type: inline-size;
 }
 
 .pane.active {
@@ -177,12 +178,30 @@
   pointer-events: auto;
 }
 
-/* 搜索展开时把连接状态和关闭 pane 的位置让给输入框。 */
-.pane-bar.searching .pane-dot,
-.pane-bar.searching .pane-status,
+/* 搜索展开时把连接状态和关闭 pane 的位置让给输入框；出错时保留状态以便重连。 */
 .pane-bar.searching .pane-search-toggle,
-.pane-bar.searching .pane-close {
+.pane-bar.searching .pane-close,
+.pane-bar.searching .pane-dot:not(.error),
+.pane-bar.searching .pane-status:not(.error) {
   display: none;
+}
+
+.pane-bar.searching .pane-status.error {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* 极窄分屏里优先保证输入框宽度，收起拖动手柄和上下匹配按钮。 */
+@container (max-width: 220px) {
+  .pane-bar.searching {
+    width: calc(100% - 12px);
+  }
+
+  .pane-bar.searching .pane-grip,
+  .pane-bar.searching .pane-search-prev,
+  .pane-bar.searching .pane-search-next {
+    display: none;
+  }
 }
 
 .pane-search {

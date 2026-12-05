@@ -158,8 +158,22 @@ const ROOT_NAME = path.basename(ROOT);
     "theme toggle keeps the active search match"
   );
   await page.click("#toggle-theme");
-  await page.click(".pane-bar .pane-search-close");
+  await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".pane-bar").classList.contains("searching"));
+
+  // 重新打开搜索时旧查询要立即重新执行，而不是只显示关键词。
+  await page.locator(".pane").first().hover();
+  await page.click(".pane-bar .pane-search-toggle");
+  await page.waitForFunction(
+    () => document.querySelectorAll(".xterm-decoration").length > 0,
+    null,
+    { timeout: 8000 }
+  );
+  assert(
+    (await page.evaluate(() => window.__myttyDebug.panes[0].term.getSelection())) === "FIND",
+    "reopening search reruns the query"
+  );
+  await page.click(".pane-bar .pane-search-close");
 
   await page.click("#add-pane");
   await page.waitForTimeout(600);

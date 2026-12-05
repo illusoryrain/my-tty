@@ -1,3 +1,4 @@
+import { fontPopover, loginOverlay, promptOverlay, remoteEl, sshOverlay } from "./app-state.js";
 import { positionPaneBar } from "./terminal-pane.js";
 import { currentSearchDecorations } from "./theme.js";
 
@@ -13,6 +14,7 @@ export function openPaneSearch(pane) {
   positionPaneBar(pane);
   pane.searchInput.focus();
   pane.searchInput.select();
+  if (pane.searchInput.value) runPaneSearch(pane, false, false);
 }
 
 export function closePaneSearch(pane) {
@@ -63,4 +65,15 @@ function refreshPaneSearch(pane) {
 
 window.addEventListener("myttty:theme", () => {
   if (searchingPane) refreshPaneSearch(searchingPane);
+});
+
+// 搜索输入框之外的 Esc 也关闭搜索；焦点在终端里时仍然把 Esc 留给 shell/TUI。
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape" || !searchingPane) return;
+  if (!sshOverlay.hidden || !promptOverlay.hidden || !loginOverlay.hidden || !fontPopover.hidden || !remoteEl.hidden) return;
+  if (searchingPane.tab.el.hidden) return;
+  if (ev.target instanceof Element && ev.target.closest(".pane-term")) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  closePaneSearch(searchingPane);
 });
