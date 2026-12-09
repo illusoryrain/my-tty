@@ -2,7 +2,7 @@ import { loginOverlay, promptOverlay, store, wsBase } from "./app-state.js";
 import { fetchWithTimeout } from "./http-client.js";
 import { showLogin, started, stopAuthKeepalive } from "./authentication.js";
 import { api, notice } from "./file-api.js";
-import { askConfirm, askSecret } from "./file-actions.js";
+import { askConfirm, askLine, askSecret } from "./file-actions.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { takeCtrlSticky } from "./mobile-key-bar.js";
 import { fitPane } from "./pane-layout.js";
@@ -113,6 +113,42 @@ export function connectPane(pane) {
       return;
     }
     if (msg.t === "authprompt") {
+      if (msg.kind === "keyboard") {
+        const message = msg.prompt || msg.instruction || "";
+        const ask = msg.echo ? askLine("SSH 认证", message) : askSecret("SSH 认证", message);
+        ask.then((value) => {
+          if (pane.ws !== ws) return;
+          // 取消时也必须回一条，服务端在等这个提示。
+          const answer = typeof value === "string" ? value : "";
+          try {
+            ws.send(JSON.stringify({ t: "password", password: answer }));
+          } catch (_) {}
+        });
+        return;
+      }
+      if (msg.kind === "newpassword") {
+        askSecret("设置新密码", msg.prompt || "密码已过期，请输入新密码").then(async (first) => {
+          if (pane.ws !== ws || typeof first !== "string") {
+            try {
+              ws.send(JSON.stringify({ t: "password", password: "" }));
+            } catch (_) {}
+            return;
+          }
+          const second = await askSecret("再次输入新密码");
+          if (pane.ws !== ws) return;
+          if (typeof second !== "string" || second !== first) {
+            notice("两次输入的新密码不一致", true);
+            try {
+              ws.send(JSON.stringify({ t: "password", password: "" }));
+            } catch (_) {}
+            return;
+          }
+          try {
+            ws.send(JSON.stringify({ t: "password", password: first }));
+          } catch (_) {}
+        });
+        return;
+      }
       if (msg.kind === "passphrase") {
         askSecret("私钥口令", msg.path || "").then((pass) => {
           if (pane.ws !== ws) return;

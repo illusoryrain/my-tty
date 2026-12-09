@@ -269,8 +269,10 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 - 密码只用于本次测试和连接，不保存，也不进入 URL 或日志。
 - 服务端自带 SSH 客户端（`src/ssh/`），不调用系统的 `ssh`，也不依赖 libssh2/OpenSSL：
   - 密钥交换：`curve25519-sha256`；加密：`chacha20-poly1305@openssh.com`；不压缩。
-  - 主机密钥：`ssh-ed25519`、`rsa-sha2-256` 及对应的 OpenSSH 主机证书。
-  - 用户认证：password、keyboard-interactive、ssh-agent、`ssh-ed25519`/`ecdsa-sha2-nistp256`/
+  - 主机密钥：`ssh-ed25519`、`ecdsa-sha2-nistp256`、`rsa-sha2-256` 及对应的
+    OpenSSH 主机证书。
+  - 用户认证：password、keyboard-interactive（支持多轮提示，OTP/二次验证会逐条弹窗）、
+    密码过期时设置新密码、ssh-agent、`ssh-ed25519`/`ecdsa-sha2-nistp256`/
     `rsa-sha2-256` 私钥（含 passphrase 加密的 `openssh-key-v1`）以及用户证书。
   - `~/.ssh/config`：`Host`/`Match`（all/host/originalhost/user）、`Include`、`HostName`、
     `User`、`Port`、`IdentityFile`、`CertificateFile`、`IdentitiesOnly`、

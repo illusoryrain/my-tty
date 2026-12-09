@@ -172,6 +172,16 @@ pub fn handleTest(
             .reason = "auth_prompt_required",
             .@"error" = "私钥已加密；点击“连接”后会提示输入口令。",
         }),
+        .auth_interactive_required => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "auth_interactive_required",
+            .@"error" = "服务器需要交互式认证（OTP/二次验证）；点击“连接”后按提示输入。",
+        }),
+        .password_change_required => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "password_change_required",
+            .@"error" = "密码已过期；点击“连接”后可设置新密码。",
+        }),
         .auth_failed => |failure| {
             const methods = failure.allowed();
             var buf: [512]u8 = undefined;

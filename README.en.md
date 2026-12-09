@@ -325,8 +325,10 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
 - The server ships its own SSH client (`src/ssh/`); it does not invoke the system
   `ssh` and does not depend on libssh2/OpenSSL:
   - KEX `curve25519-sha256`; cipher `chacha20-poly1305@openssh.com`; no compression.
-  - Host keys `ssh-ed25519`, `rsa-sha2-256` and their OpenSSH host certificates.
-  - Auth: password, keyboard-interactive, ssh-agent, `ssh-ed25519` /
+  - Host keys `ssh-ed25519`, `ecdsa-sha2-nistp256`, `rsa-sha2-256` and their
+    OpenSSH host certificates.
+  - Auth: password, keyboard-interactive with multi-round prompts (OTP/2FA gets
+    one dialog per prompt), expired-password change, ssh-agent, `ssh-ed25519` /
     `ecdsa-sha2-nistp256` / `rsa-sha2-256` keys (including passphrase-protected
     `openssh-key-v1`) and user certificates.
   - `~/.ssh/config`: `Host`/`Match` (all/host/originalhost/user), `Include`,

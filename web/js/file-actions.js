@@ -202,6 +202,11 @@ export function askSecret(title, message = "") {
   return showPrompt({ title, message, value: "", secret: true });
 }
 
+/// 明文输入（keyboard-interactive 里 echo=true 的提示）。
+export function askLine(title, message = "", value = "") {
+  return showPrompt({ title, message, value, secret: false });
+}
+
 export async function newFile() {
   const name = await askText("新建文件");
   if (!name) return;

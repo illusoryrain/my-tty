@@ -278,7 +278,9 @@ async function testConnection() {
       data &&
       (data.reason === "unknown_host_key" ||
         data.reason === "changed_host_key" ||
-        data.reason === "auth_prompt_required")
+        data.reason === "auth_prompt_required" ||
+        data.reason === "auth_interactive_required" ||
+        data.reason === "password_change_required")
     ) {
       return "interactive";
     }

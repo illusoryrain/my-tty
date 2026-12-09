@@ -49,6 +49,8 @@ const WsPrompt = struct {
     scratch: [1024]u8 = undefined,
     pw: [4096]u8 = undefined,
     pw_len: usize = 0,
+    newpw: [4096]u8 = undefined,
+    newpw_len: usize = 0,
 
     fn sendJson(self: *WsPrompt, comptime T: type, value: T) bool {
         var buf: [2048]u8 = undefined;
@@ -116,6 +118,65 @@ const WsPrompt = struct {
             return self.pw[0..pw.len];
         }
     }
+
+    fn newPassword(ctx: *anyopaque, prompt: []const u8) ?[]const u8 {
+        const self: *WsPrompt = @ptrCast(@alignCast(ctx));
+        const Payload = struct {
+            t: []const u8 = "authprompt",
+            kind: []const u8 = "newpassword",
+            prompt: []const u8,
+        };
+        if (!self.sendJson(Payload, Payload{ .prompt = prompt })) return null;
+        while (true) {
+            const msg = self.ws.readSmallMessage() catch return null;
+            if (msg.opcode != .text) continue;
+            const control = parseControl(&self.scratch, msg.data) catch continue;
+            if (!std.mem.eql(u8, control.t, "password")) continue;
+            const pw = control.password orelse continue;
+            if (pw.len > self.newpw.len) return null;
+            @memcpy(self.newpw[0..pw.len], pw);
+            self.newpw_len = pw.len;
+            return self.newpw[0..pw.len];
+        }
+    }
+
+    fn keyboard(
+        ctx: *anyopaque,
+        index: u32,
+        name: []const u8,
+        instruction: []const u8,
+        prompt: []const u8,
+        echo: bool,
+    ) ?[]const u8 {
+        const self: *WsPrompt = @ptrCast(@alignCast(ctx));
+        const Payload = struct {
+            t: []const u8 = "authprompt",
+            kind: []const u8 = "keyboard",
+            index: u32,
+            name: []const u8,
+            instruction: []const u8,
+            prompt: []const u8,
+            echo: bool,
+        };
+        if (!self.sendJson(Payload, Payload{
+            .index = index,
+            .name = name,
+            .instruction = instruction,
+            .prompt = prompt,
+            .echo = echo,
+        })) return null;
+        while (true) {
+            const msg = self.ws.readSmallMessage() catch return null;
+            if (msg.opcode != .text) continue;
+            const control = parseControl(&self.scratch, msg.data) catch continue;
+            if (!std.mem.eql(u8, control.t, "password")) continue;
+            const pw = control.password orelse continue;
+            if (pw.len > self.pw.len) return null;
+            @memcpy(self.pw[0..pw.len], pw);
+            self.pw_len = pw.len;
+            return self.pw[0..pw.len];
+        }
+    }
 };
 
 /// 接管一条已升级的 WebSocket：attach 到会话、转发输入与 resize，断开时 detach。
@@ -158,6 +219,8 @@ pub fn serve(
                 .hostKey = WsPrompt.hostKey,
                 .password = WsPrompt.password,
                 .passphrase = WsPrompt.passphrase,
+                .keyboard = WsPrompt.keyboard,
+                .new_password = WsPrompt.newPassword,
             };
             const conn = ssh_client.establish(
                 io,

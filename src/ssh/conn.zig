@@ -57,6 +57,8 @@ const kex_algs = [_][]const u8{ "kex-strict-c-v00@openssh.com", "curve25519-sha2
 const hostkey_algs = [_][]const u8{
     "ssh-ed25519",
     "ssh-ed25519-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
     "rsa-sha2-256",
     "rsa-sha2-256-cert-v01@openssh.com",
 };
@@ -94,6 +96,8 @@ pub const Conn = struct {
     /// 最近一次 USERAuth_FAILURE 里服务器允许的方法；用于诊断。
     auth_methods: [128]u8 = undefined,
     auth_methods_len: usize = 0,
+    /// 键盘交互遇到了无法用已知密码回答的提示（OTP 等）。
+    kbd_needs_prompt: bool = false,
 
     local_id: u32 = 0,
     term_local: u32 = std.math.maxInt(u32),
@@ -398,6 +402,10 @@ pub const Conn = struct {
         return self.auth_methods[0..self.auth_methods_len];
     }
 
+    pub fn kbdNeedsPrompt(self: *const Conn) bool {
+        return self.kbd_needs_prompt;
+    }
+
     fn userauthRequest(self: *Conn, body: []const u8) !void {
         try self.packet(Msg.USERAUTH_REQUEST, body);
         var payload: std.ArrayList(u8) = .empty;
@@ -419,7 +427,15 @@ pub const Conn = struct {
 
     /// 密码认证（服务端可能把它包在 keyboard-interactive 里，由调用方决定是否用
     /// 同一密码回应）。
-    pub fn authPassword(self: *Conn, user: []const u8, password: []const u8) !void {
+    pub const NewPasswordAsk = *const fn (ctx: *anyopaque, prompt: []const u8) ?[]const u8;
+
+    pub fn authPassword(
+        self: *Conn,
+        user: []const u8,
+        password: []const u8,
+        ask_ctx: *anyopaque,
+        ask_new: ?NewPasswordAsk,
+    ) !void {
         var w = wire.Writer.init(self.alloc);
         defer w.deinit();
         try w.string(user);
@@ -427,7 +443,42 @@ pub const Conn = struct {
         try w.string("password");
         try w.boolean(false);
         try w.string(password);
-        try self.userauthRequest(w.items());
+        try self.packet(Msg.USERAUTH_REQUEST, w.items());
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.USERAUTH_SUCCESS => return,
+                Msg.USERAUTH_FAILURE => {
+                    self.recordAuthFailure(payload.items[1..]);
+                    return error.AuthRejected;
+                },
+                Msg.USERAUTH_BANNER, Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
+                Msg.USERAUTH_PK_OK => {
+                    // 密码上下文里的 60 是 PASSWD_CHANGEREQ。
+                    var rc = wire.Cursor.init(payload.items[1..]);
+                    const prompt = rc.string() catch "Password expired";
+                    _ = rc.string() catch {};
+                    const new_password = if (ask_new) |f|
+                        f(ask_ctx, prompt) orelse return error.PasswordChangeRequired
+                    else
+                        return error.PasswordChangeRequired;
+
+                    w.clearRetainingCapacity();
+                    try w.string(user);
+                    try w.string("ssh-connection");
+                    try w.string("password");
+                    try w.boolean(true);
+                    try w.string(password);
+                    try w.string(new_password);
+                    try self.packet(Msg.USERAUTH_REQUEST, w.items());
+                },
+                Msg.DISCONNECT => return error.AuthFailed,
+                else => return error.AuthFailed,
+            }
+        }
     }
 
     /// 公钥认证：先探测，服务端同意后再签名。
@@ -537,7 +588,24 @@ pub const Conn = struct {
     }
 
     /// keyboard-interactive：每一轮都用同一个密码回答。
-    pub fn authKeyboard(self: *Conn, user: []const u8, password: []const u8) !void {
+    pub const KeyboardAsk = *const fn (
+        ctx: *anyopaque,
+        index: u32,
+        name: []const u8,
+        instruction: []const u8,
+        prompt: []const u8,
+        echo: bool,
+    ) ?[]const u8;
+
+    /// 键盘交互认证。initial 用于第一个“密码”提示；其它提示交给 ask 由用户输入
+    /// （OTP/二次验证）。ask 为空时所有提示都用 initial。
+    pub fn authKeyboard(
+        self: *Conn,
+        user: []const u8,
+        initial: ?[]const u8,
+        ask_ctx: *anyopaque,
+        ask: ?KeyboardAsk,
+    ) !void {
         var w = wire.Writer.init(self.alloc);
         defer w.deinit();
         try w.string(user);
@@ -549,6 +617,7 @@ pub const Conn = struct {
 
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(self.alloc);
+        var prompt_index: u32 = 0;
         while (true) {
             const typ = try self.readPacket(&payload);
             switch (typ) {
@@ -557,11 +626,11 @@ pub const Conn = struct {
                     self.recordAuthFailure(payload.items[1..]);
                     return error.AuthRejected;
                 },
-                Msg.USERAUTH_BANNER, Msg.EXT_INFO => continue,
+                Msg.USERAUTH_BANNER, Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
                 Msg.USERAUTH_INFO_REQUEST => {
                     var rc = wire.Cursor.init(payload.items[1..]);
-                    _ = try rc.string(); // name
-                    _ = try rc.string(); // instruction
+                    const name = try rc.string();
+                    const instruction = try rc.string();
                     _ = try rc.string(); // language
                     const count = try rc.u32be();
                     var resp = wire.Writer.init(self.alloc);
@@ -569,9 +638,20 @@ pub const Conn = struct {
                     try resp.u32be(count);
                     var i: u32 = 0;
                     while (i < count) : (i += 1) {
-                        _ = try rc.string(); // prompt
-                        _ = try rc.boolean();
-                        try resp.string(password);
+                        const prompt = try rc.string();
+                        const echo = try rc.boolean();
+                        const answer = blk: {
+                            if (prompt_index == 0 and initial != null and isSecretPrompt(prompt))
+                                break :blk initial.?;
+                            if (ask) |f| break :blk f(ask_ctx, prompt_index, name, instruction, prompt, echo) orelse
+                                return error.AuthRejected;
+                            // 非交互场景（HTTP 测试）遇到 OTP 等额外提示：不能再拿
+                            // 密码硬试，交给真正的连接流程弹窗。
+                            self.kbd_needs_prompt = true;
+                            return error.AuthRejected;
+                        };
+                        try resp.string(answer);
+                        prompt_index += 1;
                     }
                     try self.packet(Msg.USERAUTH_INFO_RESPONSE, resp.items());
                 },
@@ -1429,6 +1509,22 @@ pub const Command = struct {
 
 fn isCertAlgo(algo: []const u8) bool {
     return std.mem.endsWith(u8, algo, "-cert-v01@openssh.com");
+}
+
+fn isSecretPrompt(prompt: []const u8) bool {
+    return containsIgnoreCase(prompt, "password") or
+        containsIgnoreCase(prompt, "passphrase") or
+        std.mem.indexOf(u8, prompt, "密码") != null or
+        std.mem.indexOf(u8, prompt, "口令") != null;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return needle.len == 0;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
+    }
+    return false;
 }
 
 fn containsName(list: []const u8, name: []const u8) ?void {

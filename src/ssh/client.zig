@@ -18,6 +18,10 @@ pub const Prompt = struct {
     password: *const fn (ctx: *anyopaque, host: []const u8, user: []const u8) ?[]const u8,
     /// 加密私钥的 passphrase；返回 null 表示跳过这把密钥。
     passphrase: *const fn (ctx: *anyopaque, path: []const u8) ?[]const u8,
+    /// keyboard-interactive 的额外提示（OTP 等）；为空时所有提示都用密码回答。
+    keyboard: ?conn_mod.Conn.KeyboardAsk = null,
+    /// 密码过期时设置新密码。
+    new_password: ?conn_mod.Conn.NewPasswordAsk = null,
 };
 
 pub const Options = struct {
@@ -143,11 +147,11 @@ fn openAuthed(
     try c.service();
 
     var authed = false;
-    if (password_hint) |pw| authed = try authenticatePassword(c, user, pw);
+    if (password_hint) |pw| authed = try authenticatePassword(c, user, pw, prompt);
     if (!authed) authed = try authenticateIdentities(io, alloc, environ, &cfg, c, user, prompt);
     if (!authed) {
         const pw = prompt.password(prompt.ctx, cfg.host_name, user) orelse return error.NoIdentity;
-        authed = try authenticatePassword(c, user, pw);
+        authed = try authenticatePassword(c, user, pw, prompt);
     }
     if (!authed) return error.AuthFailed;
     c.setKeepalive(cfg.server_alive_interval, cfg.server_alive_count_max);
@@ -157,13 +161,15 @@ fn openAuthed(
     return c;
 }
 
-fn authenticatePassword(c: *conn_mod.Conn, user: []const u8, password: []const u8) !bool {
-    c.authPassword(user, password) catch |err| switch (err) {
+fn authenticatePassword(c: *conn_mod.Conn, user: []const u8, password: []const u8, prompt: Prompt) !bool {
+    c.authPassword(user, password, prompt.ctx, prompt.new_password) catch |err| switch (err) {
         error.AuthRejected => {
-            // 很多服务器把密码放在 keyboard-interactive 里；同一次输入只再走这一条。
-            c.authKeyboard(user, password) catch return false;
+            // 很多服务器把密码放在 keyboard-interactive 里；第一个提示用密码，
+            // 后续提示（OTP/二次验证）交给界面输入。
+            c.authKeyboard(user, password, prompt.ctx, prompt.keyboard) catch return false;
             return true;
         },
+        error.PasswordChangeRequired => return error.PasswordChangeRequired,
         else => return err,
     };
     return true;
@@ -464,6 +470,8 @@ pub const Probe = union(enum) {
     changed_host_key,
     revoked_host_key,
     auth_prompt_required,
+    auth_interactive_required,
+    password_change_required,
     auth_failed: AuthFailure,
     failed: []const u8,
 };
@@ -571,11 +579,24 @@ pub fn probe(
 
     c.service() catch return .{ .failed = "认证服务不可用" };
     var authed = false;
-    if (password) |pw| authed = authenticatePassword(c, cfg.user, pw) catch false;
+    var probe_ctx: u8 = 0;
+    const probe_prompt = Prompt{
+        .ctx = &probe_ctx,
+        .hostKey = undefined,
+        .password = undefined,
+        .passphrase = undefined,
+    };
+    if (password) |pw| {
+        authed = authenticatePassword(c, cfg.user, pw, probe_prompt) catch |err| switch (err) {
+            error.PasswordChangeRequired => return .password_change_required,
+            else => false,
+        };
+    }
     if (!authed) authed = authenticateIdentitiesNoPrompt(io, alloc, environ, &cfg, c, cfg.user) catch false;
     if (!authed) {
         // 密钥模式下，加密私钥需要交互输入口令；HTTP 测试没法弹窗，交给连接流程。
         if (password == null and hasEncryptedIdentity(io, alloc, environ, &cfg)) return .auth_prompt_required;
+        if (c.kbdNeedsPrompt()) return .auth_interactive_required;
         var failure = AuthFailure{};
         const methods = c.authMethods();
         failure.len = @min(methods.len, failure.methods.len);
