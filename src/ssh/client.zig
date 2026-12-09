@@ -464,7 +464,29 @@ pub const Probe = union(enum) {
     changed_host_key,
     revoked_host_key,
     auth_prompt_required,
+    auth_failed: AuthFailure,
     failed: []const u8,
+};
+
+pub const AuthFailure = struct {
+    methods: [128]u8 = undefined,
+    len: usize = 0,
+    user: [128]u8 = undefined,
+    user_len: usize = 0,
+    host: [256]u8 = undefined,
+    host_len: usize = 0,
+
+    pub fn allowed(self: *const AuthFailure) []const u8 {
+        return self.methods[0..self.len];
+    }
+
+    pub fn username(self: *const AuthFailure) []const u8 {
+        return self.user[0..self.user_len];
+    }
+
+    pub fn hostname(self: *const AuthFailure) []const u8 {
+        return self.host[0..self.host_len];
+    }
 };
 
 /// 配置里的身份文件是否有加密私钥；用于 HTTP 测试提示用户去连接流程输口令。
@@ -554,7 +576,15 @@ pub fn probe(
     if (!authed) {
         // 密钥模式下，加密私钥需要交互输入口令；HTTP 测试没法弹窗，交给连接流程。
         if (password == null and hasEncryptedIdentity(io, alloc, environ, &cfg)) return .auth_prompt_required;
-        return .{ .failed = "认证失败" };
+        var failure = AuthFailure{};
+        const methods = c.authMethods();
+        failure.len = @min(methods.len, failure.methods.len);
+        @memcpy(failure.methods[0..failure.len], methods[0..failure.len]);
+        failure.user_len = @min(cfg.user.len, failure.user.len);
+        @memcpy(failure.user[0..failure.user_len], cfg.user[0..failure.user_len]);
+        failure.host_len = @min(cfg.host_name.len, failure.host.len);
+        @memcpy(failure.host[0..failure.host_len], cfg.host_name[0..failure.host_len]);
+        return .{ .auth_failed = failure };
     }
 
     c.openExec("true") catch return .{ .failed = "无法打开远程会话" };

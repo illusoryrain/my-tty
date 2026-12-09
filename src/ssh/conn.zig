@@ -91,6 +91,9 @@ pub const Conn = struct {
     host_ca: []u8 = &.{},
     host_key_algo: []const u8 = &.{},
     host_name: []u8 = &.{},
+    /// 最近一次 USERAuth_FAILURE 里服务器允许的方法；用于诊断。
+    auth_methods: [128]u8 = undefined,
+    auth_methods_len: usize = 0,
 
     local_id: u32 = 0,
     term_local: u32 = std.math.maxInt(u32),
@@ -384,6 +387,17 @@ pub const Conn = struct {
         }
     }
 
+    fn recordAuthFailure(self: *Conn, body: []const u8) void {
+        var c = wire.Cursor.init(body);
+        const methods = c.string() catch return;
+        self.auth_methods_len = @min(methods.len, self.auth_methods.len);
+        @memcpy(self.auth_methods[0..self.auth_methods_len], methods[0..self.auth_methods_len]);
+    }
+
+    pub fn authMethods(self: *const Conn) []const u8 {
+        return self.auth_methods[0..self.auth_methods_len];
+    }
+
     fn userauthRequest(self: *Conn, body: []const u8) !void {
         try self.packet(Msg.USERAUTH_REQUEST, body);
         var payload: std.ArrayList(u8) = .empty;
@@ -392,7 +406,10 @@ pub const Conn = struct {
             const typ = try self.readPacket(&payload);
             switch (typ) {
                 Msg.USERAUTH_SUCCESS => return,
-                Msg.USERAUTH_FAILURE => return error.AuthRejected,
+                Msg.USERAUTH_FAILURE => {
+                    self.recordAuthFailure(payload.items[1..]);
+                    return error.AuthRejected;
+                },
                 Msg.USERAUTH_BANNER, Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
                 Msg.DISCONNECT => return error.AuthFailed,
                 else => return error.AuthFailed,
@@ -460,7 +477,10 @@ pub const Conn = struct {
         while (true) {
             const typ = try self.readPacket(&payload);
             switch (typ) {
-                Msg.USERAUTH_FAILURE => return error.AuthRejected,
+                Msg.USERAUTH_FAILURE => {
+                    self.recordAuthFailure(payload.items[1..]);
+                    return error.AuthRejected;
+                },
                 Msg.USERAUTH_PK_OK => break,
                 Msg.USERAUTH_BANNER, Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
                 else => return error.AuthFailed,
@@ -533,7 +553,10 @@ pub const Conn = struct {
             const typ = try self.readPacket(&payload);
             switch (typ) {
                 Msg.USERAUTH_SUCCESS => return,
-                Msg.USERAUTH_FAILURE => return error.AuthRejected,
+                Msg.USERAUTH_FAILURE => {
+                    self.recordAuthFailure(payload.items[1..]);
+                    return error.AuthRejected;
+                },
                 Msg.USERAUTH_BANNER, Msg.EXT_INFO => continue,
                 Msg.USERAUTH_INFO_REQUEST => {
                     var rc = wire.Cursor.init(payload.items[1..]);

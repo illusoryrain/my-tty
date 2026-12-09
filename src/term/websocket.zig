@@ -28,14 +28,19 @@ pub fn parseControl(scratch: []u8, data: []const u8) !Control {
 }
 
 /// 远程连接的第一帧：{"t":"password","password":"..."}。密钥认证传空字符串。
-fn readPassword(ws: *http.Server.WebSocket, scratch: []u8) ![]const u8 {
+fn readPassword(ws: *http.Server.WebSocket, scratch: []u8, out: []u8) ![]const u8 {
     // 浏览器可能在密码帧前后发 resize 等控制帧；跳过它们，别把连接搞失败。
     while (true) {
         const msg = ws.readSmallMessage() catch return error.PasswordMissing;
         if (msg.opcode != .text) continue;
         const control = parseControl(scratch, msg.data) catch continue;
         if (!std.mem.eql(u8, control.t, "password")) continue;
-        return control.password orelse "";
+        const pw = control.password orelse "";
+        // parseControl 对无转义字符串返回 ws 输入缓冲里的切片；后续读
+        // (例如主机密钥确认) 会覆盖它，所以这里必须复制出来。
+        if (pw.len > out.len) return error.PasswordMissing;
+        @memcpy(out[0..pw.len], pw);
+        return out[0..pw.len];
     }
 }
 
@@ -145,7 +150,8 @@ pub fn serve(
             if (session_id != null) break :blk error.InvalidSshParams;
             // 远程连接只有一次握手：第一帧必须带密码（密钥认证传空字符串）。
             var password_scratch: [8192]u8 = undefined;
-            const password = readPassword(ws, &password_scratch) catch break :blk error.InvalidSshParams;
+            var password_buf: [8192]u8 = undefined;
+            const password = readPassword(ws, &password_scratch, &password_buf) catch break :blk error.InvalidSshParams;
             var prompt = WsPrompt{ .ws = ws };
             const iface = ssh_client.Prompt{
                 .ctx = &prompt,

@@ -172,6 +172,21 @@ pub fn handleTest(
             .reason = "auth_prompt_required",
             .@"error" = "私钥已加密；点击“连接”后会提示输入口令。",
         }),
+        .auth_failed => |failure| {
+            const methods = failure.allowed();
+            var buf: [512]u8 = undefined;
+            const message = if (methods.len == 0)
+                std.fmt.bufPrint(&buf, "认证失败：{s}@{s}（服务器没有接受密码或密钥）", .{ failure.username(), failure.hostname() }) catch
+                    "认证失败：服务器没有接受密码或密钥"
+            else
+                std.fmt.bufPrint(&buf, "认证失败：{s}@{s} 未通过（服务器允许：{s}）", .{ failure.username(), failure.hostname(), methods }) catch
+                    "认证失败：服务器没有接受密码或密钥";
+            return api_response.respondJson(request, gpa, .ok, .{
+                .ok = false,
+                .reason = "auth_failed",
+                .@"error" = message,
+            });
+        },
         .failed => |message| api_response.respondJson(request, gpa, .ok, .{ .ok = false, .@"error" = message }),
     };
 }
