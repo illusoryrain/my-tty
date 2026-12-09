@@ -160,16 +160,20 @@ export function connectPane(pane) {
         });
         return;
       }
-      // 没有可用的密钥/agent 时服务端才要密码；已有密码就直接回答。
+      // 服务器要求密码：有已输入的密码就直接回答；否则（密钥模式或第二因子）弹窗。
       if (pane.remotePassword) {
         try {
           ws.send(JSON.stringify({ t: "password", password: pane.remotePassword }));
         } catch (_) {}
       } else {
-        pane.sessionId = null;
-        pane.reconnect = () => requestRemotePassword(pane);
-        setPaneStatus(pane, "需要密码（点击重连）", "error");
-        ws.close();
+        const who = [msg.user, msg.host].filter(Boolean).join("@");
+        askSecret("SSH 密码", who ? `输入 ${who} 的密码` : "请输入密码").then((value) => {
+          if (pane.ws !== ws) return;
+          const password = typeof value === "string" ? value : "";
+          try {
+            ws.send(JSON.stringify({ t: "password", password }));
+          } catch (_) {}
+        });
       }
       return;
     }

@@ -93,9 +93,12 @@ pub const Conn = struct {
     host_ca: []u8 = &.{},
     host_key_algo: []const u8 = &.{},
     host_name: []u8 = &.{},
-    /// 最近一次 USERAuth_FAILURE 里服务器允许的方法；用于诊断。
+    /// 最近一次 USERAuth_FAILURE 里服务器允许的方法；用于诊断与选择下一步。
     auth_methods: [128]u8 = undefined,
     auth_methods_len: usize = 0,
+    /// 最近一次 USERAuth_FAILURE 的 partial success：服务器已接受一个因子，
+    /// 还要求继续完成剩下的因子（如 publickey+password）。
+    auth_partial: bool = false,
     /// 键盘交互遇到了无法用已知密码回答的提示（OTP 等）。
     kbd_needs_prompt: bool = false,
 
@@ -396,10 +399,42 @@ pub const Conn = struct {
         const methods = c.string() catch return;
         self.auth_methods_len = @min(methods.len, self.auth_methods.len);
         @memcpy(self.auth_methods[0..self.auth_methods_len], methods[0..self.auth_methods_len]);
+        self.auth_partial = c.boolean() catch false;
     }
 
     pub fn authMethods(self: *const Conn) []const u8 {
         return self.auth_methods[0..self.auth_methods_len];
+    }
+
+    pub fn authPartial(self: *const Conn) bool {
+        return self.auth_partial;
+    }
+
+    /// 发送 method=none 的请求，拿到服务器要求的认证方法列表。
+    /// 返回 true 表示服务器直接接受了 none（例如无密码账户）。
+    pub fn beginAuth(self: *Conn, user: []const u8) !bool {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.string(user);
+        try w.string("ssh-connection");
+        try w.string("none");
+        try self.packet(Msg.USERAUTH_REQUEST, w.items());
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.USERAUTH_SUCCESS => return true,
+                Msg.USERAUTH_FAILURE => {
+                    self.recordAuthFailure(payload.items[1..]);
+                    return false;
+                },
+                Msg.USERAUTH_BANNER, Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
+                Msg.DISCONNECT => return error.AuthFailed,
+                else => return error.AuthFailed,
+            }
+        }
     }
 
     pub fn kbdNeedsPrompt(self: *const Conn) bool {

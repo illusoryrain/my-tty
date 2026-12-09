@@ -146,13 +146,7 @@ fn openAuthed(
     try verifyHostKey(io, alloc, environ, &cfg, c, prompt, port);
     try c.service();
 
-    var authed = false;
-    if (password_hint) |pw| authed = try authenticatePassword(c, user, pw, prompt);
-    if (!authed) authed = try authenticateIdentities(io, alloc, environ, &cfg, c, user, prompt);
-    if (!authed) {
-        const pw = prompt.password(prompt.ctx, cfg.host_name, user) orelse return error.NoIdentity;
-        authed = try authenticatePassword(c, user, pw, prompt);
-    }
+    const authed = try authenticate(io, alloc, environ, &cfg, c, user, password_hint, prompt, true);
     if (!authed) return error.AuthFailed;
     c.setKeepalive(cfg.server_alive_interval, cfg.server_alive_count_max);
 
@@ -161,18 +155,110 @@ fn openAuthed(
     return c;
 }
 
-fn authenticatePassword(c: *conn_mod.Conn, user: []const u8, password: []const u8, prompt: Prompt) !bool {
+const AuthOutcome = enum { success, rejected, partial };
+
+const AuthMethod = enum {
+    password,
+    publickey,
+    keyboard,
+
+    fn wireName(self: AuthMethod) []const u8 {
+        return switch (self) {
+            .password => "password",
+            .publickey => "publickey",
+            .keyboard => "keyboard-interactive",
+        };
+    }
+};
+
+const password_order = [_]AuthMethod{ .password, .keyboard, .publickey };
+const key_order = [_]AuthMethod{ .publickey, .keyboard, .password };
+
+/// 按服务器 name-list 指定的顺序完成认证。partial success 表示一个因子已通过，
+/// 列表已换成下一个因子；这里只做列表里的方法，不会把几种认证各盲试一遍。
+fn authenticate(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    c: *conn_mod.Conn,
+    user: []const u8,
+    password_hint: ?[]const u8,
+    prompt: Prompt,
+    allow_prompt: bool,
+) !bool {
+    if (try c.beginAuth(user)) return true;
+
+    var password = password_hint;
+    var tried_password = false;
+    var tried_keys = false;
+    var tried_keyboard = false;
+
+    while (true) {
+        const methods = c.authMethods();
+        const order = if (password_hint != null) password_order else key_order;
+
+        var choice: ?AuthMethod = null;
+        for (order) |candidate| {
+            const used = switch (candidate) {
+                .password => tried_password,
+                .publickey => tried_keys,
+                .keyboard => tried_keyboard,
+            };
+            if (!used and containsMethod(methods, candidate.wireName())) {
+                choice = candidate;
+                break;
+            }
+        }
+        const method = choice orelse return false;
+
+        const outcome = switch (method) {
+            .password => blk: {
+                tried_password = true;
+                if (password == null) {
+                    if (!allow_prompt) return error.AuthPromptRequired;
+                    password = prompt.password(prompt.ctx, cfg.host_name, user) orelse return false;
+                }
+                break :blk try passwordOnce(c, user, password.?, prompt);
+            },
+            .publickey => blk: {
+                tried_keys = true;
+                break :blk try authenticateIdentities(io, alloc, environ, cfg, c, user, prompt);
+            },
+            .keyboard => blk: {
+                tried_keyboard = true;
+                break :blk try keyboardOnce(c, user, password, prompt);
+            },
+        };
+
+        // 成功结束；partial 表示列表已换成下一个因子，继续；rejected 表示
+        // 这个方法已排除，下一轮选列表里剩下的方法。
+        if (outcome == .success) return true;
+    }
+}
+
+fn containsMethod(methods: []const u8, name: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, methods, ',');
+    while (it.next()) |item| {
+        if (std.mem.eql(u8, item, name)) return true;
+    }
+    return false;
+}
+
+fn passwordOnce(c: *conn_mod.Conn, user: []const u8, password: []const u8, prompt: Prompt) !AuthOutcome {
     c.authPassword(user, password, prompt.ctx, prompt.new_password) catch |err| switch (err) {
-        error.AuthRejected => {
-            // 很多服务器把密码放在 keyboard-interactive 里；第一个提示用密码，
-            // 后续提示（OTP/二次验证）交给界面输入。
-            c.authKeyboard(user, password, prompt.ctx, prompt.keyboard) catch return false;
-            return true;
-        },
-        error.PasswordChangeRequired => return error.PasswordChangeRequired,
+        error.AuthRejected => return if (c.authPartial()) .partial else .rejected,
         else => return err,
     };
-    return true;
+    return .success;
+}
+
+fn keyboardOnce(c: *conn_mod.Conn, user: []const u8, password: ?[]const u8, prompt: Prompt) !AuthOutcome {
+    c.authKeyboard(user, password, prompt.ctx, prompt.keyboard) catch |err| switch (err) {
+        error.AuthRejected => return if (c.authPartial()) .partial else .rejected,
+        else => return err,
+    };
+    return .success;
 }
 
 fn verifyHostKey(
@@ -295,7 +381,7 @@ fn authenticateIdentities(
     c: *conn_mod.Conn,
     user: []const u8,
     prompt: Prompt,
-) !bool {
+) !AuthOutcome {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -321,10 +407,13 @@ fn authenticateIdentities(
                 };
                 var sctx = S{ .a = a, .arena = arena, .key_blob = id.blob, .rsa = std.mem.eql(u8, algo, "rsa-sha2-256") };
                 c.authPublicKeyBlob(user, id.blob, algo, algo, &sctx, S.sign) catch |err| switch (err) {
-                    error.AuthRejected => continue,
-                    else => continue,
+                    error.AuthRejected => {
+                        if (c.authPartial()) return .partial;
+                        continue;
+                    },
+                    else => return err,
                 };
-                return true;
+                return .success;
             }
         }
     }
@@ -350,38 +439,28 @@ fn authenticateIdentities(
             },
             else => continue,
         };
-        if (try authWithCert(io, arena, cfg, c, user, key, path)) return true;
+        switch (try authWithCert(io, arena, cfg, c, user, key, path)) {
+            .success => return .success,
+            .partial => return .partial,
+            .rejected => {},
+        }
         c.authPublicKey(user, key) catch |err| switch (err) {
-            error.AuthRejected => continue,
-            else => continue,
+            error.AuthRejected => {
+                if (c.authPartial()) return .partial;
+                continue;
+            },
+            else => return err,
         };
-        return true;
+        return .success;
     }
-    return false;
-}
-
-/// probe 场景没有交互能力：只尝试未加密的密钥。
-fn authenticateIdentitiesNoPrompt(
-    io: Io,
-    alloc: std.mem.Allocator,
-    environ: std.process.Environ,
-    cfg: *const config.Resolved,
-    c: *conn_mod.Conn,
-    user: []const u8,
-) !bool {
-    return authenticateIdentities(io, alloc, environ, cfg, c, user, .{
-        .ctx = @ptrCast(@constCast(&c)),
-        .hostKey = undefined,
-        .password = undefined,
-        .passphrase = noPassphrase,
-    });
+    return .rejected;
 }
 
 fn noPassphrase(_: *anyopaque, _: []const u8) ?[]const u8 {
     return null;
 }
 
-/// 有匹配的用户证书就用证书认证，否则返回 false 交给普通公钥。
+/// 有匹配的用户证书就用证书认证；没有匹配的证书返回 rejected，交给普通公钥。
 fn authWithCert(
     io: Io,
     arena: std.mem.Allocator,
@@ -390,11 +469,11 @@ fn authWithCert(
     user: []const u8,
     key: keys.PrivateKey,
     key_path: []const u8,
-) !bool {
+) !AuthOutcome {
     var candidates: std.ArrayList([]const u8) = .empty;
     defer candidates.deinit(arena);
     for (cfg.certificate_files.items) |p| try candidates.append(arena, p);
-    const default = std.fmt.allocPrint(arena, "{s}-cert.pub", .{key_path}) catch return false;
+    const default = std.fmt.allocPrint(arena, "{s}-cert.pub", .{key_path}) catch return .rejected;
     try candidates.append(arena, default);
 
     for (candidates.items) |path| {
@@ -403,12 +482,15 @@ fn authWithCert(
         const embedded = keys.certKeyBlob(arena, cert_blob) catch continue;
         if (!std.mem.eql(u8, embedded, key.blob)) continue;
         c.authPublicKeyCert(user, key, cert_blob) catch |err| switch (err) {
-            error.AuthRejected => continue,
-            else => continue,
+            error.AuthRejected => {
+                if (c.authPartial()) return .partial;
+                continue;
+            },
+            else => return err,
         };
-        return true;
+        return .success;
     }
-    return false;
+    return .rejected;
 }
 
 fn sigAlgoForBlob(blob: []const u8) ?[]const u8 {
@@ -578,24 +660,22 @@ pub fn probe(
     }
 
     c.service() catch return .{ .failed = "认证服务不可用" };
-    var authed = false;
+    const encrypted_identity = password == null and hasEncryptedIdentity(io, alloc, environ, &cfg);
     var probe_ctx: u8 = 0;
     const probe_prompt = Prompt{
         .ctx = &probe_ctx,
         .hostKey = undefined,
         .password = undefined,
-        .passphrase = undefined,
+        .passphrase = noPassphrase,
     };
-    if (password) |pw| {
-        authed = authenticatePassword(c, cfg.user, pw, probe_prompt) catch |err| switch (err) {
-            error.PasswordChangeRequired => return .password_change_required,
-            else => false,
-        };
-    }
-    if (!authed) authed = authenticateIdentitiesNoPrompt(io, alloc, environ, &cfg, c, cfg.user) catch false;
+    const authed = authenticate(io, alloc, environ, &cfg, c, cfg.user, password, probe_prompt, false) catch |err| switch (err) {
+        error.PasswordChangeRequired => return .password_change_required,
+        error.AuthPromptRequired => return if (encrypted_identity) .auth_prompt_required else .auth_interactive_required,
+        else => return .{ .failed = "认证失败" },
+    };
     if (!authed) {
         // 密钥模式下，加密私钥需要交互输入口令；HTTP 测试没法弹窗，交给连接流程。
-        if (password == null and hasEncryptedIdentity(io, alloc, environ, &cfg)) return .auth_prompt_required;
+        if (encrypted_identity) return .auth_prompt_required;
         if (c.kbdNeedsPrompt()) return .auth_interactive_required;
         var failure = AuthFailure{};
         const methods = c.authMethods();

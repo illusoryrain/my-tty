@@ -272,6 +272,7 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
   - 主机密钥：`ssh-ed25519`、`ecdsa-sha2-nistp256`、`rsa-sha2-256` 及对应的
     OpenSSH 主机证书。
   - 用户认证：password、keyboard-interactive（支持多轮提示，OTP/二次验证会逐条弹窗）、
+    多因子认证（按服务器的 `AuthenticationMethods` 顺序完成，如 publickey+password）、
     密码过期时设置新密码、ssh-agent、`ssh-ed25519`/`ecdsa-sha2-nistp256`/
     `rsa-sha2-256` 私钥（含 passphrase 加密的 `openssh-key-v1`）以及用户证书。
   - `~/.ssh/config`：`Host`/`Match`（all/host/originalhost/user）、`Include`、`HostName`、

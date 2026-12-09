@@ -328,9 +328,10 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
   - Host keys `ssh-ed25519`, `ecdsa-sha2-nistp256`, `rsa-sha2-256` and their
     OpenSSH host certificates.
   - Auth: password, keyboard-interactive with multi-round prompts (OTP/2FA gets
-    one dialog per prompt), expired-password change, ssh-agent, `ssh-ed25519` /
-    `ecdsa-sha2-nistp256` / `rsa-sha2-256` keys (including passphrase-protected
-    `openssh-key-v1`) and user certificates.
+    one dialog per prompt), multi-factor in the server's `AuthenticationMethods`
+    order (e.g. publickey+password), expired-password change, ssh-agent,
+    `ssh-ed25519` / `ecdsa-sha2-nistp256` / `rsa-sha2-256` keys (including
+    passphrase-protected `openssh-key-v1`) and user certificates.
   - `~/.ssh/config`: `Host`/`Match` (all/host/originalhost/user), `Include`,
     `HostName`, `User`, `Port`, `IdentityFile`, `CertificateFile`,
     `IdentitiesOnly`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
