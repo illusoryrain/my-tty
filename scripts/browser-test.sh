@@ -3,6 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# SSH 层完全由 src/ssh 实现；出现对系统 ssh 的依赖直接失败。
+if grep -rn "/usr/bin/ssh" src/ >/dev/null 2>&1; then
+  echo "src/ 中不应出现系统 ssh 依赖" >&2
+  exit 1
+fi
+
 PORT="${PORT:-17389}"
 PASSWORD="browser-$(date +%s)"
 ROOT="$(mktemp -d)"

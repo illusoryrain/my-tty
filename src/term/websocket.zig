@@ -3,7 +3,8 @@ const http = std.http;
 const net = std.Io.net;
 const Io = std.Io;
 const session = @import("../session_manager.zig");
-const ssh = @import("../ssh.zig");
+const ssh_client = @import("../ssh/client.zig");
+const ssh_conn = @import("../ssh/conn.zig");
 const pty = @import("../pty.zig");
 const Manager = session.Manager;
 const Attachment = session.Attachment;
@@ -13,6 +14,11 @@ pub const Control = struct {
     cols: ?u16 = null,
     rows: ?u16 = null,
     password: ?[]const u8 = null,
+    accept: ?bool = null,
+    host: ?[]const u8 = null,
+    user: ?[]const u8 = null,
+    fingerprint: ?[]const u8 = null,
+    changed: ?bool = null,
 };
 
 /// 解析一条控制消息。分配只发生在调用方提供的栈缓冲里，消息用完即弃。
@@ -23,12 +29,89 @@ pub fn parseControl(scratch: []u8, data: []const u8) !Control {
 
 /// 远程连接的第一帧：{"t":"password","password":"..."}。密钥认证传空字符串。
 fn readPassword(ws: *http.Server.WebSocket, scratch: []u8) ![]const u8 {
-    const msg = ws.readSmallMessage() catch return error.PasswordMissing;
-    if (msg.opcode != .text) return error.PasswordMissing;
-    const control = parseControl(scratch, msg.data) catch return error.PasswordMissing;
-    if (!std.mem.eql(u8, control.t, "password")) return error.PasswordMissing;
-    return control.password orelse "";
+    // 浏览器可能在密码帧前后发 resize 等控制帧；跳过它们，别把连接搞失败。
+    while (true) {
+        const msg = ws.readSmallMessage() catch return error.PasswordMissing;
+        if (msg.opcode != .text) continue;
+        const control = parseControl(scratch, msg.data) catch continue;
+        if (!std.mem.eql(u8, control.t, "password")) continue;
+        return control.password orelse "";
+    }
 }
+
+const WsPrompt = struct {
+    ws: *http.Server.WebSocket,
+    scratch: [1024]u8 = undefined,
+    pw: [4096]u8 = undefined,
+    pw_len: usize = 0,
+
+    fn sendJson(self: *WsPrompt, comptime T: type, value: T) bool {
+        var buf: [2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        std.json.Stringify.value(value, .{}, &w) catch return false;
+        self.ws.writeMessage(w.buffered(), .text) catch return false;
+        return true;
+    }
+
+    fn hostKey(ctx: *anyopaque, host: []const u8, fingerprint: []const u8, changed: bool) bool {
+        const self: *WsPrompt = @ptrCast(@alignCast(ctx));
+        const Payload = struct {
+            t: []const u8 = "hostkey",
+            host: []const u8,
+            fingerprint: []const u8,
+            changed: bool,
+        };
+        if (!self.sendJson(Payload, Payload{ .host = host, .fingerprint = fingerprint, .changed = changed })) return false;
+        while (true) {
+            const msg = self.ws.readSmallMessage() catch return false;
+            if (msg.opcode != .text) continue;
+            const control = parseControl(&self.scratch, msg.data) catch continue;
+            if (control.accept) |accept| return accept;
+        }
+    }
+
+    fn passphrase(ctx: *anyopaque, path: []const u8) ?[]const u8 {
+        const self: *WsPrompt = @ptrCast(@alignCast(ctx));
+        const Payload = struct {
+            t: []const u8 = "authprompt",
+            kind: []const u8 = "passphrase",
+            path: []const u8,
+        };
+        if (!self.sendJson(Payload, Payload{ .path = path })) return null;
+        while (true) {
+            const msg = self.ws.readSmallMessage() catch return null;
+            if (msg.opcode != .text) continue;
+            const control = parseControl(&self.scratch, msg.data) catch continue;
+            if (!std.mem.eql(u8, control.t, "password")) continue;
+            const pw = control.password orelse continue;
+            if (pw.len > self.pw.len) return null;
+            @memcpy(self.pw[0..pw.len], pw);
+            self.pw_len = pw.len;
+            return self.pw[0..pw.len];
+        }
+    }
+
+    fn password(ctx: *anyopaque, host: []const u8, user: []const u8) ?[]const u8 {
+        const self: *WsPrompt = @ptrCast(@alignCast(ctx));
+        const Payload = struct {
+            t: []const u8 = "authprompt",
+            host: []const u8,
+            user: []const u8,
+        };
+        if (!self.sendJson(Payload, Payload{ .host = host, .user = user })) return null;
+        while (true) {
+            const msg = self.ws.readSmallMessage() catch return null;
+            if (msg.opcode != .text) continue;
+            const control = parseControl(&self.scratch, msg.data) catch continue;
+            if (!std.mem.eql(u8, control.t, "password")) continue;
+            const pw = control.password orelse continue;
+            if (pw.len > self.pw.len) return null;
+            @memcpy(self.pw[0..pw.len], pw);
+            self.pw_len = pw.len;
+            return self.pw[0..pw.len];
+        }
+    }
+};
 
 /// 接管一条已升级的 WebSocket：attach 到会话、转发输入与 resize，断开时 detach。
 pub fn serve(
@@ -63,11 +146,27 @@ pub fn serve(
             // 远程连接只有一次握手：第一帧必须带密码（密钥认证传空字符串）。
             var password_scratch: [8192]u8 = undefined;
             const password = readPassword(ws, &password_scratch) catch break :blk error.InvalidSshParams;
-            const params = ssh.Params{
-                .host = target,
-                .password = if (password.len > 0) password else null,
+            var prompt = WsPrompt{ .ws = ws };
+            const iface = ssh_client.Prompt{
+                .ctx = &prompt,
+                .hostKey = WsPrompt.hostKey,
+                .password = WsPrompt.password,
+                .passphrase = WsPrompt.passphrase,
             };
-            break :blk manager.attachSsh(&att, params, offset);
+            const conn = ssh_client.establish(
+                io,
+                manager.gpa,
+                manager.cfg.environ,
+                .{ .alias = target },
+                iface,
+                if (password.len > 0) password else null,
+            ) catch |err| break :blk err;
+            manager.attachRemote(&att, conn, offset) catch |err| {
+                conn.deinit();
+                manager.gpa.destroy(conn);
+                break :blk err;
+            };
+            break :blk {};
         }
         break :blk manager.attach(
             &att,
@@ -78,6 +177,10 @@ pub fn serve(
     };
     attach_result catch |err| {
         const body = switch (err) {
+            error.HostKeyRejected, error.HostKeyChanged => "{\"t\":\"error\",\"reason\":\"hostkey_rejected\"}",
+            error.NoIdentity, error.AuthFailed => "{\"t\":\"error\",\"reason\":\"auth_failed\"}",
+            error.ConnectFailed => "{\"t\":\"error\",\"reason\":\"connect_failed\"}",
+            error.UnsupportedKeyword, error.UnsupportedMatch => "{\"t\":\"error\",\"reason\":\"ssh_config_unsupported\"}", 
             error.TooManySessions => "{\"t\":\"error\",\"reason\":\"too_many_sessions\"}",
             error.SessionBusy => "{\"t\":\"error\",\"reason\":\"session_busy\"}",
             error.PtySpawnFailed => "{\"t\":\"error\",\"reason\":\"pty_failed\"}",

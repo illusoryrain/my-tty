@@ -136,7 +136,7 @@ fileList.addEventListener("drop", (ev) => {
 
 // 应用内弹窗：value 为 null 时是确认框，否则是文本输入框。
 // 文本输入返回输入值，取消返回 null；确认返回 true，取消返回 false。
-function showPrompt({ title, message = "", value = null, okLabel = "确定", danger = false }) {
+function showPrompt({ title, message = "", value = null, okLabel = "确定", danger = false, secret = false }) {
   return new Promise((resolve) => {
     const previous = document.activeElement;
     const isInput = value !== null;
@@ -148,6 +148,7 @@ function showPrompt({ title, message = "", value = null, okLabel = "确定", dan
     promptInput.hidden = !isInput;
     promptOk.textContent = okLabel;
     promptOk.classList.toggle("danger", danger);
+    promptInput.type = secret ? "password" : "text";
     promptInput.value = isInput ? value : "";
     promptError.textContent = "";
     promptOverlay.hidden = false;
@@ -166,7 +167,7 @@ function showPrompt({ title, message = "", value = null, okLabel = "确定", dan
       event.preventDefault();
       if (!isInput) return finish(true);
       if (!promptInput.value) {
-        promptError.textContent = "名字不能为空";
+        promptError.textContent = secret ? "不能为空" : "名字不能为空";
         promptInput.focus();
         return;
       }
@@ -194,6 +195,11 @@ function askText(title, initial = "") {
 // 替代原生 confirm()：风格一致，也不会被移动端/iframe 拦截。
 export function askConfirm(title, message, okLabel = "确定", danger = false) {
   return showPrompt({ title, message, okLabel, danger });
+}
+
+/// 私钥口令输入：同一套弹窗，输入框遮蔽。
+export function askSecret(title, message = "") {
+  return showPrompt({ title, message, value: "", secret: true });
 }
 
 export async function newFile() {

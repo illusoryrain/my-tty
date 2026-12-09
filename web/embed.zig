@@ -16,6 +16,7 @@ pub const js_terminal_pane = @embedFile("js/terminal-pane.js");
 pub const js_terminal_connection = @embedFile("js/terminal-connection.js");
 pub const js_pane_layout = @embedFile("js/pane-layout.js");
 pub const js_file_api = @embedFile("js/file-api.js");
+pub const js_file_source = @embedFile("js/file-source.js");
 pub const js_file_browser = @embedFile("js/file-browser.js");
 pub const js_file_transfer = @embedFile("js/file-transfer.js");
 pub const js_file_actions = @embedFile("js/file-actions.js");

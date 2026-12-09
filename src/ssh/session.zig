@@ -1,0 +1,163 @@
+//! 把 ssh.Conn 接到终端会话抽象上。
+
+const std = @import("std");
+const state = @import("../session_state.zig");
+const sftp = @import("sftp.zig");
+const conn_mod = @import("conn.zig");
+
+pub fn remote(c: *conn_mod.Conn) state.Remote {
+    return .{
+        .ctx = c,
+        .cwd = cwd,
+        .resize = resize,
+        .stop = stop,
+        .destroy = destroy,
+    };
+}
+
+fn cwd(ctx: *anyopaque, buf: []u8) ?usize {
+    const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
+    return c.cwdCopy(buf);
+}
+
+const ResizeCmd = struct {
+    cmd: conn_mod.Command,
+    cols: u16,
+    rows: u16,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *ResizeCmd = @fieldParentPtr("cmd", cmd);
+        try c.resize(self.cols, self.rows);
+    }
+};
+
+fn resize(ctx: *anyopaque, cols: u16, rows: u16) void {
+    const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
+    var rc = ResizeCmd{ .cmd = .{ .run = ResizeCmd.run }, .cols = cols, .rows = rows };
+    c.submit(&rc.cmd) catch {};
+}
+
+fn stop(ctx: *anyopaque) void {
+    const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
+    c.stop();
+}
+
+fn destroy(ctx: *anyopaque) void {
+    const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
+    const alloc = c.alloc;
+    c.deinit();
+    alloc.destroy(c);
+}
+
+pub const ListCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    arena: std.mem.Allocator,
+    names: []sftp.Name = &.{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *ListCmd = @fieldParentPtr("cmd", cmd);
+        self.names = try c.sftpList(self.path, self.arena);
+    }
+};
+
+pub const ReadCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    max: usize,
+    arena: std.mem.Allocator,
+    data: []u8 = &.{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *ReadCmd = @fieldParentPtr("cmd", cmd);
+        self.data = try c.sftpRead(self.path, self.max, self.arena);
+    }
+};
+
+pub const WriteCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    data: []const u8,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *WriteCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpWrite(self.path, self.data);
+    }
+};
+
+pub const WriteExclusiveCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    data: []const u8,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *WriteExclusiveCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpWriteExclusive(self.path, self.data);
+    }
+};
+
+pub const StatCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    attrs: sftp.Attrs = .{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *StatCmd = @fieldParentPtr("cmd", cmd);
+        self.attrs = try c.sftpStat(self.path);
+    }
+};
+
+pub const LstatCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    attrs: sftp.Attrs = .{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *LstatCmd = @fieldParentPtr("cmd", cmd);
+        self.attrs = try c.sftpLstat(self.path);
+    }
+};
+
+pub const MkdirCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *MkdirCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpMkdir(self.path);
+    }
+};
+
+pub const DeleteCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    is_dir: bool,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *DeleteCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpOp(if (self.is_dir) sftp.FXP.RMDIR else sftp.FXP.REMOVE, self.path);
+    }
+};
+
+pub const RenameCmd = struct {
+    cmd: conn_mod.Command,
+    from: []const u8,
+    to: []const u8,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *RenameCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpRename(self.from, self.to);
+    }
+};
+
+pub const ChmodCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    mode: u32,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *ChmodCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpSetMode(self.path, self.mode);
+    }
+};
+

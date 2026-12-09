@@ -3,6 +3,7 @@ import { started } from "./authentication.js";
 import { copyText } from "./clipboard.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { fitPane, layout } from "./pane-layout.js";
+import { setFileSource } from "./file-source.js";
 import { activateTab, activeTab, closeTab, tabs } from "./tab-bar.js";
 import { connectPane, sendInput, sendResize, stopHeartbeat } from "./terminal-connection.js";
 import { closePaneSearch, openPaneSearch, runPaneSearch } from "./terminal-search.js";
@@ -30,6 +31,17 @@ export function switchPanes(tab) {
       ? tab.activePane
       : tab.panes[tab.panes.length - 1] || null
     : null;
+}
+
+/// 文件面板跟随当前分屏：远程分屏（已完成握手）操作远程文件，其余操作本地。
+export function syncFileSource() {
+  const pane = activePane;
+  // 恢复出来的远程会话要等 WebSocket 确认存活后再绑定文件源，否则会拿旧会话 id 去请求。
+  if (pane && pane.remoteTarget && pane.sessionId && pane.alive) {
+    setFileSource({ kind: "ssh", conn: pane.sessionId, path: pane.cwd || "" });
+  } else {
+    setFileSource({ kind: "local" });
+  }
 }
 
 export function captureActivePane(tab) {
@@ -382,6 +394,7 @@ function focusPane(pane) {
   activePane = pane;
   if (pane.tab) pane.tab.activePane = pane;
   for (const p of panes) p.el.classList.toggle("active", p === pane);
+  syncFileSource();
   if (cwdSyncEnabled && pane.cwd) syncFilesToCwd(pane.cwd);
   pane.term.focus();
 }

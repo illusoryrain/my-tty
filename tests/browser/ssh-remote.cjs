@@ -55,7 +55,7 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
 
   await page.click("#ssh-test");
   await page.waitForFunction(
-    () => document.getElementById("ssh-connect-error").textContent.includes("Connection refused"),
+    () => document.getElementById("ssh-connect-error").textContent.includes("连接失败"),
     null,
     { timeout: 15000 }
   );

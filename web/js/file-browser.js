@@ -3,6 +3,7 @@ import { api, joinPath, notice, parentOf } from "./file-api.js";
 import { requestCwd } from "./terminal-connection.js";
 import { activePane } from "./terminal-pane.js";
 import { baseName } from "./text-editor.js";
+import { fileSource, onFileSource } from "./file-source.js";
 
 export let currentDir = "";
 export const treeExpanded = new Set([""]);
@@ -30,6 +31,22 @@ function dataCost(data) {
   for (const entry of data.entries) bytes += entryCost(entry);
   return bytes;
 }
+
+onFileSource((src) => {
+  // 换了数据源：旧树的缓存全部作废，回到该源的 cwd（或根）。
+  for (const key of [...treeChildren.keys()]) cacheDelete(key);
+  treeExpanded.clear();
+  treeExpanded.add("");
+  treeLoads.clear();
+  treeLoading.clear();
+  treeRootError = false;
+  currentDir = "";
+  resetTreeViewport();
+  if (!filesEl.hidden) {
+    applyDir(src.path || "", true, true);
+    refreshFiles();
+  }
+});
 
 function cacheDelete(path) {
   const prev = treeChildren.get(path);
@@ -419,10 +436,13 @@ function renderCrumbs() {
   for (let i = 0; i < parts.length; i += 1) {
     const part = parts[i];
     acc = joinPath(acc, part);
-    const sep = document.createElement("span");
-    sep.textContent = "/";
-    sep.className = "sep";
-    crumbEl.appendChild(sep);
+    // 根按钮本身已经是“/”，第一级前不要再加分隔符。
+    if (i > 0) {
+      const sep = document.createElement("span");
+      sep.textContent = "/";
+      sep.className = "sep";
+      crumbEl.appendChild(sep);
+    }
 
     const btn = document.createElement("button");
     btn.type = "button";

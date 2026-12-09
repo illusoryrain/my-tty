@@ -12,6 +12,15 @@ test {
     _ = @import("config.zig");
     _ = @import("pty.zig");
     _ = @import("ssh.zig");
+    _ = @import("ssh/wire.zig");
+    _ = @import("ssh/keys.zig");
+    _ = @import("ssh/sftp.zig");
+    _ = @import("ssh/transport.zig");
+    _ = @import("ssh/conn.zig");
+    _ = @import("ssh/known_hosts.zig");
+    _ = @import("ssh/config.zig");
+    _ = @import("ssh/agent.zig");
+    _ = @import("ssh/tests.zig");
     _ = @import("session_manager.zig");
     _ = @import("session_state.zig");
     _ = @import("http_request.zig");

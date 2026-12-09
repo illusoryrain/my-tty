@@ -26,7 +26,8 @@ const posix = std.posix;
 const Io = std.Io;
 
 const pty = @import("pty.zig");
-const ssh = @import("ssh.zig");
+const ssh_conn = @import("ssh/conn.zig");
+const ssh_session = @import("ssh/session.zig");
 const config = @import("config.zig");
 const process = @import("term/process_cleanup.zig");
 const ids = @import("term/protocol_ids.zig");
@@ -37,7 +38,7 @@ const auth = @import("auth.zig");
 const Allocator = std.mem.Allocator;
 const state = @import("session_state.zig");
 pub const Attachment = state.Attachment;
-const Session = state.Session;
+pub const Session = state.Session;
 const sendTakenOver = state.sendTakenOver;
 const sendCwd = state.sendCwd;
 const pump = state.pump;
@@ -246,24 +247,23 @@ pub const Manager = struct {
                 }
             }
             if (mode == .remote) return error.RemoteSessionExpired;
-            break :blk try self.createLocked(att.auth_session, null);
+            break :blk try self.createLocked(att.auth_session);
         };
 
         try self.attachSessionLocked(att, session, offset);
     }
 
-    /// 新建 SSH 会话并立即 attach。manager 锁一直持有，ssh 进程不会在
-    /// “创建”和“attach”之间被回收。
-    pub fn attachSsh(
+    /// 接管一条已经完成认证、打开 PTY 通道的 SSH 连接。
+    pub fn attachRemote(
         self: *Manager,
         att: *Attachment,
-        params: ssh.Params,
+        conn: *ssh_conn.Conn,
         offset: u64,
     ) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const session = try self.createLocked(att.auth_session, params);
+        const session = try self.createRemoteLocked(att.auth_session, conn);
         errdefer self.destroyLocked(session);
         try self.attachSessionLocked(att, session, offset);
     }
@@ -447,7 +447,11 @@ pub const Manager = struct {
         self.mutex.lockUncancelable(self.io);
         for (self.sessions.items) |s| {
             s.stopping.store(true, .release);
-            pids.append(self.gpa, s.child) catch {};
+            if (s.remote) |r| {
+                r.stop(r.ctx);
+            } else {
+                pids.append(self.gpa, s.child) catch {};
+            }
         }
         self.mutex.unlock(self.io);
 
@@ -456,6 +460,10 @@ pub const Manager = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.sessions.items) |s| {
+            if (s.remote) |r| {
+                r.stop(r.ctx);
+                continue;
+            }
             _ = linux.kill(-s.child, .KILL);
             _ = linux.kill(s.child, .KILL);
         }
@@ -486,7 +494,13 @@ pub const Manager = struct {
             // 连接线程还没退干净：只杀 shell，不释放会话结构。
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            for (self.sessions.items) |s| _ = linux.kill(-s.child, .KILL);
+            for (self.sessions.items) |s| {
+                if (s.remote) |r| {
+                    r.stop(r.ctx);
+                    continue;
+                }
+                _ = linux.kill(-s.child, .KILL);
+            }
         }
     }
 
@@ -514,6 +528,21 @@ pub const Manager = struct {
     fn containsLocked(self: *Manager, needle: *Session) bool {
         for (self.sessions.items) |s| if (s == needle) return true;
         return false;
+    }
+
+    /// 取一个会话并持有引用，供跨线程的文件操作使用。
+    pub fn acquireSession(self: *Manager, id: [16]u8) ?*Session {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const s = self.findLocked(id) orelse return null;
+        if (s.closing or s.closed) return null;
+        if (s.remote == null) return null;
+        self.retain(s);
+        return s;
+    }
+
+    pub fn releaseSession(self: *Manager, s: *Session) void {
+        self.release(s);
     }
 
     fn findLocked(self: *Manager, id: [16]u8) ?*Session {
@@ -549,7 +578,7 @@ pub const Manager = struct {
         _ = linux.close(spawned.master);
     }
 
-    fn createLocked(self: *Manager, auth_session: [16]u8, ssh_params: ?ssh.Params) !*Session {
+    fn createLocked(self: *Manager, auth_session: [16]u8) !*Session {
         const cap = self.cfg.max_terminals;
         if (cap != 0 and self.sessions.items.len >= cap) {
             if (self.evictOneLocked()) |victim| {
@@ -559,85 +588,8 @@ pub const Manager = struct {
             }
         }
 
-        var target_owned: ?[]u8 = null;
-        defer if (target_owned) |target| self.gpa.free(target);
-        var config_owned: ?[]u8 = null;
-        defer if (config_owned) |path| self.gpa.free(path);
-        var known_owned: ?[]u8 = null;
-        defer if (known_owned) |path| self.gpa.free(path);
-        var known_opt: ?[]u8 = null;
-        defer if (known_opt) |value| self.gpa.free(value);
-        var port_text: ?[]u8 = null;
-        defer if (port_text) |text| self.gpa.free(text);
-        var askpass: ?[]u8 = null;
-        defer if (askpass) |path| self.gpa.free(path);
-
-        var ssh_argv: [12][]const u8 = undefined;
-        var ssh_argc: usize = 0;
-        var extra_env: [4]pty.EnvVar = undefined;
-        var extra_n: usize = 0;
-
-        if (ssh_params) |params| {
-            std.Io.Dir.accessAbsolute(self.io, ssh.program, .{ .execute = true }) catch
-                return error.SshUnavailable;
-
-            target_owned = if (params.user.len > 0)
-                try std.fmt.allocPrint(self.gpa, "{s}@{s}", .{ params.user, params.host })
-            else
-                try self.gpa.dupe(u8, params.host);
-
-            ssh_argv[ssh_argc] = ssh.program;
-            ssh_argc += 1;
-            // 列表和连接必须读同一个文件；sshd 的默认读取不一定认 $HOME。
-            config_owned = try ssh.configPath(self.io, self.gpa, self.cfg.environ);
-            ssh_argv[ssh_argc] = "-F";
-            ssh_argc += 1;
-            ssh_argv[ssh_argc] = config_owned.?;
-            ssh_argc += 1;
-            known_owned = try ssh.knownHostsPath(self.io, self.gpa, self.cfg.environ);
-            known_opt = try std.fmt.allocPrint(
-                self.gpa,
-                "UserKnownHostsFile={s}",
-                .{known_owned.?},
-            );
-            ssh_argv[ssh_argc] = "-o";
-            ssh_argc += 1;
-            ssh_argv[ssh_argc] = known_opt.?;
-            ssh_argc += 1;
-            if (params.port != 22) {
-                port_text = try std.fmt.allocPrint(self.gpa, "{d}", .{params.port});
-                ssh_argv[ssh_argc] = "-p";
-                ssh_argc += 1;
-                ssh_argv[ssh_argc] = port_text.?;
-                ssh_argc += 1;
-            }
-            if (params.password) |password| {
-                if (password.len > 0) {
-                    askpass = try ssh.askpassPath(self.gpa);
-                    extra_env[0] = .{ .key = "SSH_ASKPASS", .value = askpass.? };
-                    extra_env[1] = .{ .key = "SSH_ASKPASS_REQUIRE", .value = "force" };
-                    extra_env[2] = .{ .key = "MYTTY_SSH_ASKPASS", .value = "1" };
-                    extra_env[3] = .{ .key = "MYTTY_SSH_PASSWORD", .value = password };
-                    extra_n = 4;
-
-                    ssh_argv[ssh_argc] = "-o";
-                    ssh_argc += 1;
-                    ssh_argv[ssh_argc] = "PreferredAuthentications=password,keyboard-interactive";
-                    ssh_argc += 1;
-                }
-            }
-            ssh_argv[ssh_argc] = "-t";
-            ssh_argc += 1;
-            ssh_argv[ssh_argc] = "--";
-            ssh_argc += 1;
-            ssh_argv[ssh_argc] = target_owned.?;
-            ssh_argc += 1;
-        }
-
         const spawned = pty.spawn(self.io, self.gpa, .{
             .shell = self.cfg.shell,
-            .argv = if (ssh_params != null) ssh_argv[0..ssh_argc] else null,
-            .extra_env = if (extra_n > 0) extra_env[0..extra_n] else null,
             .environ = self.cfg.environ,
             .cols = 80,
             .rows = 24,
@@ -691,6 +643,85 @@ pub const Manager = struct {
         return s;
     }
 
+    fn createRemoteLocked(self: *Manager, auth_session: [16]u8, conn: *ssh_conn.Conn) !*Session {
+        const cap = self.cfg.max_terminals;
+        if (cap != 0 and self.sessions.items.len >= cap) {
+            if (self.evictOneLocked()) |victim| {
+                self.destroyLocked(victim);
+            } else {
+                return error.TooManySessions;
+            }
+        }
+
+        const master = conn.start() catch return error.PtySpawnFailed;
+
+        const wake_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        const wake_fd: posix.fd_t = switch (linux.errno(wake_rc)) {
+            .SUCCESS => @intCast(wake_rc),
+            else => -1,
+        };
+
+        const s = self.gpa.create(Session) catch {
+            _ = linux.close(master);
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            return error.OutOfMemory;
+        };
+        const buf = self.gpa.alloc(u8, initial_ring_capacity) catch {
+            self.gpa.destroy(s);
+            _ = linux.close(master);
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            return error.OutOfMemory;
+        };
+
+        var id: [16]u8 = undefined;
+        self.io.random(&id);
+
+        s.* = .{
+            .io = self.io,
+            .gpa = self.gpa,
+            .id = id,
+            .auth_session = auth_session,
+            .master = master,
+            .child = -1,
+            .remote = ssh_session.remote(conn),
+            .buf = buf,
+            .buf_max = ring_capacity,
+            .last_activity_ns = self.now(),
+            .wake_fd = wake_fd,
+        };
+
+        self.sessions.append(self.gpa, s) catch |err| {
+            self.gpa.free(buf);
+            self.gpa.destroy(s);
+            _ = linux.close(master);
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            return err;
+        };
+
+        s.pump_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, pump, .{s}) catch |err| {
+            _ = self.sessions.pop();
+            self.gpa.free(buf);
+            self.gpa.destroy(s);
+            _ = linux.close(master);
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            return err;
+        };
+        s.remote_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, ssh_conn.Conn.loop, .{conn}) catch |err| {
+            _ = self.sessions.pop();
+            s.remote.?.stop(s.remote.?.ctx);
+            s.pump_thread.?.join();
+            self.gpa.free(buf);
+            self.gpa.destroy(s);
+            _ = linux.close(master);
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            return err;
+        };
+
+        const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
+        std.debug.print("远程会话创建 sid={s}\n", .{sid[0..]});
+        return s;
+    }
+
     fn removeLocked(self: *Manager, needle: *Session) bool {
         for (self.sessions.items, 0..) |s, i| {
             if (s == needle) {
@@ -708,20 +739,29 @@ pub const Manager = struct {
         defer s.stop_mutex.unlock(self.io);
 
         if (!s.stopping.load(.acquire)) {
-            // 后台作业会被 job control 拆到新的进程组，单杀 -pid 收不干净；
-            // 先按 session id 扫一遍 /proc，再 HUP shell。
-            if (scan) process.killSessionProcesses(self.io, s.child);
+            if (s.remote) |r| {
+                // 关闭 SSH 通道；owner 线程收起 socketpair，pump 读到 EOF。
+                r.stop(r.ctx);
+            } else {
+                // 后台作业会被 job control 拆到新的进程组，单杀 -pid 收不干净；
+                // 先按 session id 扫一遍 /proc，再 HUP shell。
+                if (scan) process.killSessionProcesses(self.io, s.child);
+                _ = linux.kill(-s.child, .HUP);
+                _ = linux.kill(s.child, .HUP);
+            }
             if (s.wake_fd >= 0) {
                 var one: u64 = 1;
                 _ = linux.write(s.wake_fd, std.mem.asBytes(&one), @sizeOf(u64));
             }
-            _ = linux.kill(-s.child, .HUP);
-            _ = linux.kill(s.child, .HUP);
             s.stopping.store(true, .release);
         }
         if (s.pump_thread) |t| {
             t.join();
             s.pump_thread = null;
+        }
+        if (s.remote_thread) |t| {
+            t.join();
+            s.remote_thread = null;
         }
     }
 
@@ -735,6 +775,7 @@ pub const Manager = struct {
         var scan_all = true;
         for (sessions) |s| {
             if (s.stopping.load(.acquire)) continue;
+            if (s.remote != null) continue;
             pids.append(self.gpa, s.child) catch {
                 scan_all = false;
                 break;
@@ -763,7 +804,10 @@ pub const Manager = struct {
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
         std.debug.print("会话回收 sid={s} pid={d}\n", .{ sid[0..], s.child });
         self.stopSession(s, true);
-        pty.reap(s.child);
+        if (s.remote) |r| {
+            r.destroy(r.ctx);
+            s.remote = null;
+        } else pty.reap(s.child);
         _ = linux.close(s.master);
         if (s.wake_fd >= 0) _ = linux.close(s.wake_fd);
         self.gpa.free(s.buf);

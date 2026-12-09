@@ -4,7 +4,8 @@ import { askConfirm } from "./file-actions.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { captureSplit, fitPane, layout, restoreSplit } from "./pane-layout.js";
 import { flushOutput } from "./terminal-connection.js";
-import { activePane, captureActivePane, clearPanes, createPane, panes, removePane, saveSessions, switchPanes, updateSummary } from "./terminal-pane.js";
+import { activePane, captureActivePane, clearPanes, createPane, panes, removePane, saveSessions, switchPanes, syncFileSource, updateSummary } from "./terminal-pane.js";
+import { setFileSource } from "./file-source.js";
 
 export const tabs = [];
 export let activeTab = null;
@@ -231,8 +232,10 @@ export function activateTab(tab) {
   if (tab.kind === "terminal") {
     switchPanes(tab);
     restoreSplit(tab);
+    syncFileSource();
   } else {
     clearPanes();
+    if (tab.editor && tab.editor.source) setFileSource(tab.editor.source);
   }
 
   tab.el.hidden = false;

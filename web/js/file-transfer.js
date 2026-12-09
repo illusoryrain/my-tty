@@ -2,6 +2,7 @@ import { fileList, uploadProgress, uprogFill, uprogText } from "./app-state.js";
 import { authEpoch, showLogin } from "./authentication.js";
 import { api, joinPath, notice } from "./file-api.js";
 import { currentDir, refreshFiles, revealTreeDir } from "./file-browser.js";
+import { fileSource } from "./file-source.js";
 
 // 下载、归档与上传进度。
 export let uploader = null; // { xhr, url, cancelled }
@@ -15,11 +16,23 @@ function download(url, name) {
   a.remove();
 }
 
+function downloadUrl(path) {
+  const src = fileSource();
+  if (src.kind === "ssh") {
+    return `/api/ssh/fs/download?conn=${encodeURIComponent(src.conn)}&path=${encodeURIComponent(path)}`;
+  }
+  return `/api/fs/download?path=${encodeURIComponent(path)}`;
+}
+
 export function downloadFile(path, name) {
-  download(`/api/fs/download?path=${encodeURIComponent(path)}`, name);
+  download(downloadUrl(path), name);
 }
 
 export function downloadArchive(path, name) {
+  if (fileSource().kind === "ssh") {
+    notice("远程目录暂不支持打包下载，请进入目录后逐个下载", true);
+    return;
+  }
   download(`/api/fs/archive?path=${encodeURIComponent(path)}`, `${name}.tar`);
 }
 
@@ -43,7 +56,12 @@ function uploadOne(file, targetDir, batch) {
   return new Promise((resolve, reject) => {
     const epoch = authEpoch;
     const xhr = new XMLHttpRequest();
-    const url = `/api/fs/upload?path=${encodeURIComponent(joinPath(targetDir, file.name))}`;
+    const src = fileSource();
+    const rel = joinPath(targetDir, file.name);
+    const url =
+      src.kind === "ssh"
+        ? `/api/ssh/fs/upload?conn=${encodeURIComponent(src.conn)}&path=${encodeURIComponent(rel)}`
+        : `/api/fs/upload?path=${encodeURIComponent(rel)}`;
     batch.xhr = xhr;
     xhr.open("PUT", url);
     xhr.responseType = "text";

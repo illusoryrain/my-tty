@@ -1,0 +1,1477 @@
+//! SSH 客户端连接：密钥交换、认证、会话通道、SFTP。
+//!
+//! 一条 Conn 对应一条 TCP 连接和一个 owner 线程。除认证阶段（发生在
+//! WebSocket 线程）外，所有 socket I/O 都只发生在 owner 线程里。
+
+const std = @import("std");
+const Io = std.Io;
+const posix = std.posix;
+const linux = std.os.linux;
+const crypto = std.crypto;
+const Sha256 = crypto.hash.sha2.Sha256;
+const X25519 = crypto.dh.X25519;
+const wire = @import("wire.zig");
+const keys = @import("keys.zig");
+const sftp = @import("sftp.zig");
+const transport = @import("transport.zig");
+
+pub const Msg = struct {
+    pub const DISCONNECT = 1;
+    pub const IGNORE = 2;
+    pub const UNIMPLEMENTED = 3;
+    pub const DEBUG = 4;
+    pub const SERVICE_REQUEST = 5;
+    pub const SERVICE_ACCEPT = 6;
+    pub const EXT_INFO = 7;
+    pub const KEXINIT = 20;
+    pub const NEWKEYS = 21;
+    pub const ECDH_INIT = 30;
+    pub const ECDH_REPLY = 31;
+    pub const USERAUTH_REQUEST = 50;
+    pub const USERAUTH_FAILURE = 51;
+    pub const USERAUTH_SUCCESS = 52;
+    pub const USERAUTH_BANNER = 53;
+    pub const USERAUTH_PK_OK = 60;
+    pub const USERAUTH_INFO_REQUEST = 60;
+    pub const USERAUTH_INFO_RESPONSE = 61;
+    pub const GLOBAL_REQUEST = 80;
+    pub const REQUEST_SUCCESS = 81;
+    pub const REQUEST_FAILURE = 82;
+    pub const CHANNEL_OPEN = 90;
+    pub const CHANNEL_OPEN_CONFIRMATION = 91;
+    pub const CHANNEL_OPEN_FAILURE = 92;
+    pub const CHANNEL_WINDOW_ADJUST = 93;
+    pub const CHANNEL_DATA = 94;
+    pub const CHANNEL_EOF = 96;
+    pub const CHANNEL_CLOSE = 97;
+    pub const CHANNEL_REQUEST = 98;
+    pub const CHANNEL_SUCCESS = 99;
+    pub const CHANNEL_FAILURE = 100;
+};
+
+pub const version = "my-tty_0.2";
+
+const window_size: u32 = 2 * 1024 * 1024;
+const max_packet: u32 = 32 * 1024;
+const kex_algs = [_][]const u8{ "kex-strict-c-v00@openssh.com", "curve25519-sha256" };
+const hostkey_algs = [_][]const u8{
+    "ssh-ed25519",
+    "ssh-ed25519-cert-v01@openssh.com",
+    "rsa-sha2-256",
+    "rsa-sha2-256-cert-v01@openssh.com",
+};
+const cipher_algs = [_][]const u8{"chacha20-poly1305@openssh.com"};
+const mac_algs = [_][]const u8{"hmac-sha2-256"};
+const comp_algs = [_][]const u8{"none"};
+
+pub const OpenError = error{
+    ConnectFailed,
+    BadIdentification,
+    KexFailed,
+    KexAlgorithmMismatch,
+    HostKeyMismatch,
+    AuthFailed,
+    AuthRejected,
+    ChannelFailed,
+    PacketTooLarge,
+    ProtocolError,
+} || std.mem.Allocator.Error;
+
+pub const Conn = struct {
+    alloc: std.mem.Allocator,
+    io: Io,
+    t: transport.Transport,
+
+    v_c: []u8 = &.{},
+    v_s: []u8 = &.{},
+    session_id: [32]u8 = @splat(0),
+    have_session: bool = false,
+    host_key: []u8 = &.{},
+    /// 主机证书的 CA 公钥 blob；普通主机密钥为空。
+    host_ca: []u8 = &.{},
+    host_key_algo: []const u8 = &.{},
+    host_name: []u8 = &.{},
+
+    local_id: u32 = 0,
+    term_local: u32 = std.math.maxInt(u32),
+    term_remote: u32 = 0,
+    term_window: u32 = 0,
+    sftp_local: u32 = std.math.maxInt(u32),
+    sftp_remote: u32 = 0,
+    sftp_window: u32 = 0,
+    sftp_open: bool = false,
+    /// 子系统打不开或中途关闭：后续文件操作直接失败，不再反复开通道。
+    sftp_failed: bool = false,
+
+    /// 终端输出的写入端（pump 从另一端读）与输入的读取端（前端写另一端）。
+    out_fd: posix.fd_t = -1,
+    in_fd: posix.fd_t = -1,
+    wake_fd: posix.fd_t = -1,
+    exit_status: ?u32 = null,
+    closed: bool = false,
+
+    // SFTP 字节流
+    sftp_in: std.ArrayList(u8) = .empty,
+    sftp_next_id: u32 = 1,
+    /// 远程 shell 写下的 pid 文件；用于通过 SFTP 读 /proc/<pid>/cwd。
+    pid_file: ?[]u8 = null,
+    cwd_mutex: Io.Mutex = .init,
+    cwd_buf: [std.fs.max_path_bytes]u8 = undefined,
+    cwd_len: usize = 0,
+    last_cwd_check: i96 = 0,
+    keepalive_interval: u32 = 0,
+    keepalive_count_max: u32 = 3,
+    keepalive_pending: u32 = 0,
+    last_keepalive: i96 = 0,
+
+    /// ProxyJump：跳板机连接与它的转发线程。
+    jump: ?*Conn = null,
+    jump_thread: ?std.Thread = null,
+
+    // owner 线程命令队列
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    commands: std.ArrayList(*Command) = .empty,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+
+    pub fn connect(alloc: std.mem.Allocator, io: Io, host: []const u8, port: u16, timeout_ms: u32) OpenError!Conn {
+        const t = transport.Transport.connect(io, alloc, host, port, timeout_ms) catch return error.ConnectFailed;
+        return initWithTransport(alloc, io, host, t);
+    }
+
+    /// 通过 ProxyJump 桥接的 fd 建立连接。
+    pub fn connectVia(alloc: std.mem.Allocator, io: Io, host: []const u8, t: transport.Transport) OpenError!Conn {
+        return initWithTransport(alloc, io, host, t);
+    }
+
+    fn initWithTransport(alloc: std.mem.Allocator, io: Io, host: []const u8, t: transport.Transport) OpenError!Conn {
+        var self = Conn{ .alloc = alloc, .io = io, .t = t };
+        errdefer self.deinit();
+        self.v_c = try std.fmt.allocPrint(alloc, "SSH-2.0-{s}", .{version});
+        self.host_name = try alloc.dupe(u8, host);
+        const banner = try std.fmt.allocPrint(alloc, "SSH-2.0-{s}\r\n", .{version});
+        defer alloc.free(banner);
+        self.v_s = self.t.handshakeStrings(alloc, banner) catch return error.BadIdentification;
+        return self;
+    }
+
+    pub fn deinit(self: *Conn) void {
+        if (self.jump) |j| {
+            j.stop();
+            if (self.jump_thread) |t| t.join();
+            const a = j.alloc;
+            j.deinit();
+            a.destroy(j);
+            self.jump = null;
+            self.jump_thread = null;
+        }
+        self.commands.deinit(self.alloc);
+        self.sftp_in.deinit(self.alloc);
+        if (self.pid_file) |p| self.alloc.free(p);
+        self.t.deinit();
+        if (self.out_fd >= 0) _ = linux.close(self.out_fd);
+        if (self.in_fd >= 0 and self.in_fd != self.out_fd) _ = linux.close(self.in_fd);
+        if (self.wake_fd >= 0) _ = linux.close(self.wake_fd);
+        if (self.v_c.len > 0) self.alloc.free(self.v_c);
+        if (self.v_s.len > 0) self.alloc.free(self.v_s);
+        if (self.host_key.len > 0) self.alloc.free(self.host_key);
+        if (self.host_ca.len > 0) self.alloc.free(self.host_ca);
+        if (self.host_name.len > 0) self.alloc.free(self.host_name);
+    }
+
+    fn packet(self: *Conn, typ: u8, body: []const u8) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(typ);
+        try w.raw(body);
+        try self.t.writePacket(w.items(), self.alloc);
+    }
+
+    fn readPacket(self: *Conn, payload: *std.ArrayList(u8)) !u8 {
+        try self.t.readPacket(payload, self.alloc);
+        if (payload.items.len == 0) return error.ProtocolError;
+        return payload.items[0];
+    }
+
+    /// 完整的密钥交换。返回服务器主机密钥；调用方负责核对 known_hosts。
+    pub fn kex(self: *Conn) !void {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+
+        const i_c = try self.sendKexInit();
+        defer self.alloc.free(i_c);
+
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            if (typ == Msg.KEXINIT) break;
+            if (typ == Msg.DISCONNECT) return error.KexFailed;
+        }
+        try self.finishKex(payload.items, i_c);
+    }
+
+    /// 服务器在会话中发起重协商（例如达到 RekeyLimit 后）。
+    fn rekey(self: *Conn, server_payload: []const u8) !void {
+        const i_c = try self.sendKexInit();
+        defer self.alloc.free(i_c);
+        try self.finishKex(server_payload, i_c);
+    }
+
+    fn sendKexInit(self: *Conn) ![]u8 {
+        var cookie: [16]u8 = undefined;
+        self.io.random(&cookie);
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.raw(&cookie);
+        try w.nameList(&kex_algs);
+        try w.nameList(&hostkey_algs);
+        try w.nameList(&cipher_algs);
+        try w.nameList(&cipher_algs);
+        try w.nameList(&mac_algs);
+        try w.nameList(&mac_algs);
+        try w.nameList(&comp_algs);
+        try w.nameList(&comp_algs);
+        try w.nameList(&.{});
+        try w.nameList(&.{});
+        try w.boolean(false);
+        try w.u32be(0);
+        try self.packet(Msg.KEXINIT, w.items());
+
+        // 交换哈希里的 I_C 是完整负载，包含消息类型字节。
+        var full = wire.Writer.init(self.alloc);
+        defer full.deinit();
+        try full.byte(Msg.KEXINIT);
+        try full.raw(w.items());
+        return full.list.toOwnedSlice(self.alloc);
+    }
+
+    fn finishKex(self: *Conn, server_payload: []const u8, i_c: []const u8) !void {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+
+        const i_s = server_payload;
+        var c = wire.Cursor.init(server_payload[1..]);
+        _ = try c.fixed(16); // cookie
+        const server_kex = try c.string();
+        const server_hostkey = try c.string();
+        const server_cipher_c2s = try c.string();
+        const server_cipher_s2c = try c.string();
+        _ = try c.string(); // mac c2s
+        _ = try c.string(); // mac s2c
+        const server_comp_c2s = try c.string();
+        const server_comp_s2c = try c.string();
+        _ = try c.string();
+        _ = try c.string();
+        _ = try c.boolean();
+        _ = try c.u32be();
+
+        _ = containsName(server_kex, "curve25519-sha256") orelse return error.KexAlgorithmMismatch;
+        self.host_key_algo = firstCommon(&hostkey_algs, server_hostkey) orelse return error.KexAlgorithmMismatch;
+        _ = firstCommon(&cipher_algs, server_cipher_c2s) orelse return error.KexAlgorithmMismatch;
+        _ = firstCommon(&cipher_algs, server_cipher_s2c) orelse return error.KexAlgorithmMismatch;
+        _ = firstCommon(&comp_algs, server_comp_c2s) orelse return error.KexAlgorithmMismatch;
+        _ = firstCommon(&comp_algs, server_comp_s2c) orelse return error.KexAlgorithmMismatch;
+
+        // ECDH
+        const kp = X25519.KeyPair.generate(self.io);
+        var init_body = wire.Writer.init(self.alloc);
+        defer init_body.deinit();
+        try init_body.string(&kp.public_key);
+        try self.packet(Msg.ECDH_INIT, init_body.items());
+
+        const reply_type = try self.readPacket(&payload);
+        if (reply_type != Msg.ECDH_REPLY) return error.KexFailed;
+        var rc = wire.Cursor.init(payload.items[1..]);
+        const k_s = try rc.string();
+        const q_s = try rc.string();
+        const sig = try rc.string();
+        if (q_s.len != 32) return error.KexFailed;
+
+        const shared = X25519.scalarmult(kp.secret_key, q_s[0..32].*) catch return error.KexFailed;
+        var all_zero = true;
+        for (shared) |b| {
+            if (b != 0) all_zero = false;
+        }
+        if (all_zero) return error.KexFailed;
+
+        // H = HASH(V_C | V_S | I_C | I_S | K_S | Q_C | Q_S | K)
+        var hw = wire.Writer.init(self.alloc);
+        defer hw.deinit();
+        try hw.string(self.v_c);
+        try hw.string(self.v_s);
+        try hw.string(i_c);
+        try hw.string(i_s);
+        try hw.string(k_s);
+        try hw.string(&kp.public_key);
+        try hw.string(q_s);
+        try hw.mpint(&shared);
+        var h: [32]u8 = undefined;
+        Sha256.hash(hw.items(), &h, .{});
+
+        // 重协商必须使用同一把主机密钥；否则说明连接被劫持。
+        if (self.host_key.len > 0) {
+            if (!std.mem.eql(u8, self.host_key, k_s)) return error.HostKeyMismatch;
+        }
+
+        if (isCertAlgo(self.host_key_algo)) {
+            var cert = keys.parseCert(self.alloc, k_s) catch return error.KexFailed;
+            defer cert.deinit();
+            // 服务器用证书内嵌的私钥签名，证书本身再由 CA 签名。
+            try keys.verifySignature(self.alloc, cert.key_blob, sig, &h);
+            const now: u64 = @intCast(@divTrunc(Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_s));
+            try keys.verifyCert(self.alloc, cert, now, self.host_name, true);
+            if (self.host_ca.len == 0) self.host_ca = try self.alloc.dupe(u8, cert.ca_blob);
+            if (self.host_key.len == 0) self.host_key = try self.alloc.dupe(u8, k_s);
+        } else {
+            try keys.verifySignature(self.alloc, k_s, sig, &h);
+            if (self.host_key.len == 0) self.host_key = try self.alloc.dupe(u8, k_s);
+        }
+        if (!self.have_session) {
+            self.session_id = h;
+            self.have_session = true;
+        }
+
+        // 派生方向密钥。chacha 需要 64 字节、无 IV、无 MAC。
+        const c2s = try deriveKey(self.alloc, &shared, &h, &self.session_id, 'C', 64);
+        defer self.alloc.free(c2s);
+        const s2c = try deriveKey(self.alloc, &shared, &h, &self.session_id, 'D', 64);
+        defer self.alloc.free(s2c);
+
+        try self.packet(Msg.NEWKEYS, &.{});
+        const nk = try self.readPacket(&payload);
+        if (nk != Msg.NEWKEYS) return error.KexFailed;
+
+        // strict KEX 会把包序号清零；普通 KEX 则继续沿用（包括首次加密前
+        // 那些明文包的序号）。
+        var send_seq: u32 = 0;
+        var recv_seq: u32 = 0;
+        if (containsName(server_kex, "kex-strict-s-v00@openssh.com") == null) {
+            if (self.t.chacha) |old| {
+                send_seq = old.send_seq;
+                recv_seq = old.recv_seq;
+            } else {
+                send_seq = self.t.plain_send_seq;
+                recv_seq = self.t.plain_recv_seq;
+            }
+        }
+
+        self.t.chacha = .{
+            .send_main = c2s[0..32].*,
+            .send_header = c2s[32..64].*,
+            .recv_main = s2c[0..32].*,
+            .recv_header = s2c[32..64].*,
+            .send_seq = send_seq,
+            .recv_seq = recv_seq,
+        };
+    }
+
+    /// 认证前先请求 ssh-userauth 服务。
+    pub fn service(self: *Conn) !void {
+        var body = wire.Writer.init(self.alloc);
+        defer body.deinit();
+        try body.string("ssh-userauth");
+        try self.packet(Msg.SERVICE_REQUEST, body.items());
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.SERVICE_ACCEPT => return,
+                Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
+                Msg.DISCONNECT => return error.AuthFailed,
+                else => return error.AuthFailed,
+            }
+        }
+    }
+
+    fn userauthRequest(self: *Conn, body: []const u8) !void {
+        try self.packet(Msg.USERAUTH_REQUEST, body);
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.USERAUTH_SUCCESS => return,
+                Msg.USERAUTH_FAILURE => return error.AuthRejected,
+                Msg.USERAUTH_BANNER, Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
+                Msg.DISCONNECT => return error.AuthFailed,
+                else => return error.AuthFailed,
+            }
+        }
+    }
+
+    /// 密码认证（服务端可能把它包在 keyboard-interactive 里，由调用方决定是否用
+    /// 同一密码回应）。
+    pub fn authPassword(self: *Conn, user: []const u8, password: []const u8) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.string(user);
+        try w.string("ssh-connection");
+        try w.string("password");
+        try w.boolean(false);
+        try w.string(password);
+        try self.userauthRequest(w.items());
+    }
+
+    /// 公钥认证：先探测，服务端同意后再签名。
+    pub fn authPublicKey(self: *Conn, user: []const u8, key: keys.PrivateKey) !void {
+        const sig_algo = switch (key.kind) {
+            .ed25519 => "ssh-ed25519",
+            .rsa => "rsa-sha2-256",
+            .ecdsa_p256 => "ecdsa-sha2-nistp256",
+        };
+        const Ctx = struct {
+            key: keys.PrivateKey,
+            alloc: std.mem.Allocator,
+            io: Io,
+            fn sign(ctx: *anyopaque, data: []const u8, algo: []const u8) anyerror![]u8 {
+                const c: *@This() = @ptrCast(@alignCast(ctx));
+                return keys.signBlob(c.alloc, c.key, algo, data, c.io);
+            }
+        };
+        var ctx = Ctx{ .key = key, .alloc = self.alloc, .io = self.io };
+        try self.authPublicKeyBlob(user, key.blob, sig_algo, sig_algo, &ctx, Ctx.sign);
+    }
+
+    pub const SignFn = *const fn (ctx: *anyopaque, data: []const u8, sig_algo: []const u8) anyerror![]u8;
+
+    /// 公钥认证的通用形式：blob 是公钥，sign 负责生成签名 blob。
+    pub fn authPublicKeyBlob(
+        self: *Conn,
+        user: []const u8,
+        blob: []const u8,
+        req_algo: []const u8,
+        sig_algo: []const u8,
+        sign_ctx: *anyopaque,
+        sign: SignFn,
+    ) !void {
+        var probe = wire.Writer.init(self.alloc);
+        defer probe.deinit();
+        try probe.string(user);
+        try probe.string("ssh-connection");
+        try probe.string("publickey");
+        try probe.boolean(false);
+        try probe.string(req_algo);
+        try probe.string(blob);
+        try self.packet(Msg.USERAUTH_REQUEST, probe.items());
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.USERAUTH_FAILURE => return error.AuthRejected,
+                Msg.USERAUTH_PK_OK => break,
+                Msg.USERAUTH_BANNER, Msg.EXT_INFO, Msg.DEBUG, Msg.IGNORE => continue,
+                else => return error.AuthFailed,
+            }
+        }
+
+        // 请求本身从消息类型字节开始；签名覆盖 session_id | 请求。
+        var request = wire.Writer.init(self.alloc);
+        defer request.deinit();
+        try request.byte(Msg.USERAUTH_REQUEST);
+        try request.string(user);
+        try request.string("ssh-connection");
+        try request.string("publickey");
+        try request.boolean(true);
+        try request.string(req_algo);
+        try request.string(blob);
+
+        var signed = wire.Writer.init(self.alloc);
+        defer signed.deinit();
+        try signed.string(&self.session_id);
+        try signed.raw(request.items());
+
+        const signature = try sign(sign_ctx, signed.items(), sig_algo);
+        defer self.alloc.free(signature);
+
+        var req = wire.Writer.init(self.alloc);
+        defer req.deinit();
+        // userauthRequest 会补消息类型字节，这里只放类型之后的字段。
+        try req.raw(request.items()[1..]);
+        try req.string(signature);
+        try self.userauthRequest(req.items());
+    }
+
+    /// 用户名下的 OpenSSH 用户证书：请求里用证书类型和证书 blob，签名用底层密钥。
+    pub fn authPublicKeyCert(self: *Conn, user: []const u8, key: keys.PrivateKey, cert_blob: []const u8) !void {
+        const sig_algo = switch (key.kind) {
+            .ed25519 => "ssh-ed25519",
+            .rsa => "rsa-sha2-256",
+            .ecdsa_p256 => "ecdsa-sha2-nistp256",
+        };
+        var c = wire.Cursor.init(cert_blob);
+        const cert_type = c.string() catch return error.InvalidKey;
+        const Ctx = struct {
+            key: keys.PrivateKey,
+            alloc: std.mem.Allocator,
+            io: Io,
+            fn sign(ctx: *anyopaque, data: []const u8, algo: []const u8) anyerror![]u8 {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                return keys.signBlob(s.alloc, s.key, algo, data, s.io);
+            }
+        };
+        var sctx = Ctx{ .key = key, .alloc = self.alloc, .io = self.io };
+        try self.authPublicKeyBlob(user, cert_blob, cert_type, sig_algo, &sctx, Ctx.sign);
+    }
+
+    /// keyboard-interactive：每一轮都用同一个密码回答。
+    pub fn authKeyboard(self: *Conn, user: []const u8, password: []const u8) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.string(user);
+        try w.string("ssh-connection");
+        try w.string("keyboard-interactive");
+        try w.string("");
+        try w.string("");
+        try self.packet(Msg.USERAUTH_REQUEST, w.items());
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.USERAUTH_SUCCESS => return,
+                Msg.USERAUTH_FAILURE => return error.AuthRejected,
+                Msg.USERAUTH_BANNER, Msg.EXT_INFO => continue,
+                Msg.USERAUTH_INFO_REQUEST => {
+                    var rc = wire.Cursor.init(payload.items[1..]);
+                    _ = try rc.string(); // name
+                    _ = try rc.string(); // instruction
+                    _ = try rc.string(); // language
+                    const count = try rc.u32be();
+                    var resp = wire.Writer.init(self.alloc);
+                    defer resp.deinit();
+                    try resp.u32be(count);
+                    var i: u32 = 0;
+                    while (i < count) : (i += 1) {
+                        _ = try rc.string(); // prompt
+                        _ = try rc.boolean();
+                        try resp.string(password);
+                    }
+                    try self.packet(Msg.USERAUTH_INFO_RESPONSE, resp.items());
+                },
+                else => return error.AuthFailed,
+            }
+        }
+    }
+
+    pub fn openTerminal(self: *Conn, term: []const u8, cols: u16, rows: u16) !void {
+        try self.openChannel(&self.term_local, &self.term_remote, &self.term_window);
+        try self.requestPty(term, cols, rows);
+
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(self.term_remote);
+        try w.string("shell");
+        try w.boolean(true);
+        try self.packet(Msg.CHANNEL_REQUEST, w.items());
+        try self.expectChannelSuccess();
+    }
+
+    /// 带 PTY 的 exec：用于注入 shell 包装命令（记录 pid 以便跟踪 cwd）。
+    pub fn openTerminalExec(self: *Conn, term: []const u8, cols: u16, rows: u16, command: []const u8) !void {
+        try self.openChannel(&self.term_local, &self.term_remote, &self.term_window);
+        try self.requestPty(term, cols, rows);
+
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(self.term_remote);
+        try w.string("exec");
+        try w.boolean(true);
+        try w.string(command);
+        try self.packet(Msg.CHANNEL_REQUEST, w.items());
+        try self.expectChannelSuccess();
+    }
+
+    fn requestPty(self: *Conn, term: []const u8, cols: u16, rows: u16) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(self.term_remote);
+        try w.string("pty-req");
+        try w.boolean(true);
+        try w.string(term);
+        try w.u32be(cols);
+        try w.u32be(rows);
+        try w.u32be(0);
+        try w.u32be(0);
+        try w.string("");
+        try self.packet(Msg.CHANNEL_REQUEST, w.items());
+        try self.expectChannelSuccess();
+    }
+
+    /// 打开 direct-tcpip 通道（ProxyJump 用），通道字节流即到目标的 TCP 连接。
+    pub fn openDirectTcpip(self: *Conn, host: []const u8, port: u16) !u32 {
+        const sender = self.local_id;
+        self.local_id += 1;
+        self.term_local = sender;
+
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.string("direct-tcpip");
+        try w.u32be(sender);
+        try w.u32be(window_size);
+        try w.u32be(max_packet);
+        try w.string(host);
+        try w.u32be(port);
+        try w.string("127.0.0.1");
+        try w.u32be(0);
+        try self.packet(Msg.CHANNEL_OPEN, w.items());
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.CHANNEL_OPEN_CONFIRMATION => {
+                    var c = wire.Cursor.init(payload.items[1..]);
+                    const recipient = try c.u32be();
+                    if (recipient != sender) return error.ProtocolError;
+                    self.term_remote = try c.u32be();
+                    self.term_window = try c.u32be();
+                    _ = try c.u32be();
+                    return sender;
+                },
+                Msg.CHANNEL_OPEN_FAILURE => return error.ChannelFailed,
+                Msg.GLOBAL_REQUEST => try self.replyGlobalFailure(payload.items[1..]),
+                Msg.CHANNEL_WINDOW_ADJUST => try self.applyWindowAdjust(payload.items[1..]),
+                Msg.IGNORE, Msg.DEBUG, Msg.EXT_INFO => continue,
+                else => return error.ProtocolError,
+            }
+        }
+    }
+
+    /// 执行一条命令（不分配 PTY），用于连通性测试与一次性任务。
+    pub fn openExec(self: *Conn, command: []const u8) !void {
+        try self.openChannel(&self.term_local, &self.term_remote, &self.term_window);
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(self.term_remote);
+        try w.string("exec");
+        try w.boolean(true);
+        try w.string(command);
+        try self.packet(Msg.CHANNEL_REQUEST, w.items());
+        try self.expectChannelSuccess();
+    }
+
+    fn openChannel(self: *Conn, out_local: *u32, out_remote: *u32, out_window: *u32) !void {
+        const sender = self.local_id;
+        self.local_id += 1;
+        out_local.* = sender;
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.string("session");
+        try w.u32be(sender);
+        try w.u32be(window_size);
+        try w.u32be(max_packet);
+        try self.packet(Msg.CHANNEL_OPEN, w.items());
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.CHANNEL_OPEN_CONFIRMATION => {
+                    var c = wire.Cursor.init(payload.items[1..]);
+                    const recipient = try c.u32be();
+                    if (recipient != sender) return error.ProtocolError;
+                    out_remote.* = try c.u32be();
+                    out_window.* = try c.u32be();
+                    _ = try c.u32be();
+                    return;
+                },
+                Msg.CHANNEL_OPEN_FAILURE => return error.ChannelFailed,
+                Msg.GLOBAL_REQUEST => try self.replyGlobalFailure(payload.items[1..]),
+                Msg.CHANNEL_WINDOW_ADJUST => try self.applyWindowAdjust(payload.items[1..]),
+                Msg.IGNORE, Msg.DEBUG, Msg.EXT_INFO => continue,
+                else => return error.ProtocolError,
+            }
+        }
+    }
+
+    fn expectChannelSuccess(self: *Conn) !void {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        while (true) {
+            const typ = try self.readPacket(&payload);
+            switch (typ) {
+                Msg.CHANNEL_SUCCESS => return,
+                Msg.CHANNEL_FAILURE => return error.ChannelFailed,
+                Msg.GLOBAL_REQUEST => try self.replyGlobalFailure(payload.items[1..]),
+                Msg.CHANNEL_WINDOW_ADJUST => try self.applyWindowAdjust(payload.items[1..]),
+                Msg.IGNORE, Msg.DEBUG, Msg.EXT_INFO => continue,
+                else => return error.ProtocolError,
+            }
+        }
+    }
+
+    fn applyWindowAdjust(self: *Conn, body: []const u8) !void {
+        var c = wire.Cursor.init(body);
+        const channel = try c.u32be();
+        const n = try c.u32be();
+        if (channel == self.term_local) self.term_window += n;
+        if (channel == self.sftp_local) self.sftp_window += n;
+    }
+
+    fn replyGlobalFailure(self: *Conn, body: []const u8) !void {
+        var c = wire.Cursor.init(body);
+        _ = try c.string();
+        const want_reply = try c.boolean();
+        if (!want_reply) return;
+        _ = c.rest();
+        try self.packet(Msg.REQUEST_FAILURE, &.{});
+    }
+
+    /// 打开 SFTP 子系统。第一次文件操作时调用。
+    pub fn ensureSftp(self: *Conn) !void {
+        if (self.sftp_open) return;
+        if (self.sftp_failed) return error.ChannelFailed;
+        try self.openChannel(&self.sftp_local, &self.sftp_remote, &self.sftp_window);
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(self.sftp_remote);
+        try w.string("subsystem");
+        try w.boolean(true);
+        try w.string("sftp");
+        try self.packet(Msg.CHANNEL_REQUEST, w.items());
+        // 服务端没配 Subsystem 时会回 CHANNEL_FAILURE 或直接关通道，不能干等 SFTP 数据。
+        self.expectChannelSuccess() catch |err| {
+            self.sftp_failed = true;
+            return err;
+        };
+        self.sftp_open = true;
+        self.sftp_in.clearRetainingCapacity();
+        self.sftpInit() catch |err| {
+            self.sftp_open = false;
+            self.sftp_failed = true;
+            return err;
+        };
+    }
+
+    fn sftpInit(self: *Conn) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.INIT);
+        try w.u32be(sftp.version);
+        const reply = try self.sftpExchange(w.items());
+        defer self.alloc.free(reply);
+        if (reply.len < 5 or reply[0] != sftp.FXP.VERSION) return error.ProtocolError;
+        const v = std.mem.readInt(u32, reply[1..5], .big);
+        if (v < sftp.version) return error.ProtocolError;
+    }
+
+    // ---- 通道数据 ----
+
+    fn sendChannelData(self: *Conn, channel: u32, window: *u32, data: []const u8) anyerror!void {
+        var off: usize = 0;
+        while (off < data.len) {
+            while (window.* == 0) {
+                try self.pumpOnce(-1);
+            }
+            const n = @min(@min(@as(usize, window.*), @as(usize, max_packet)), data.len - off);
+            var w = wire.Writer.init(self.alloc);
+            defer w.deinit();
+            try w.u32be(channel);
+            try w.string(data[off..][0..n]);
+            try self.packet(Msg.CHANNEL_DATA, w.items());
+            window.* -= @intCast(n);
+            off += n;
+        }
+    }
+
+    pub fn writeInput(self: *Conn, data: []const u8) anyerror!void {
+        try self.sendChannelData(self.term_remote, &self.term_window, data);
+    }
+
+    pub fn resize(self: *Conn, cols: u16, rows: u16) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(self.term_remote);
+        try w.string("window-change");
+        try w.boolean(false);
+        try w.u32be(cols);
+        try w.u32be(rows);
+        try w.u32be(0);
+        try w.u32be(0);
+        try self.packet(Msg.CHANNEL_REQUEST, w.items());
+    }
+
+    fn consumeWindow(self: *Conn, channel: u32, n: u32) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(channel);
+        try w.u32be(n);
+        try self.packet(Msg.CHANNEL_WINDOW_ADJUST, w.items());
+    }
+
+    fn writeOutput(self: *Conn, data: []const u8) void {
+        if (self.out_fd < 0) return;
+        var off: usize = 0;
+        while (off < data.len) {
+            const rc = linux.write(self.out_fd, data[off..].ptr, data.len - off);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return;
+                    off += @intCast(rc);
+                },
+                .INTR => continue,
+                else => return,
+            }
+        }
+    }
+
+    /// 处理一个入站包。
+    fn handlePacket(self: *Conn) !void {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.alloc);
+        const typ = try self.readPacket(&payload);
+        const body = payload.items[1..];
+
+        switch (typ) {
+            Msg.CHANNEL_DATA => {
+                var c = wire.Cursor.init(body);
+                const channel = try c.u32be();
+                const data = try c.string();
+                if (channel == self.term_local) {
+                                self.writeOutput(data);
+                    try self.consumeWindow(channel, @intCast(data.len));
+                } else if (channel == self.sftp_local) {
+                    try self.sftp_in.appendSlice(self.alloc, data);
+                    try self.consumeWindow(channel, @intCast(data.len));
+                }
+            },
+            Msg.CHANNEL_WINDOW_ADJUST => try self.applyWindowAdjust(body),
+            Msg.CHANNEL_EOF => {
+                var c = wire.Cursor.init(body);
+                const channel = try c.u32be();
+                if (channel == self.term_local) self.finishTerminal();
+                if (channel == self.sftp_local) self.sftp_failed = true;
+            },
+            Msg.CHANNEL_CLOSE => {
+                var c = wire.Cursor.init(body);
+                const channel = try c.u32be();
+                if (channel == self.term_local) self.finishTerminal();
+                if (channel == self.sftp_local) self.sftp_failed = true;
+                if (channel == self.term_local or channel == self.sftp_local)
+                    try self.packet(Msg.CHANNEL_CLOSE, body);
+            },
+            Msg.CHANNEL_REQUEST => {
+                var c = wire.Cursor.init(body);
+                const channel = try c.u32be();
+                const request = try c.string();
+                const want_reply = try c.boolean();
+                if (std.mem.eql(u8, request, "exit-status")) {
+                    self.exit_status = try c.u32be();
+                }
+                if (want_reply) {
+                    if (channel == self.term_local) {
+                        var w = wire.Writer.init(self.alloc);
+                        defer w.deinit();
+                        try w.u32be(channel);
+                        try self.packet(Msg.CHANNEL_SUCCESS, w.items());
+                    }
+                }
+            },
+            Msg.GLOBAL_REQUEST => try self.replyGlobalFailure(body),
+            Msg.REQUEST_SUCCESS, Msg.REQUEST_FAILURE => {
+                self.keepalive_pending -|= 1;
+            },
+            Msg.IGNORE, Msg.DEBUG, Msg.EXT_INFO => {},
+            Msg.DISCONNECT => return error.ProtocolError,
+            Msg.KEXINIT => try self.rekey(payload.items),
+            else => try self.packet(Msg.UNIMPLEMENTED, &.{0, 0, 0, 0}),
+        }
+    }
+
+    fn finishTerminal(self: *Conn) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.in_fd = -1;
+        if (self.out_fd >= 0) {
+            _ = linux.close(self.out_fd);
+            self.out_fd = -1;
+        }
+        self.wake();
+    }
+
+    fn wake(self: *Conn) void {
+        if (self.wake_fd < 0) return;
+        const one: u64 = 1;
+        _ = linux.write(self.wake_fd, std.mem.asBytes(&one), @sizeOf(u64));
+    }
+
+    /// 读一次 socket 并处理；timeout_ms < 0 表示不限时。
+    pub fn pumpOnce(self: *Conn, timeout_ms: i32) anyerror!void {
+        if (self.t.hasBuffered()) return self.handlePacket();
+        var fds = [_]posix.pollfd{
+            .{ .fd = self.t.fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = self.in_fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = self.wake_fd, .events = posix.POLL.IN, .revents = 0 },
+        };
+        const n = posix.poll(&fds, timeout_ms) catch return error.ProtocolError;
+        if (n == 0) return;
+        if (fds[2].revents != 0) self.drainWake();
+
+        if (fds[1].revents & posix.POLL.IN != 0) {
+            var buf: [max_packet]u8 = undefined;
+            const len = posix.read(self.in_fd, &buf) catch 0;
+            if (len > 0) try self.writeInput(buf[0..len]);
+        }
+        if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) != 0) {
+            try self.handlePacket();
+        }
+    }
+
+    fn drainWake(self: *Conn) void {
+        var buf: [64]u8 = undefined;
+        while (true) {
+            const n = posix.read(self.wake_fd, &buf) catch return;
+            if (n <= 0) return;
+        }
+    }
+
+    /// 从 SFTP 字节流里取一个完整包（u32 长度 + 负载）。
+    fn sftpReadPacket(self: *Conn) ![]u8 {
+        while (true) {
+            if (self.sftp_failed and self.sftp_in.items.len < 4) return error.ChannelFailed;
+            if (self.sftp_in.items.len >= 4) {
+                const len = std.mem.readInt(u32, self.sftp_in.items[0..4], .big);
+                if (len > 256 * 1024) return error.PacketTooLarge;
+                if (self.sftp_in.items.len >= 4 + len) {
+                    const out = try self.alloc.dupe(u8, self.sftp_in.items[4..][0..len]);
+                    // 消费
+                    const total = 4 + len;
+                    std.mem.copyForwards(u8, self.sftp_in.items[0 .. self.sftp_in.items.len - total], self.sftp_in.items[total..]);
+                    self.sftp_in.shrinkRetainingCapacity(self.sftp_in.items.len - total);
+                    return out;
+                }
+            }
+            try self.pumpOnce(200);
+        }
+    }
+
+    fn sftpSend(self: *Conn, payload: []const u8) !void {
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.u32be(@intCast(payload.len));
+        try w.raw(payload);
+        try self.sendChannelData(self.sftp_remote, &self.sftp_window, w.items());
+    }
+
+    fn sftpExchange(self: *Conn, payload: []const u8) ![]u8 {
+        try self.sftpSend(payload);
+        return self.sftpReadPacket();
+    }
+
+    // ---- SFTP 操作 ----
+
+    pub fn sftpRealpath(self: *Conn, path: []const u8) ![]u8 {
+        try self.ensureSftp();
+        const id = self.nextSftpId();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.REALPATH);
+        try w.u32be(id);
+        try w.string(path);
+        const reply = try self.sftpExchange(w.items());
+        defer self.alloc.free(reply);
+        if (reply[0] != sftp.FXP.NAME) return sftpError(reply);
+        var c = wire.Cursor.init(reply[1..]);
+        _ = try c.u32be();
+        var names: std.ArrayList(sftp.Name) = .empty;
+        defer names.deinit(self.alloc);
+        try sftp.firstNames(&c, &names, self.alloc);
+        if (names.items.len == 0) return error.ProtocolError;
+        return self.alloc.dupe(u8, names.items[0].filename);
+    }
+
+    pub fn sftpList(self: *Conn, path: []const u8, arena: std.mem.Allocator) ![]sftp.Name {
+        try self.ensureSftp();
+        const id = self.nextSftpId();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.OPENDIR);
+        try w.u32be(id);
+        try w.string(path);
+        var reply = try self.sftpExchange(w.items());
+        defer self.alloc.free(reply);
+        if (reply[0] != sftp.FXP.HANDLE) return sftpError(reply);
+        var hc = wire.Cursor.init(reply[1..]);
+        _ = try hc.u32be();
+        const handle = try hc.string();
+        const handle_copy = try self.alloc.dupe(u8, handle);
+        defer self.alloc.free(handle_copy);
+
+        var out2: std.ArrayList(sftp.Name) = .empty;
+        defer out2.deinit(self.alloc);
+
+        while (true) {
+            const rid = self.nextSftpId();
+            w.clearRetainingCapacity();
+            try w.byte(sftp.FXP.READDIR);
+            try w.u32be(rid);
+            try w.string(handle_copy);
+            const r = try self.sftpExchange(w.items());
+            defer self.alloc.free(r);
+            if (r[0] == sftp.FXP.STATUS) {
+                var sc = wire.Cursor.init(r[1..]);
+                _ = try sc.u32be();
+                const code = try sc.u32be();
+                if (code == sftp.StatusCode.EOF) break;
+                return sftpError(r);
+            }
+            if (r[0] != sftp.FXP.NAME) return error.ProtocolError;
+            var nc = wire.Cursor.init(r[1..]);
+            _ = try nc.u32be();
+            var batch: std.ArrayList(sftp.Name) = .empty;
+            defer batch.deinit(self.alloc);
+            try sftp.firstNames(&nc, &batch, self.alloc);
+            for (batch.items) |item| {
+                const copy = try arena.dupe(u8, item.filename);
+                try out2.append(self.alloc, .{
+                    .filename = copy,
+                    .longname = copy,
+                    .attrs = item.attrs,
+                });
+            }
+        }
+
+        // 关闭目录句柄（失败不影响已经拿到的列表）。
+        w.clearRetainingCapacity();
+        try w.byte(sftp.FXP.CLOSE);
+        try w.u32be(self.nextSftpId());
+        try w.string(handle_copy);
+        const close_reply = self.sftpExchange(w.items()) catch null;
+        if (close_reply) |r| self.alloc.free(r);
+
+        const result = try arena.alloc(sftp.Name, out2.items.len);
+        for (out2.items, 0..) |item, i| result[i] = item;
+        return result;
+    }
+
+    pub fn sftpRead(self: *Conn, path: []const u8, max: usize, arena: std.mem.Allocator) ![]u8 {
+        try self.ensureSftp();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.OPEN);
+        try w.u32be(self.nextSftpId());
+        try w.string(path);
+        try w.u32be(sftp.FXF.READ);
+        try w.u32be(0); // attrs flags
+        var reply = try self.sftpExchange(w.items());
+        defer self.alloc.free(reply);
+        if (reply[0] != sftp.FXP.HANDLE) return sftpError(reply);
+        var hc = wire.Cursor.init(reply[1..]);
+        _ = try hc.u32be();
+        const handle = try self.alloc.dupe(u8, try hc.string());
+        defer self.alloc.free(handle);
+
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(self.alloc);
+        var offset: u64 = 0;
+        while (data.items.len < max) {
+            w.clearRetainingCapacity();
+            try w.byte(sftp.FXP.READ);
+            try w.u32be(self.nextSftpId());
+            try w.string(handle);
+            try w.u64be(offset);
+            try w.u32be(@intCast(@min(max - data.items.len, 32 * 1024)));
+            const r = try self.sftpExchange(w.items());
+            defer self.alloc.free(r);
+            if (r[0] == sftp.FXP.DATA) {
+                var dc = wire.Cursor.init(r[1..]);
+                _ = try dc.u32be();
+                const chunk = try dc.string();
+                if (chunk.len == 0) break;
+                try data.appendSlice(self.alloc, chunk);
+                offset += chunk.len;
+                continue;
+            }
+            if (r[0] == sftp.FXP.STATUS) {
+                var sc = wire.Cursor.init(r[1..]);
+                _ = try sc.u32be();
+                const code = try sc.u32be();
+                if (code == sftp.StatusCode.EOF) break;
+                return sftpError(r);
+            }
+            return error.ProtocolError;
+        }
+
+        w.clearRetainingCapacity();
+        try w.byte(sftp.FXP.CLOSE);
+        try w.u32be(self.nextSftpId());
+        try w.string(handle);
+        const cr = self.sftpExchange(w.items()) catch null;
+        if (cr) |r| self.alloc.free(r);
+
+        return arena.dupe(u8, data.items);
+    }
+
+    pub fn sftpWrite(self: *Conn, path: []const u8, data: []const u8) !void {
+        return self.sftpWriteFlags(path, data, sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.TRUNC);
+    }
+
+    pub fn sftpWriteExclusive(self: *Conn, path: []const u8, data: []const u8) !void {
+        return self.sftpWriteFlags(path, data, sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.EXCL);
+    }
+
+    fn sftpWriteFlags(self: *Conn, path: []const u8, data: []const u8, pflags: u32) !void {
+        try self.ensureSftp();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.OPEN);
+        try w.u32be(self.nextSftpId());
+        try w.string(path);
+        try w.u32be(pflags);
+        try w.u32be(sftp.AttrFlags.PERMISSIONS);
+        try w.u32be(0o644);
+        var reply = try self.sftpExchange(w.items());
+        defer self.alloc.free(reply);
+        if (reply[0] != sftp.FXP.HANDLE) return sftpError(reply);
+        var hc = wire.Cursor.init(reply[1..]);
+        _ = try hc.u32be();
+        const handle = try self.alloc.dupe(u8, try hc.string());
+        defer self.alloc.free(handle);
+
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const n = @min(data.len - offset, 32 * 1024);
+            w.clearRetainingCapacity();
+            try w.byte(sftp.FXP.WRITE);
+            try w.u32be(self.nextSftpId());
+            try w.string(handle);
+            try w.u64be(offset);
+            try w.string(data[offset..][0..n]);
+            const r = try self.sftpExchange(w.items());
+            defer self.alloc.free(r);
+            if (r[0] != sftp.FXP.STATUS) return error.ProtocolError;
+            try checkStatus(r);
+            offset += n;
+        }
+
+        w.clearRetainingCapacity();
+        try w.byte(sftp.FXP.CLOSE);
+        try w.u32be(self.nextSftpId());
+        try w.string(handle);
+        const cr = try self.sftpExchange(w.items());
+        defer self.alloc.free(cr);
+        try checkStatus(cr);
+    }
+
+    pub fn sftpOp(self: *Conn, typ: u8, path: []const u8) !void {
+        try self.ensureSftp();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(typ);
+        try w.u32be(self.nextSftpId());
+        try w.string(path);
+        const r = try self.sftpExchange(w.items());
+        defer self.alloc.free(r);
+        try checkStatus(r);
+    }
+
+    /// MKDIR 比 RMDIR/REMOVE 多一个 attrs 字段；漏掉会让 sftp-server 直接断通道。
+    pub fn sftpMkdir(self: *Conn, path: []const u8) !void {
+        try self.ensureSftp();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.MKDIR);
+        try w.u32be(self.nextSftpId());
+        try w.string(path);
+        try w.u32be(0); // attrs flags：不设置任何属性
+        const r = try self.sftpExchange(w.items());
+        defer self.alloc.free(r);
+        try checkStatus(r);
+    }
+
+    pub fn sftpRename(self: *Conn, from: []const u8, to: []const u8) !void {
+        try self.ensureSftp();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.EXTENDED);
+        try w.u32be(self.nextSftpId());
+        try w.string("posix-rename@openssh.com");
+        try w.string(from);
+        try w.string(to);
+        const r = try self.sftpExchange(w.items());
+        defer self.alloc.free(r);
+        try checkStatus(r);
+    }
+
+    pub fn sftpStat(self: *Conn, path: []const u8) !sftp.Attrs {
+        return self.sftpStatOp(sftp.FXP.STAT, path);
+    }
+
+    /// 不跟随符号链接：删除时用它判断条目本身是不是目录。
+    pub fn sftpLstat(self: *Conn, path: []const u8) !sftp.Attrs {
+        return self.sftpStatOp(sftp.FXP.LSTAT, path);
+    }
+
+    fn sftpStatOp(self: *Conn, typ: u8, path: []const u8) !sftp.Attrs {
+        try self.ensureSftp();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(typ);
+        try w.u32be(self.nextSftpId());
+        try w.string(path);
+        const r = try self.sftpExchange(w.items());
+        defer self.alloc.free(r);
+        if (r[0] != sftp.FXP.ATTRS) return sftpError(r);
+        var c = wire.Cursor.init(r[1..]);
+        _ = try c.u32be();
+        return sftp.getAttrs(&c);
+    }
+
+    pub fn sftpSetMode(self: *Conn, path: []const u8, mode: u32) !void {
+        try self.ensureSftp();
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+        try w.byte(sftp.FXP.SETSTAT);
+        try w.u32be(self.nextSftpId());
+        try w.string(path);
+        try sftp.putAttrs(&w, .{ .flags = sftp.AttrFlags.PERMISSIONS, .perms = mode });
+        const r = try self.sftpExchange(w.items());
+        defer self.alloc.free(r);
+        try checkStatus(r);
+    }
+
+    fn nextSftpId(self: *Conn) u32 {
+        const id = self.sftp_next_id;
+        self.sftp_next_id +%= 1;
+        return id;
+    }
+
+    pub fn setKeepalive(self: *Conn, interval_s: u32, count_max: u32) void {
+        self.keepalive_interval = interval_s;
+        self.keepalive_count_max = if (count_max == 0) 3 else count_max;
+    }
+
+    pub fn setPidFile(self: *Conn, path: []const u8) !void {
+        if (self.pid_file) |p| self.alloc.free(p);
+        self.pid_file = try self.alloc.dupe(u8, path);
+    }
+
+    /// 更新远程 cwd（SFTP 读 /proc/<pid>/cwd），失败时保持上一次的值。
+    pub fn refreshCwd(self: *Conn) void {
+        const pid_file = self.pid_file orelse return;
+        const pid_text = self.sftpRead(pid_file, 32, self.alloc) catch return;
+        defer self.alloc.free(pid_text);
+        const pid = std.fmt.parseInt(u32, std.mem.trim(u8, pid_text, " \r\n"), 10) catch return;
+        var buf: [64]u8 = undefined;
+        const proc = std.fmt.bufPrint(&buf, "/proc/{d}/cwd", .{pid}) catch return;
+        const real = self.sftpRealpath(proc) catch return;
+        defer self.alloc.free(real);
+
+        self.cwd_mutex.lockUncancelable(self.io);
+        defer self.cwd_mutex.unlock(self.io);
+        if (real.len <= self.cwd_buf.len) {
+            @memcpy(self.cwd_buf[0..real.len], real);
+            self.cwd_len = real.len;
+        }
+    }
+
+    pub fn cwdCopy(self: *Conn, buf: []u8) ?usize {
+        self.cwd_mutex.lockUncancelable(self.io);
+        defer self.cwd_mutex.unlock(self.io);
+        if (self.cwd_len == 0) return null;
+        const n = @min(self.cwd_len, buf.len);
+        @memcpy(buf[0..n], self.cwd_buf[0..n]);
+        return n;
+    }
+
+    // ---- owner 线程 ----
+
+    pub fn loop(self: *Conn) void {
+        while (self.running.load(.acquire) and !self.closed) {
+            self.pumpOnce(200) catch {
+                self.finishTerminal();
+                break;
+            };
+            self.drainCommands();
+            const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+            if (self.keepalive_interval > 0 and
+                now_ns - self.last_keepalive >= @as(i96, self.keepalive_interval) * std.time.ns_per_s)
+            {
+                if (self.keepalive_pending >= self.keepalive_count_max) {
+                    self.finishTerminal();
+                    break;
+                }
+                self.last_keepalive = now_ns;
+                self.keepalive_pending += 1;
+                var w = wire.Writer.init(self.alloc);
+                defer w.deinit();
+                w.string("keepalive@openssh.com") catch {
+                    self.finishTerminal();
+                    break;
+                };
+                w.boolean(true) catch {};
+                self.packet(Msg.GLOBAL_REQUEST, w.items()) catch {
+                    self.finishTerminal();
+                    break;
+                };
+            }
+            if (self.pid_file != null and now_ns - self.last_cwd_check >= 1000 * std.time.ns_per_ms) {
+                self.last_cwd_check = now_ns;
+                self.refreshCwd();
+            }
+        }
+        self.finishTerminal();
+        self.running.store(false, .release);
+        // 叫醒所有还在 submit 里等待的命令：队列里没被取走的由等待方自己撤回，
+        // 已经取走的会由 drainCommands 正常完成。
+        self.mutex.lockUncancelable(self.io);
+        for (self.commands.items) |cmd| cmd.cond.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    /// 建立终端管道，返回交给会话层（pump 读、前端写）的那一端。
+    pub fn start(self: *Conn) !posix.fd_t {
+        const wake_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        self.wake_fd = switch (linux.errno(wake_rc)) {
+            .SUCCESS => @intCast(wake_rc),
+            else => return error.SystemResources,
+        };
+        var pair: [2]posix.fd_t = undefined;
+        switch (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair))) {
+            .SUCCESS => {},
+            else => return error.SystemResources,
+        }
+        // conn 在 pair[1] 上读输入、写输出；会话层拿 pair[0]。
+        self.out_fd = pair[1];
+        self.in_fd = pair[1];
+        return pair[0];
+    }
+
+    fn drainCommands(self: *Conn) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock(self.io);
+        while (self.commands.items.len > 0) {
+            const cmd = self.commands.orderedRemove(0);
+            self.mutex.unlock(self.io);
+            cmd.err = null;
+            cmd.run(cmd, self) catch |e| {
+                cmd.err = e;
+            };
+            self.mutex.lockUncancelable(self.io);
+            cmd.done.store(true, .release);
+            cmd.cond.signal(self.io);
+        }
+    }
+
+    pub fn submit(self: *Conn, cmd: *Command) !void {
+        self.mutex.lockUncancelable(self.io);
+        try self.commands.append(self.alloc, cmd);
+        self.mutex.unlock(self.io);
+        self.wake();
+        self.mutex.lockUncancelable(self.io);
+        while (!cmd.done.load(.acquire)) {
+            if (!self.running.load(.acquire)) {
+                // 命令还在队列里才能安全撤回；如果 owner 已经取走，就必须等它跑完，
+                // 否则调用方的栈上 Command 会先失效。
+                if (self.removeQueuedLocked(cmd)) {
+                    self.mutex.unlock(self.io);
+                    return error.ConnectionClosed;
+                }
+            }
+            cmd.cond.wait(self.io, &self.mutex) catch {};
+        }
+        const err = cmd.err;
+        self.mutex.unlock(self.io);
+        if (err) |e| return e;
+    }
+
+    fn removeQueuedLocked(self: *Conn, needle: *Command) bool {
+        for (self.commands.items, 0..) |item, i| {
+            if (item == needle) {
+                _ = self.commands.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn stop(self: *Conn) void {
+        self.running.store(false, .release);
+        self.wake();
+    }
+};
+
+pub const Command = struct {
+    run: *const fn (cmd: *Command, conn: *Conn) anyerror!void,
+    err: ?anyerror = null,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cond: Io.Condition = .init,
+};
+
+fn isCertAlgo(algo: []const u8) bool {
+    return std.mem.endsWith(u8, algo, "-cert-v01@openssh.com");
+}
+
+fn containsName(list: []const u8, name: []const u8) ?void {
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |item| {
+        if (std.mem.eql(u8, item, name)) return {};
+    }
+    return null;
+}
+
+fn firstCommon(ours: []const []const u8, server: []const u8) ?[]const u8 {
+    for (ours) |candidate| {
+        if (containsName(server, candidate) != null) return candidate;
+    }
+    return null;
+}
+
+fn deriveKey(alloc: std.mem.Allocator, shared: []const u8, h: []const u8, session_id: []const u8, letter: u8, want: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try appendHash(&out, alloc, shared, h, &.{letter}, session_id);
+    while (out.items.len < want) {
+        // 后续块：HASH(K || H || 已生成的全部密钥)
+        try appendHash(&out, alloc, shared, h, out.items, &.{});
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendHash(out: *std.ArrayList(u8), alloc: std.mem.Allocator, shared: []const u8, h: []const u8, suffix: []const u8, session_id: []const u8) !void {
+    var w = wire.Writer.init(alloc);
+    defer w.deinit();
+    try w.mpint(shared);
+    try w.raw(h);
+    try w.raw(suffix);
+    try w.raw(session_id);
+    var digest: [32]u8 = undefined;
+    Sha256.hash(w.items(), &digest, .{});
+    try out.appendSlice(alloc, &digest);
+}
+
+fn statusError(code: u32) ?anyerror {
+    return switch (code) {
+        sftp.StatusCode.OK => null,
+        sftp.StatusCode.NO_SUCH_FILE => error.FileNotFound,
+        sftp.StatusCode.PERMISSION_DENIED => error.AccessDenied,
+        sftp.StatusCode.EOF => error.EndOfStream,
+        sftp.StatusCode.OP_UNSUPPORTED => error.UnsupportedOperation,
+        else => error.SftpFailure,
+    };
+}
+
+fn sftpError(reply: []const u8) anyerror {
+    if (reply.len >= 9 and reply[0] == sftp.FXP.STATUS) {
+        const code = std.mem.readInt(u32, reply[5..9], .big);
+        return statusError(code) orelse error.ProtocolError;
+    }
+    return error.ProtocolError;
+}
+
+fn checkStatus(reply: []const u8) !void {
+    if (reply.len < 9 or reply[0] != sftp.FXP.STATUS) return error.ProtocolError;
+    const code = std.mem.readInt(u32, reply[5..9], .big);
+    if (statusError(code)) |e| return e;
+}
+
+test "algorithm negotiation picks client preference" {
+    try std.testing.expectEqualStrings("curve25519-sha256", firstCommon(&kex_algs, "curve25519-sha256,diffie-hellman-group14-sha256").?);
+    try std.testing.expect(firstCommon(&cipher_algs, "aes256-ctr") == null);
+}

@@ -104,6 +104,11 @@ pub var all = [_]Asset{
         .body = web.js_file_api,
     },
     .{
+        .path = "/js/file-source.js",
+        .mime = js,
+        .body = web.js_file_source,
+    },
+    .{
         .path = "/js/file-browser.js",
         .mime = js,
         .body = web.js_file_browser,

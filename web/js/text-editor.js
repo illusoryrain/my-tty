@@ -2,6 +2,7 @@ import { filesEl, filesResizeEl, workspace } from "./app-state.js";
 import { scheduleEditorGutter, updateEditorGutter } from "./editor-line-numbers.js";
 import { askConfirm } from "./file-actions.js";
 import { api, notice, parentOf } from "./file-api.js";
+import { fileSource, setFileSource } from "./file-source.js";
 import { refreshFiles } from "./file-browser.js";
 import { activateTab, activeTab, addTab, closeTab, tabs } from "./tab-bar.js";
 import { updateSummary } from "./terminal-pane.js";
@@ -11,7 +12,7 @@ export function baseName(path) {
   return i === -1 ? path : path.slice(i + 1);
 }
 
-function buildEditorTab(tab, path) {
+function buildEditorTab(tab, path, source) {
   tab.el.classList.add("editor-workspace");
   const el = document.createElement("section");
   el.className = "editor-tab";
@@ -38,6 +39,7 @@ function buildEditorTab(tab, path) {
 
   const ed = {
     path,
+    source,
     name: baseName(path),
     pathEl,
     version: "",
@@ -99,6 +101,7 @@ function setEditorState(tab, text) {
 }
 
 export async function openEditor(path) {
+  const source = fileSource();
   const existing = tabs.find((t) => t.kind === "editor" && t.editor && t.editor.path === path);
   if (existing) {
     activateTab(existing);
@@ -111,7 +114,8 @@ export async function openEditor(path) {
     notice("标签页已达上限", true);
     return;
   }
-  const ed = buildEditorTab(tab, path);
+  const ed = buildEditorTab(tab, path, source);
+  setFileSource(source);
   activateTab(tab);
   if (window.matchMedia("(max-width: 820px)").matches) {
     filesEl.hidden = true;
@@ -120,7 +124,7 @@ export async function openEditor(path) {
 
   let data;
   try {
-    data = await api("GET", "read", { path });
+    data = await api("GET", "read", { path }, undefined, source);
   } catch (err) {
     if (!tabs.includes(tab)) return;
     notice(`打开失败: ${err.message}`, true);
@@ -165,7 +169,7 @@ async function saveEditor(tab, force = false) {
   const text = ed.eol === "\n" ? normalized : normalized.replace(/\n/g, ed.eol);
 
   try {
-    const res = await api("PUT", "write", query, text);
+    const res = await api("PUT", "write", query, text, ed.source);
     if (tab.editor !== ed || !tabs.includes(tab)) return;
     ed.version = res.version || "";
     ed.dirty = ed.textarea.value !== normalized;

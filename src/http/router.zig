@@ -15,6 +15,7 @@ const peer_mod = @import("peer.zig");
 const respond = @import("reply.zig");
 const auth_routes = @import("auth_routes.zig");
 const ssh_routes = @import("ssh_routes.zig");
+const ssh_fs_routes = @import("ssh_fs_routes.zig");
 const static = @import("static_assets.zig");
 
 pub fn handle(
@@ -83,6 +84,16 @@ pub fn handle(
         }
         if (std.mem.eql(u8, path, "/api/auth/status")) return auth_routes.handleStatus(request);
         if (std.mem.eql(u8, path, "/api/auth/ticket")) return auth_routes.handleTicket(auth_state, request);
+        if (std.mem.startsWith(u8, path, "/api/ssh/fs/")) {
+            conn.connSetDeadline(io, fd, 600);
+            defer conn.connClearDeadline(io, fd);
+            if (request.head.method == .PUT and http_request.requestHasBody(request)) {
+                const bytes: i96 = if (request.head.content_length) |n| @intCast(n) else 64 * 1024 * 1024;
+                const seconds = @min(@as(i96, 3600), 120 + @divTrunc(bytes, 32 * 1024));
+                conn.connSetDeadline(io, fd, seconds);
+            }
+            return ssh_fs_routes.handle(io, gpa, manager, request);
+        }
         if (std.mem.eql(u8, path, "/api/ssh/hosts")) {
             conn.connSetDeadline(io, fd, 15);
             defer conn.connClearDeadline(io, fd);
@@ -129,5 +140,7 @@ pub fn acceptsRequestBody(path: []const u8, method: http.Method) bool {
     if (std.mem.eql(u8, path, "/api/ssh/test")) return method == .POST;
     if (std.mem.eql(u8, path, "/api/fs/write")) return method == .PUT;
     if (std.mem.eql(u8, path, "/api/fs/upload")) return method == .PUT;
+    if (std.mem.eql(u8, path, "/api/ssh/fs/write")) return method == .PUT;
+    if (std.mem.eql(u8, path, "/api/ssh/fs/upload")) return method == .PUT;
     return false;
 }

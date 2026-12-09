@@ -230,13 +230,15 @@ async function saveAdd(event) {
   }
 }
 
+// 返回 "ok" | "hostkey" | "failed"。主机密钥未知/变化时测试接口无法弹窗，
+// 但连接流程要继续走到 WebSocket，由它把指纹交给用户确认。
 async function testConnection() {
-  if (busy || !selectedHost) return false;
+  if (busy || !selectedHost) return "failed";
   const keyAuth = sshAuthKey.checked;
   const password = keyAuth ? "" : sshPassword.value;
   if (!keyAuth && password.length === 0) {
     sshConnectError.textContent = "请输入密码。";
-    return false;
+    return "failed";
   }
 
   busy = true;
@@ -257,26 +259,34 @@ async function testConnection() {
     if (res.status === 401) {
       sshConnectError.textContent = "登录已失效，请刷新页面后重试。";
       sshConnectStatus.textContent = "";
-      return false;
+      return "failed";
     }
     if (!res.ok) {
       sshConnectError.textContent = `测试失败（HTTP ${res.status}）。`;
       sshConnectStatus.textContent = "";
-      return false;
+      return "failed";
     }
     if (data && data.ok === true) {
       sshConnectStatus.textContent = "连接成功";
       sshConnectStatus.className = "ssh-status ok";
-      return true;
+      return "ok";
     }
+    sshConnectStatus.textContent = "";
     sshConnectError.textContent =
       data && typeof data.error === "string" ? data.error : "连接失败。";
-    sshConnectStatus.textContent = "";
-    return false;
+    if (
+      data &&
+      (data.reason === "unknown_host_key" ||
+        data.reason === "changed_host_key" ||
+        data.reason === "auth_prompt_required")
+    ) {
+      return "interactive";
+    }
+    return "failed";
   } catch (_) {
     sshConnectError.textContent = "测试失败，请检查网络。";
     sshConnectStatus.textContent = "";
-    return false;
+    return "failed";
   } finally {
     busy = false;
     updateConnectButtons();
@@ -289,7 +299,7 @@ async function connect(event) {
   const host = selectedHost;
   const pane = reconnectPane;
   const password = sshAuthKey.checked ? "" : sshPassword.value;
-  if (!(await testConnection())) return;
+  if ((await testConnection()) === "failed") return;
   closeModal();
   if (pane && pane.el && pane.el.isConnected) {
     pane.sessionId = "";

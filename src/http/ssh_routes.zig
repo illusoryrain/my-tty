@@ -3,6 +3,7 @@ const http_request = @import("../http_request.zig");
 const http = std.http;
 const config = @import("../config.zig");
 const ssh = @import("../ssh.zig");
+const ssh_client = @import("../ssh/client.zig");
 const api_response = @import("../fs/api_response.zig");
 
 const AddHostRequest = struct {
@@ -98,8 +99,8 @@ pub fn handleHosts(
 
 /// POST /api/ssh/test
 ///
-/// 真正跑一次 ssh（远程执行 true），把认证/端口/主机密钥问题在打开终端前
-/// 返回给界面。密码只用于这次测试，不保存。
+/// 真正走一次 SSH 握手与认证（远程执行 true），把端口/认证/主机密钥问题
+/// 在打开终端前返回给界面。密码只用于这次测试，不保存。
 pub fn handleTest(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -134,100 +135,43 @@ pub fn handleTest(
             .@"error" = "主机不能为空",
         });
 
-    const config_path = ssh.configPath(io, gpa, cfg.environ) catch
-        return api_response.respondJson(request, gpa, .ok, .{
-            .ok = false,
-            .@"error" = "无法读取 ~/.ssh/config",
-        });
-    defer gpa.free(config_path);
-
-    var askpass: ?[]u8 = null;
-    defer if (askpass) |path| gpa.free(path);
-    const known_path = ssh.knownHostsPath(io, gpa, cfg.environ) catch
-        return api_response.respondJson(request, gpa, .ok, .{
-            .ok = false,
-            .@"error" = "无法读取 ~/.ssh",
-        });
-    defer gpa.free(known_path);
-    var known_opt: ?[]u8 = null;
-    defer if (known_opt) |value| gpa.free(value);
-    known_opt = try std.fmt.allocPrint(gpa, "UserKnownHostsFile={s}", .{known_path});
-
-    var argv: [16][]const u8 = undefined;
-    var argc: usize = 0;
-    argv[argc] = ssh.program;
-    argc += 1;
-    argv[argc] = "-F";
-    argc += 1;
-    argv[argc] = config_path;
-    argc += 1;
-    argv[argc] = "-T";
-    argc += 1;
-    argv[argc] = "-o";
-    argc += 1;
-    argv[argc] = "ConnectTimeout=8";
-    argc += 1;
-    argv[argc] = "-o";
-    argc += 1;
-    argv[argc] = known_opt.?;
-    argc += 1;
-    if (req.password.len > 0) {
-        askpass = try ssh.askpassPath(gpa);
-        argv[argc] = "-o";
-        argc += 1;
-        argv[argc] = "PreferredAuthentications=password,keyboard-interactive";
-        argc += 1;
-    } else {
-        argv[argc] = "-o";
-        argc += 1;
-        argv[argc] = "BatchMode=yes";
-        argc += 1;
-    }
-    argv[argc] = "--";
-    argc += 1;
-    argv[argc] = req.host;
-    argc += 1;
-    argv[argc] = "true";
-    argc += 1;
-
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    try env.putPosixBlock(cfg.environ.block.view());
-    if (askpass) |path| {
-        try env.put("SSH_ASKPASS", path);
-        try env.put("SSH_ASKPASS_REQUIRE", "force");
-        try env.put("MYTTY_SSH_ASKPASS", "1");
-        try env.put("MYTTY_SSH_PASSWORD", req.password);
-    }
-
-    const result = std.process.run(gpa, io, .{
-        .argv = argv[0..argc],
-        .environ_map = &env,
-        .timeout = .{ .duration = .{
-            .raw = std.Io.Duration.fromMilliseconds(15000),
-            .clock = .awake,
-        } },
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(4096),
-    }) catch |err| {
+    const result = ssh_client.probe(
+        io,
+        gpa,
+        cfg.environ,
+        req.host,
+        if (req.password.len > 0) req.password else null,
+    ) catch |err| {
         const message = switch (err) {
-            error.Timeout => "连接超时",
-            else => "无法启动 ssh",
+            error.UnsupportedKeyword, error.UnsupportedMatch => "ssh_config 包含不支持的选项",
+            error.ConfigUnreadable => "无法读取 ~/.ssh/config",
+            else => "连接失败",
         };
-        return api_response.respondJson(request, gpa, .ok, .{
-            .ok = false,
-            .@"error" = message,
-        });
+        return api_response.respondJson(request, gpa, .ok, .{ .ok = false, .@"error" = message });
     };
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
 
-    if (result.term.success())
-        return api_response.respondJson(request, gpa, .ok, .{ .ok = true });
-
-    const text = std.mem.trim(u8, result.stderr, " \t\r\n");
-    return api_response.respondJson(request, gpa, .ok, .{
-        .ok = false,
-        .@"error" = if (text.len > 0) text else "连接失败",
-    });
+    return switch (result) {
+        .ok => api_response.respondJson(request, gpa, .ok, .{ .ok = true }),
+        .unknown_host_key => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "unknown_host_key",
+            .@"error" = "主机密钥尚未确认；点击“连接”后会显示指纹，由你确认。",
+        }),
+        .changed_host_key => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "changed_host_key",
+            .@"error" = "主机密钥已变化；点击“连接”后会显示警告，确认后才能继续。",
+        }),
+        .revoked_host_key => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "revoked_host_key",
+            .@"error" = "主机密钥已被 known_hosts 标记为 @revoked，连接被拒绝。",
+        }),
+        .auth_prompt_required => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "auth_prompt_required",
+            .@"error" = "私钥已加密；点击“连接”后会提示输入口令。",
+        }),
+        .failed => |message| api_response.respondJson(request, gpa, .ok, .{ .ok = false, .@"error" = message }),
+    };
 }

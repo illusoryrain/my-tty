@@ -373,9 +373,7 @@ fn parseEnvLine(line_raw: []const u8) ?EnvPair {
 /// 服务端自己的凭据不能出现在用户 shell 的环境里；否则 `env` 或任何子进程
 /// 都能直接读到登录密码。配置文件路径等非机密变量仍可继承。
 fn isServerSecret(key: []const u8) bool {
-    return std.mem.eql(u8, key, "MYTTY_PASSWORD") or
-        std.mem.eql(u8, key, "MYTTY_SSH_PASSWORD") or
-        std.mem.eql(u8, key, "MYTTY_SSH_ASKPASS");
+    return std.mem.eql(u8, key, "MYTTY_PASSWORD");
 }
 
 fn isEnvName(key: []const u8) bool {

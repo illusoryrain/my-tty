@@ -1,0 +1,566 @@
+//! 建立一条可用的远程终端连接：解析 ssh_config、核对 known_hosts、认证、
+//! 打开 PTY 通道。
+
+const std = @import("std");
+const Io = std.Io;
+const pty = @import("../pty.zig");
+const conn_mod = @import("conn.zig");
+const config = @import("config.zig");
+const known_hosts = @import("known_hosts.zig");
+const keys = @import("keys.zig");
+const agent_mod = @import("agent.zig");
+
+pub const Prompt = struct {
+    ctx: *anyopaque,
+    /// 未知/变化的主机密钥。返回 true 表示接受（未知时会被写入 known_hosts）。
+    hostKey: *const fn (ctx: *anyopaque, host: []const u8, fingerprint: []const u8, changed: bool) bool,
+    /// 需要密码时调用；返回 null 表示用户取消。
+    password: *const fn (ctx: *anyopaque, host: []const u8, user: []const u8) ?[]const u8,
+    /// 加密私钥的 passphrase；返回 null 表示跳过这把密钥。
+    passphrase: *const fn (ctx: *anyopaque, path: []const u8) ?[]const u8,
+};
+
+pub const Options = struct {
+    alias: []const u8,
+    term: []const u8 = "xterm-256color",
+    cols: u16 = 80,
+    rows: u16 = 24,
+};
+
+/// 建立连接并返回已经打开 PTY 通道的 Conn。调用方负责 start/loop。
+pub fn establish(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    opts: Options,
+    prompt: Prompt,
+    password_hint: ?[]const u8,
+) anyerror!*conn_mod.Conn {
+    const c = try openAuthed(io, alloc, environ, opts.alias, prompt, password_hint, 0, null, null);
+    errdefer {
+        const a = c.alloc;
+        c.deinit();
+        a.destroy(c);
+    }
+    try openTerminalWithCwd(c, opts.term, opts.cols, opts.rows);
+    return c;
+}
+
+const JumpTarget = struct {
+    alias: []const u8,
+    /// ProxyJump 里显式写了 user@ 时覆盖配置里的 User。
+    user: ?[]const u8 = null,
+    /// 显式写了 :port 时覆盖配置里的 Port。
+    port: ?u16 = null,
+};
+
+pub fn parseJump(arena: std.mem.Allocator, value: []const u8, default_port: u16) !JumpTarget {
+    _ = default_port;
+    var rest = value;
+    // 多级跳板用逗号分隔；这里只取第一级，后续由它的配置继续递归。
+    if (std.mem.indexOfScalar(u8, rest, ',')) |i| rest = rest[0..i];
+    var alias = rest;
+    var user: ?[]const u8 = null;
+    if (std.mem.indexOfScalar(u8, alias, '@')) |i| {
+        if (i > 0) user = try arena.dupe(u8, alias[0..i]);
+        alias = alias[i + 1 ..];
+    }
+    var port: ?u16 = null;
+    if (std.mem.lastIndexOfScalar(u8, alias, ':')) |i| {
+        if (std.mem.indexOfScalar(u8, alias, ']') == null) {
+            port = std.fmt.parseInt(u16, alias[i + 1 ..], 10) catch null;
+            alias = alias[0..i];
+        }
+    }
+    if (alias.len == 0) return error.InvalidProxyJump;
+    return .{ .alias = try arena.dupe(u8, alias), .user = user, .port = port };
+}
+
+/// 只做连接、主机密钥校验与认证，不打开终端；ProxyJump 递归使用。
+fn openAuthed(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    alias: []const u8,
+    prompt: Prompt,
+    password_hint: ?[]const u8,
+    depth: u8,
+    user_override: ?[]const u8,
+    port_override: ?u16,
+) anyerror!*conn_mod.Conn {
+    if (depth > 4) return error.ProxyChainTooDeep;
+    var cfg = try config.resolve(io, alloc, environ, alias);
+    defer cfg.deinit();
+    const port: u16 = port_override orelse cfg.port;
+    const user: []const u8 = user_override orelse cfg.user;
+
+    const c = try alloc.create(conn_mod.Conn);
+    errdefer alloc.destroy(c);
+
+    var jump: ?*conn_mod.Conn = null;
+    var jump_thread: ?std.Thread = null;
+    errdefer if (jump) |j| {
+        j.stop();
+        if (jump_thread) |t| t.join();
+        const a = j.alloc;
+        j.deinit();
+        a.destroy(j);
+    };
+
+    if (cfg.proxy_jump) |pj| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const target = try parseJump(arena_state.allocator(), pj, 22);
+        const j = try openAuthed(io, alloc, environ, target.alias, prompt, password_hint, depth + 1, target.user, target.port);
+        // 交给 errdefer 管理，失败路径不会泄漏跳板连接。
+        jump = j;
+        _ = j.openDirectTcpip(cfg.host_name, port) catch return error.ConnectFailed;
+        const fd = try j.start();
+        const th = std.Thread.spawn(.{}, conn_mod.Conn.loop, .{j}) catch |err| {
+            _ = std.os.linux.close(fd);
+            return err;
+        };
+        jump_thread = th;
+        const bridged = conn_mod.Conn.connectVia(
+            alloc,
+            io,
+            cfg.host_name,
+            @import("transport.zig").Transport.fromFd(io, alloc, fd),
+        ) catch return error.ConnectFailed;
+        c.* = bridged;
+        c.jump = j;
+        c.jump_thread = th;
+        // 所有权已转移给 c，避免 errdefer 重复销毁。
+        jump = null;
+        jump_thread = null;
+    } else {
+        c.* = conn_mod.Conn.connect(alloc, io, cfg.host_name, port, cfg.connect_timeout) catch return error.ConnectFailed;
+    }
+    errdefer c.deinit();
+
+    try c.kex();
+    try verifyHostKey(io, alloc, environ, &cfg, c, prompt, port);
+    try c.service();
+
+    var authed = false;
+    if (password_hint) |pw| authed = try authenticatePassword(c, user, pw);
+    if (!authed) authed = try authenticateIdentities(io, alloc, environ, &cfg, c, user, prompt);
+    if (!authed) {
+        const pw = prompt.password(prompt.ctx, cfg.host_name, user) orelse return error.NoIdentity;
+        authed = try authenticatePassword(c, user, pw);
+    }
+    if (!authed) return error.AuthFailed;
+    c.setKeepalive(cfg.server_alive_interval, cfg.server_alive_count_max);
+
+    jump = null;
+    jump_thread = null;
+    return c;
+}
+
+fn authenticatePassword(c: *conn_mod.Conn, user: []const u8, password: []const u8) !bool {
+    c.authPassword(user, password) catch |err| switch (err) {
+        error.AuthRejected => {
+            // 很多服务器把密码放在 keyboard-interactive 里；同一次输入只再走这一条。
+            c.authKeyboard(user, password) catch return false;
+            return true;
+        },
+        else => return err,
+    };
+    return true;
+}
+
+fn verifyHostKey(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    c: *conn_mod.Conn,
+    prompt: Prompt,
+    port: u16,
+) anyerror!void {
+    const name = cfg.host_key_alias orelse cfg.host_name;
+    var files: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (files.items) |p| alloc.free(p);
+        files.deinit(alloc);
+    }
+
+    if (cfg.user_known_hosts.items.len > 0) {
+        for (cfg.user_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
+    } else if (!cfg.user_known_hosts_none) {
+        const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+        defer alloc.free(home);
+        try files.append(alloc, try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home}));
+    }
+    if (cfg.global_known_hosts.items.len > 0) {
+        for (cfg.global_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
+    } else if (!cfg.global_known_hosts_none) {
+        try files.append(alloc, try alloc.dupe(u8, "/etc/ssh/ssh_known_hosts"));
+    }
+
+    const verdict = known_hosts.check(io, alloc, files.items, name, port, c.host_key) catch .unknown;
+    // @revoked 的钥匙任何情况下都不接受，连 StrictHostKeyChecking=no 也不行。
+    if (verdict == .revoked) return error.HostKeyRejected;
+
+    // 主机证书：信任锚是 @cert-authority 里的 CA 公钥。
+    if (c.host_ca.len > 0) {
+        if (verdict == .match) return;
+        const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, port, c.host_ca) catch false;
+        if (trusted) return;
+        if (cfg.strict == .no) return;
+        if (cfg.strict == .yes) return error.HostKeyRejected;
+        const fp = try keys.fingerprint(alloc, c.host_key);
+        defer alloc.free(fp);
+        if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, verdict == .changed)) return error.HostKeyRejected;
+        try appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca);
+        return;
+    }
+
+    switch (verdict) {
+        .match => return,
+        .revoked => return error.HostKeyRejected,
+        .changed => {
+            if (cfg.strict == .no) return;
+            if (cfg.strict == .yes) return error.HostKeyChanged;
+            const fp = try keys.fingerprint(alloc, c.host_key);
+            defer alloc.free(fp);
+            if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, true)) return error.HostKeyChanged;
+            return;
+        },
+        .unknown => {
+            if (cfg.strict == .no) return;
+            if (cfg.strict == .yes) return error.HostKeyRejected;
+            const fp = try keys.fingerprint(alloc, c.host_key);
+            defer alloc.free(fp);
+            if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, false)) return error.HostKeyRejected;
+            try appendKnownHost(io, alloc, environ, cfg, name, port, c.host_key);
+            return;
+        },
+    }
+}
+
+fn appendKnownHost(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    name: []const u8,
+    port: u16,
+    blob: []const u8,
+) !void {
+    if (cfg.user_known_hosts.items.len == 0 and cfg.user_known_hosts_none) return;
+    if (cfg.user_known_hosts.items.len > 0) {
+        try known_hosts.append(io, alloc, cfg.user_known_hosts.items[0], name, port, blob);
+        return;
+    }
+    const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+    defer alloc.free(home);
+    const path = try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
+    defer alloc.free(path);
+    try known_hosts.append(io, alloc, path, name, port, blob);
+}
+
+fn appendAuthority(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    name: []const u8,
+    port: u16,
+    ca_blob: []const u8,
+) !void {
+    if (cfg.user_known_hosts.items.len == 0 and cfg.user_known_hosts_none) return;
+    if (cfg.user_known_hosts.items.len > 0) {
+        try known_hosts.appendAuthority(io, alloc, cfg.user_known_hosts.items[0], name, port, ca_blob);
+        return;
+    }
+    const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+    defer alloc.free(home);
+    const path = try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
+    defer alloc.free(path);
+    try known_hosts.appendAuthority(io, alloc, path, name, port, ca_blob);
+}
+
+fn authenticateIdentities(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    c: *conn_mod.Conn,
+    user: []const u8,
+    prompt: Prompt,
+) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // agent 身份优先：带 passphrase 的私钥通常都由 agent 持有。
+    if (environ.getPosix("SSH_AUTH_SOCK")) |sock| {
+        var ag = agent_mod.Agent.connect(io, alloc, sock) catch null;
+        if (ag) |*a| {
+            defer a.deinit();
+            const ids = a.identities(arena) catch &.{};
+            for (ids) |id| {
+                const algo = sigAlgoForBlob(id.blob) orelse continue;
+                const S = struct {
+                    a: *agent_mod.Agent,
+                    arena: std.mem.Allocator,
+                    key_blob: []const u8,
+                    rsa: bool,
+                    fn sign(ctx: *anyopaque, data: []const u8, sig_algo: []const u8) anyerror![]u8 {
+                        const s: *@This() = @ptrCast(@alignCast(ctx));
+                        _ = sig_algo;
+                        return s.a.sign(s.arena, s.key_blob, data, s.rsa);
+                    }
+                };
+                var sctx = S{ .a = a, .arena = arena, .key_blob = id.blob, .rsa = std.mem.eql(u8, algo, "rsa-sha2-256") };
+                c.authPublicKeyBlob(user, id.blob, algo, algo, &sctx, S.sign) catch |err| switch (err) {
+                    error.AuthRejected => continue,
+                    else => continue,
+                };
+                return true;
+            }
+        }
+    }
+
+    // 配置文件里的 IdentityFile；没配置时用 OpenSSH 的默认身份。
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(arena);
+    for (cfg.identity_files.items) |p| try paths.append(arena, p);
+    if (paths.items.len == 0) {
+        const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+        defer alloc.free(home);
+        for ([_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" }) |name| {
+            try paths.append(arena, try std.fmt.allocPrint(arena, "{s}/.ssh/{s}", .{ home, name }));
+        }
+    }
+
+    for (paths.items) |path| {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
+        const key = keys.parsePrivate(arena, data, null) catch |err| switch (err) {
+            error.EncryptedPrivateKey => blk: {
+                const pass = prompt.passphrase(prompt.ctx, path) orelse continue;
+                break :blk keys.parsePrivate(arena, data, pass) catch continue;
+            },
+            else => continue,
+        };
+        if (try authWithCert(io, arena, cfg, c, user, key, path)) return true;
+        c.authPublicKey(user, key) catch |err| switch (err) {
+            error.AuthRejected => continue,
+            else => continue,
+        };
+        return true;
+    }
+    return false;
+}
+
+/// probe 场景没有交互能力：只尝试未加密的密钥。
+fn authenticateIdentitiesNoPrompt(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    c: *conn_mod.Conn,
+    user: []const u8,
+) !bool {
+    return authenticateIdentities(io, alloc, environ, cfg, c, user, .{
+        .ctx = @ptrCast(@constCast(&c)),
+        .hostKey = undefined,
+        .password = undefined,
+        .passphrase = noPassphrase,
+    });
+}
+
+fn noPassphrase(_: *anyopaque, _: []const u8) ?[]const u8 {
+    return null;
+}
+
+/// 有匹配的用户证书就用证书认证，否则返回 false 交给普通公钥。
+fn authWithCert(
+    io: Io,
+    arena: std.mem.Allocator,
+    cfg: *const config.Resolved,
+    c: *conn_mod.Conn,
+    user: []const u8,
+    key: keys.PrivateKey,
+    key_path: []const u8,
+) !bool {
+    var candidates: std.ArrayList([]const u8) = .empty;
+    defer candidates.deinit(arena);
+    for (cfg.certificate_files.items) |p| try candidates.append(arena, p);
+    const default = std.fmt.allocPrint(arena, "{s}-cert.pub", .{key_path}) catch return false;
+    try candidates.append(arena, default);
+
+    for (candidates.items) |path| {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch continue;
+        const cert_blob = keys.fileKeyBlob(arena, data) catch continue;
+        const embedded = keys.certKeyBlob(arena, cert_blob) catch continue;
+        if (!std.mem.eql(u8, embedded, key.blob)) continue;
+        c.authPublicKeyCert(user, key, cert_blob) catch |err| switch (err) {
+            error.AuthRejected => continue,
+            else => continue,
+        };
+        return true;
+    }
+    return false;
+}
+
+fn sigAlgoForBlob(blob: []const u8) ?[]const u8 {
+    var c = @import("wire.zig").Cursor.init(blob);
+    const algo = c.string() catch return null;
+    if (std.mem.eql(u8, algo, "ssh-ed25519")) return "ssh-ed25519";
+    if (std.mem.eql(u8, algo, "ssh-rsa")) return "rsa-sha2-256";
+    if (std.mem.eql(u8, algo, "ecdsa-sha2-nistp256")) return "ecdsa-sha2-nistp256";
+    return null;
+}
+
+fn openTerminalWithCwd(c: *conn_mod.Conn, term: []const u8, cols: u16, rows: u16) !void {
+    // 远程 cwd 依赖 SFTP 读 pid 文件；服务器没开 sftp 子系统就直接报错。
+    const home = try c.sftpRealpath(".");
+    defer c.alloc.free(home);
+
+    var rand: [16]u8 = undefined;
+    c.io.random(&rand);
+    const hex = std.fmt.bytesToHex(rand, .lower);
+    const dir = try std.fmt.allocPrint(c.alloc, "{s}/.cache/my-tty", .{home});
+    defer c.alloc.free(dir);
+    const pid_path = try std.fmt.allocPrint(c.alloc, "{s}/{s}.pid", .{ dir, hex[0..] });
+    defer c.alloc.free(pid_path);
+
+    const dir_q = try shellQuote(c.alloc, dir);
+    defer c.alloc.free(dir_q);
+    const pid_q = try shellQuote(c.alloc, pid_path);
+    defer c.alloc.free(pid_q);
+
+    const cmd = try std.fmt.allocPrint(
+        c.alloc,
+        "umask 077; d={s}; mkdir -p \"$d\" && chmod 700 \"$d\"; printf %s $$ > {s}; exec \"${{SHELL:-/bin/sh}}\" -l",
+        .{ dir_q, pid_q },
+    );
+    defer c.alloc.free(cmd);
+    try c.setPidFile(pid_path);
+    try c.openTerminalExec(term, cols, rows, cmd);
+}
+
+/// 单引号包裹，内部单引号写成 '\''，避免远程 home 里的特殊字符被 shell 解释。
+fn shellQuote(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '\'');
+    for (text) |ch| {
+        if (ch == '\'') {
+            try out.appendSlice(alloc, "'\\''");
+        } else {
+            try out.append(alloc, ch);
+        }
+    }
+    try out.append(alloc, '\'');
+    return out.toOwnedSlice(alloc);
+}
+
+pub const Probe = union(enum) {
+    ok,
+    unknown_host_key,
+    changed_host_key,
+    revoked_host_key,
+    auth_prompt_required,
+    failed: []const u8,
+};
+
+/// 配置里的身份文件是否有加密私钥；用于 HTTP 测试提示用户去连接流程输口令。
+fn hasEncryptedIdentity(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+) bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(arena);
+    for (cfg.identity_files.items) |p| paths.append(arena, p) catch return false;
+    if (paths.items.len == 0) {
+        const home = pty.resolveHome(io, alloc, environ) catch return false;
+        defer alloc.free(home);
+        for ([_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" }) |name| {
+            paths.append(arena, std.fmt.allocPrint(arena, "{s}/.ssh/{s}", .{ home, name }) catch return false) catch return false;
+        }
+    }
+    for (paths.items) |path| {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
+        _ = keys.parsePrivate(arena, data, null) catch |err| switch (err) {
+            error.EncryptedPrivateKey => return true,
+            else => continue,
+        };
+    }
+    return false;
+}
+
+/// HTTP 连通性测试：不打开终端，只做到认证 + 远程执行 true。
+/// HTTP 请求里没法确认未知主机密钥，这类情况明确返回给界面。
+pub fn probe(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    alias: []const u8,
+    password: ?[]const u8,
+) !Probe {
+    var cfg = try config.resolve(io, alloc, environ, alias);
+    defer cfg.deinit();
+
+    const c = try alloc.create(conn_mod.Conn);
+    defer alloc.destroy(c);
+    c.* = conn_mod.Conn.connect(alloc, io, cfg.host_name, cfg.port, cfg.connect_timeout) catch return .{ .failed = "连接失败" };
+    defer c.deinit();
+    c.kex() catch return .{ .failed = "密钥交换失败" };
+
+    var files: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (files.items) |p| alloc.free(p);
+        files.deinit(alloc);
+    }
+    if (cfg.user_known_hosts.items.len > 0) {
+        for (cfg.user_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
+    } else if (!cfg.user_known_hosts_none) {
+        const home = pty.resolveHome(io, alloc, environ) catch return .{ .failed = "无法读取 ~/.ssh" };
+        defer alloc.free(home);
+        try files.append(alloc, try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home}));
+    }
+    if (cfg.global_known_hosts.items.len > 0) {
+        for (cfg.global_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
+    } else if (!cfg.global_known_hosts_none) {
+        try files.append(alloc, try alloc.dupe(u8, "/etc/ssh/ssh_known_hosts"));
+    }
+
+    const name = cfg.host_key_alias orelse cfg.host_name;
+    if (c.host_ca.len > 0) {
+        const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, cfg.port, c.host_ca) catch false;
+        if (!trusted) return .unknown_host_key;
+    } else {
+        switch (known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_key) catch .unknown) {
+            .match => {},
+            .unknown => return .unknown_host_key,
+            .changed => return .changed_host_key,
+            .revoked => return .revoked_host_key,
+        }
+    }
+
+    c.service() catch return .{ .failed = "认证服务不可用" };
+    var authed = false;
+    if (password) |pw| authed = authenticatePassword(c, cfg.user, pw) catch false;
+    if (!authed) authed = authenticateIdentitiesNoPrompt(io, alloc, environ, &cfg, c, cfg.user) catch false;
+    if (!authed) {
+        // 密钥模式下，加密私钥需要交互输入口令；HTTP 测试没法弹窗，交给连接流程。
+        if (password == null and hasEncryptedIdentity(io, alloc, environ, &cfg)) return .auth_prompt_required;
+        return .{ .failed = "认证失败" };
+    }
+
+    c.openExec("true") catch return .{ .failed = "无法打开远程会话" };
+    var waited: u32 = 0;
+    while (!c.closed and waited < 100) : (waited += 1) {
+        c.pumpOnce(100) catch break;
+    }
+    return .ok;
+}

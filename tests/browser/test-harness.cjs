@@ -20,7 +20,7 @@ function launch() {
 
 function watchErrors(page, { allow = () => false } = {}) {
   const errors = [];
-  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("pageerror", (e) => errors.push(e.stack || String(e)));
   page.on("console", (m) => {
     if (m.type() !== "error" || m.text().includes("401")) return;
     if (allow(m.text())) return;

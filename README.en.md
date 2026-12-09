@@ -315,29 +315,59 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
 - Clicking a host opens a **Connect** popup. Password mode is the default;
   **Test connection** and **Connect** stay disabled until a password is entered.
   Key/agent auth is an explicit option.
-- **Test connection** actually runs `ssh ... true` and shows password, port or
-  host-key errors in the popup. **Connect** runs the same test first and only
+- **Test connection** performs a full SSH handshake, host-key check and
+  authentication in-process (runs `true` remotely) and reports password, port or
+  host-key problems in the popup. **Connect** runs the same test first and only
   opens a terminal when it succeeds; failures stay in the popup and never create
   a tab.
 - The password is used only for that test and connection; it is not saved and
   never appears in a URL or log.
-- The command is:
-
-  ```sh
-  /usr/bin/ssh -F ~/.ssh/config -o UserKnownHostsFile=~/.ssh/known_hosts \
-      [-o PreferredAuthentications=password,keyboard-interactive] -t -- host
-  ```
-
-- Remote sessions live in a server-side PTY like local ones. Refresh or reconnect
-  attaches to the same ssh process. After a server restart the session is gone,
-  the pane shows "remote session expired"; clicking it opens that host's password
-  popup, and a successful reconnect reuses the existing tab instead of opening
-  a new one.
+- The server ships its own SSH client (`src/ssh/`); it does not invoke the system
+  `ssh` and does not depend on libssh2/OpenSSL:
+  - KEX `curve25519-sha256`; cipher `chacha20-poly1305@openssh.com`; no compression.
+  - Host keys `ssh-ed25519`, `rsa-sha2-256` and their OpenSSH host certificates.
+  - Auth: password, keyboard-interactive, ssh-agent, `ssh-ed25519` /
+    `ecdsa-sha2-nistp256` / `rsa-sha2-256` keys (including passphrase-protected
+    `openssh-key-v1`) and user certificates.
+  - `~/.ssh/config`: `Host`/`Match` (all/host/originalhost/user), `Include`,
+    `HostName`, `User`, `Port`, `IdentityFile`, `CertificateFile`,
+    `IdentitiesOnly`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+    `StrictHostKeyChecking`, `HostKeyAlias`, `ProxyJump`, `ConnectTimeout`,
+    `ServerAliveInterval`, `ServerAliveCountMax`. `ProxyCommand` and custom
+    `Ciphers`/`KexAlgorithms`/compression are rejected at connect time instead of
+    being silently ignored.
+  - `known_hosts`: plain and `|1|` hashed names, `@revoked`, `@cert-authority`.
+    On a first connection or a changed host key, the terminal connection shows the
+    SHA256 fingerprint and waits for confirmation; accepted new hosts are written
+    back. Keys marked `@revoked` are rejected in every mode. **Test connection**
+    cannot prompt, so it tells you to press **Connect** and confirm the fingerprint.
+- Remote sessions are held by the server-side SSH connection; refresh or reconnect
+  attaches to the same session. After a server restart the session is gone, the
+  pane shows "remote session expired"; clicking it opens that host's password
+  popup, and a successful reconnect reuses the existing tab.
 - **+ Split** in a remote tab reopens the host list instead of creating a local
   shell.
-- `/usr/bin/ssh` must be installed on the server. The list reads Host entries from
-  the main config file only; files pulled in by `Include` are not expanded in the
-  list, but `ssh` itself still processes them when connecting.
+- Only the modern algorithm matrix is supported: servers that only offer
+  `ssh-rsa` / `diffie-hellman-group14-sha1` are rejected with a clear error
+  rather than downgraded.
+
+## Remote files
+
+Once a remote terminal is open, the file panel switches to that session's remote
+filesystem:
+
+- The server must enable the SFTP subsystem (OpenSSH does by default); otherwise
+  the connection fails with an explicit error.
+- The remote shell cwd is read from `/proc/<pid>/cwd` over SFTP and drives the
+  tree; terminal output is not parsed and no shell integration is required.
+- Browsing, reading, editing, saving, creating, renaming, deleting, uploading and
+  downloading all use the same SFTP channel. Saves stage a temp file and replace
+  via `posix-rename@openssh.com`; edits made after opening are reported as a
+  conflict.
+- Upload and download reuse the local panel's interaction and progress UI;
+  tar download of a remote directory is not offered.
+- File operations are bound to the terminal session: when it ends, the remote
+  file view closes with it.
 
 ## Session persistence
 

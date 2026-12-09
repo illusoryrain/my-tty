@@ -263,23 +263,43 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
   每行的垃圾桶图标会从 `~/.ssh/config` 删除该 Host（多别名行只删选中的名字）。
 - 点击侧栏里的主机打开“连接”弹窗。默认是密码模式，密码为空时“测试连接”和
   “连接”都不能点；也可以显式选择“密钥 / agent”。
-- “测试连接”会实际执行一次 `ssh ... true`，把密码、端口、主机密钥的问题在
-  弹窗里显示出来。“连接”会先做同样的测试，只有成功才打开终端；失败时留在
-  弹窗里，不会新建标签页。
+- “测试连接”会在进程内完成一次 SSH 握手、主机密钥校验和认证（远程执行 `true`），
+  把密码、端口、主机密钥的问题在弹窗里显示出来。“连接”会先做同样的测试，
+  只有成功才打开终端；失败时留在弹窗里，不会新建标签页。
 - 密码只用于本次测试和连接，不保存，也不进入 URL 或日志。
-- 实际执行：
-
-  ```sh
-  /usr/bin/ssh -F ~/.ssh/config -o UserKnownHostsFile=~/.ssh/known_hosts \
-      [-o PreferredAuthentications=password,keyboard-interactive] -t -- host
-  ```
-
-- 远程会话和本地一样由服务端 PTY 持有；刷新或断线会接回同一个 ssh 进程。
+- 服务端自带 SSH 客户端（`src/ssh/`），不调用系统的 `ssh`，也不依赖 libssh2/OpenSSL：
+  - 密钥交换：`curve25519-sha256`；加密：`chacha20-poly1305@openssh.com`；不压缩。
+  - 主机密钥：`ssh-ed25519`、`rsa-sha2-256` 及对应的 OpenSSH 主机证书。
+  - 用户认证：password、keyboard-interactive、ssh-agent、`ssh-ed25519`/`ecdsa-sha2-nistp256`/
+    `rsa-sha2-256` 私钥（含 passphrase 加密的 `openssh-key-v1`）以及用户证书。
+  - `~/.ssh/config`：`Host`/`Match`（all/host/originalhost/user）、`Include`、`HostName`、
+    `User`、`Port`、`IdentityFile`、`CertificateFile`、`IdentitiesOnly`、
+    `UserKnownHostsFile`、`GlobalKnownHostsFile`、`StrictHostKeyChecking`、
+    `HostKeyAlias`、`ProxyJump`、`ConnectTimeout`、`ServerAliveInterval`、
+    `ServerAliveCountMax`。`ProxyCommand`、自定义 `Ciphers`/`KexAlgorithms`/压缩
+    会在连接时报错，而不是静默忽略。
+  - `known_hosts`：明文与 `|1|` 哈希主机名、`@revoked`、`@cert-authority`。首次连接
+    或主机密钥变化时，终端连接会弹窗显示 SHA256 指纹；确认后才继续，新主机接受后
+    写回 `known_hosts`。`@revoked` 的密钥任何模式下都拒绝。“测试连接”无法弹窗，
+    会提示直接点“连接”去确认指纹。
+- 远程会话由服务端的 SSH 连接持有；刷新或断线会接回同一个会话。
   服务端重启后会话失效，终端显示“远程会话已失效”，点击后直接弹出该主机的密码框，
   重连成功会接回原来的标签页，不会新开一个。
 - 远程标签页里的“+ 分屏”会重新打开主机列表，不会新建本地 shell。
-- 需要服务端安装 `/usr/bin/ssh`。列表只读主配置文件里的 Host，`Include` 指向的
-  文件不展开；`ssh` 连接本身仍会正常处理 `Include`。
+- 只支持现代算法矩阵：只提供 `ssh-rsa`/`diffie-hellman-group14-sha1` 的旧服务器
+  会被明确拒绝，而不是降级。
+
+## 远程文件
+
+远程终端打开后，文件面板自动切换到该会话的远程文件系统：
+
+- 服务器必须启用 SFTP 子系统（OpenSSH 默认启用）；未启用时会直接报连接失败。
+- 远程 shell 的 cwd 通过 SFTP 读取 `/proc/<pid>/cwd` 得到，并驱动文件树；
+  不解析终端输出，也不依赖 shell 配置。
+- 浏览、读取、编辑、保存、新建、重命名、删除、上传、下载都走同一条 SFTP 通道。
+  保存使用临时文件 + `posix-rename@openssh.com` 原子替换；打开后文件被改过会提示冲突。
+- 上传和下载沿用本地文件面板的交互与进度条；远程目录暂不提供 tar 打包下载。
+- 文件操作绑定在终端会话上：会话结束，对应的远程文件视图一起关闭。
 
 ## 会话保持
 

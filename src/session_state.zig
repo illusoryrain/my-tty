@@ -207,6 +207,10 @@ pub const Session = struct {
     closed: bool = false,
     closed_ns: i96 = 0,
     last_activity_ns: i96 = 0,
+    /// 远程连接（SSH）。child 为 -1 时 cwd 来自这里，而不是 /proc。
+    remote: ?Remote = null,
+    /// SSH owner 线程；本地 PTY 会话为 null。
+    remote_thread: ?std.Thread = null,
     /// shell 最近一次被观测到的 cwd（绝对路径）。
     cwd: [std.fs.max_path_bytes]u8 = undefined,
     cwd_len: usize = 0,
@@ -282,6 +286,15 @@ pub const Session = struct {
     }
 };
 
+/// 远程会话的回调：由 SSH 层提供 cwd、resize 与停止。
+pub const Remote = struct {
+    ctx: *anyopaque,
+    cwd: *const fn (ctx: *anyopaque, buf: []u8) ?usize,
+    resize: *const fn (ctx: *anyopaque, cols: u16, rows: u16) void,
+    stop: *const fn (ctx: *anyopaque) void,
+    destroy: *const fn (ctx: *anyopaque) void,
+};
+
 fn readProcCwd(io: Io, child: posix.pid_t, buf: []u8) ?usize {
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/cwd", .{child}) catch return null;
@@ -315,7 +328,10 @@ pub fn sendCwd(att: *Attachment, abs_raw: []const u8) !void {
 /// 读取 shell 的 /proc/<pid>/cwd，变了才发；force 用于客户端主动请求。
 pub fn refreshCwd(s: *Session, force: bool) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = readProcCwd(s.io, s.child, &buf) orelse return;
+    const n = if (s.remote) |r|
+        r.cwd(r.ctx, &buf) orelse return
+    else
+        readProcCwd(s.io, s.child, &buf) orelse return;
     const abs = buf[0..n];
     if (!std.unicode.utf8ValidateSlice(abs)) return;
 

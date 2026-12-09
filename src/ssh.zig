@@ -1,7 +1,7 @@
-//! SSH 主机配置：只读写系统 OpenSSH 的 ~/.ssh/config。
+//! SSH 主机配置：读写 ~/.ssh/config 里的 Host 列表。
 //!
-//! my-tty 不实现 SSH 协议，也不保存密码。主机列表、添加主机和连接参数
-//! 都只有这一条路径：配置文件。
+//! 连接本身由 src/ssh/ 实现；这里只负责主机列表的列出、追加和删除，
+//! 以及 `ssh user@host -p 22` 这种一行命令的解析。
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -9,16 +9,9 @@ const posix = std.posix;
 const Io = std.Io;
 const pty = @import("pty.zig");
 
-pub const program = "/usr/bin/ssh";
 pub const max_hosts = 256;
 pub const max_config_bytes = 256 * 1024;
 
-pub const Params = struct {
-    host: []const u8,
-    user: []const u8 = "",
-    port: u16 = 22,
-    password: ?[]const u8 = null,
-};
 
 pub const AddParams = struct {
     host: []const u8,
@@ -138,14 +131,6 @@ pub fn configPath(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ) 
     const home = try pty.resolveHome(io, gpa, environ);
     defer gpa.free(home);
     return std.fmt.allocPrint(gpa, "{s}/.ssh/config", .{home});
-}
-
-/// 配置文件和 known_hosts 必须来自同一个 home，否则列出的主机和实际连接
-/// 会看到不同的 HostKey。
-pub fn knownHostsPath(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ) ![]u8 {
-    const home = try pty.resolveHome(io, gpa, environ);
-    defer gpa.free(home);
-    return std.fmt.allocPrint(gpa, "{s}/.ssh/known_hosts", .{home});
 }
 
 const Block = struct {
@@ -342,12 +327,6 @@ fn writeAll(fd: posix.fd_t, data: []const u8) bool {
         offset += @intCast(signed);
     }
     return true;
-}
-
-/// 用 /proc/<server pid>/exe 作为 SSH_ASKPASS。ssh 调起它时，main 会检测
-/// MYTTY_SSH_ASKPASS 并只把 MYTTY_SSH_PASSWORD 写到 stdout。
-pub fn askpassPath(gpa: std.mem.Allocator) ![]u8 {
-    return std.fmt.allocPrint(gpa, "/proc/{d}/exe", .{linux.getpid()});
 }
 
 test "ssh add command parsing" {

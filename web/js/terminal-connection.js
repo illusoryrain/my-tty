@@ -2,11 +2,12 @@ import { loginOverlay, promptOverlay, store, wsBase } from "./app-state.js";
 import { fetchWithTimeout } from "./http-client.js";
 import { showLogin, started, stopAuthKeepalive } from "./authentication.js";
 import { api, notice } from "./file-api.js";
+import { askConfirm, askSecret } from "./file-actions.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { takeCtrlSticky } from "./mobile-key-bar.js";
 import { fitPane } from "./pane-layout.js";
 import { activeTab, tabs } from "./tab-bar.js";
-import { activePane, markAuthStopped, saveSessions, setPaneStatus, updateSummary } from "./terminal-pane.js";
+import { activePane, markAuthStopped, saveSessions, setPaneStatus, syncFileSource, updateSummary } from "./terminal-pane.js";
 
 function requestRemotePassword(pane) {
   window.dispatchEvent(new CustomEvent("myttty:ssh-connect", { detail: pane }));
@@ -96,20 +97,66 @@ export function connectPane(pane) {
     } catch (_) {
       return;
     }
+    if (msg.t === "hostkey") {
+      // 未知/变化的主机密钥必须由用户确认；拒绝就断开，不写 known_hosts。
+      const changed = !!msg.changed;
+      const message = changed
+        ? `警告：${msg.host} 的主机密钥已变化。\n新指纹：${msg.fingerprint}\n继续可能连到冒充的服务器。`
+        : `首次连接 ${msg.host}\n指纹：${msg.fingerprint}`;
+      askConfirm("确认主机密钥", message, changed ? "仍然信任" : "信任并连接", changed).then((ok) => {
+        if (pane.ws !== ws) return;
+        try {
+          ws.send(JSON.stringify({ t: "hostkey", accept: ok }));
+        } catch (_) {}
+        if (!ok) setPaneStatus(pane, "已拒绝主机密钥", "error");
+      });
+      return;
+    }
+    if (msg.t === "authprompt") {
+      if (msg.kind === "passphrase") {
+        askSecret("私钥口令", msg.path || "").then((pass) => {
+          if (pane.ws !== ws) return;
+          // 取消也要回一条，否则服务端会一直等这个口令；空口令会让它跳过该密钥。
+          const value = typeof pass === "string" ? pass : "";
+          try {
+            ws.send(JSON.stringify({ t: "password", password: value }));
+          } catch (_) {}
+        });
+        return;
+      }
+      // 没有可用的密钥/agent 时服务端才要密码；已有密码就直接回答。
+      if (pane.remotePassword) {
+        try {
+          ws.send(JSON.stringify({ t: "password", password: pane.remotePassword }));
+        } catch (_) {}
+      } else {
+        pane.sessionId = null;
+        pane.reconnect = () => requestRemotePassword(pane);
+        setPaneStatus(pane, "需要密码（点击重连）", "error");
+        ws.close();
+      }
+      return;
+    }
     if (msg.t === "ready") {
       // 服务端会在回放前给出权威起点；换会话（如服务端重启）时重置偏移。
       if (typeof msg.offset === "number") pane.offset = msg.offset;
-      if (msg.session && msg.session !== pane.sessionId) {
-        const replaced = !!pane.sessionId;
-        pane.sessionId = msg.session;
-        if (pane.remoteTarget) pane.remotePassword = "";
-        // 新会话意味着旧 PTY 已经没了。TUI 应用可能把终端留在备用屏幕
-        // （或残留滚动区域），新 shell 的提示符只写在顶部，底部会空一块。
-        // 这里直接重置终端状态，让新会话从正常的全屏缓冲开始。
-        pane.term.reset();
-        saveSessions();
-        if (replaced) setPaneStatus(pane, "已连接 · 原会话已失效", "pending");
+      if (msg.session) {
+        if (msg.session !== pane.sessionId) {
+          const replaced = !!pane.sessionId;
+          pane.sessionId = msg.session;
+          if (pane.remoteTarget) pane.remotePassword = "";
+          // 新会话意味着旧 PTY 已经没了。TUI 应用可能把终端留在备用屏幕
+          // （或残留滚动区域），新 shell 的提示符只写在顶部，底部会空一块。
+          // 这里直接重置终端状态，让新会话从正常的全屏缓冲开始。
+          pane.term.reset();
+          saveSessions();
+          if (replaced) setPaneStatus(pane, "已连接 · 原会话已失效", "pending");
+        } else {
+          pane.sessionId = msg.session;
+        }
       }
+      // 连接确认存活后才绑定文件源；恢复的会话也要在这里补一次。
+      if (pane === activePane) syncFileSource();
       sendResize(pane);
     } else if (msg.t === "cwd") {
       if (typeof msg.path === "string") {
@@ -126,6 +173,7 @@ export function connectPane(pane) {
         pane.remotePassword = undefined;
         pane.reconnect = () => requestRemotePassword(pane);
       }
+      if (pane === activePane) syncFileSource();
       saveSessions();
       setPaneStatus(pane, "Shell 已退出（点击重连）", "error");
     } else if (msg.t === "error") {
@@ -134,6 +182,7 @@ export function connectPane(pane) {
         pane.sessionId = "";
         pane.remotePassword = undefined;
         saveSessions();
+        if (pane === activePane) syncFileSource();
         pane.reconnect = () => requestRemotePassword(pane);
         setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
         return;
@@ -147,6 +196,7 @@ export function connectPane(pane) {
         pane.retryable = false;
       }
       setPaneStatus(
+        pane,
         msg.reason === "too_many_sessions"
           ? "会话数已满（点击重试）"
           : msg.reason === "session_busy"

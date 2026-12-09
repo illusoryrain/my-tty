@@ -1,6 +1,7 @@
 //! my-tty：把 Linux PTY 暴露成浏览器里的终端。
 //!
-//! 只做三件事：静态页面、WebSocket 升级、PTY 桥接。
+//! 静态页面、WebSocket 升级、PTY 桥接，以及内置的 SSH 客户端（src/ssh/）。
+//! 远程连接不调用系统 ssh；传输与认证都由 Zig 标准库的 crypto 实现。
 //! TLS、鉴权体系、反向代理配置都不在本项目内。
 
 const std = @import("std");
@@ -8,16 +9,6 @@ const config = @import("config.zig");
 const server = @import("server.zig");
 
 pub fn main(init: std.process.Init) !void {
-    // ssh 通过 SSH_ASKPASS 调起本进程：只把密码写到 stdout，不能走正常启动路径。
-    if (init.environ_map.get("MYTTY_SSH_ASKPASS")) |flag| {
-        if (std.mem.eql(u8, flag, "1")) {
-            const password = init.environ_map.get("MYTTY_SSH_PASSWORD") orelse std.process.exit(1);
-            if (!writeAllFd(1, password)) std.process.exit(1);
-            if (!writeAllFd(1, "\n")) std.process.exit(1);
-            std.process.exit(0);
-        }
-    }
-
     const arena = init.arena.allocator();
     const args = init.minimal.args.toSlice(arena) catch {
         std.debug.print("无法解析命令行参数\n", .{});
@@ -64,16 +55,6 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-fn writeAllFd(fd: std.posix.fd_t, data: []const u8) bool {
-    var offset: usize = 0;
-    while (offset < data.len) {
-        const rc = std.os.linux.write(fd, data.ptr + offset, data.len - offset);
-        const signed: isize = @bitCast(rc);
-        if (signed <= 0) return false;
-        offset += @intCast(signed);
-    }
-    return true;
-}
 
 fn argsContain(args: []const [:0]const u8, needle: []const u8) bool {
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, needle)) return true;
