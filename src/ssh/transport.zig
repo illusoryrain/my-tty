@@ -29,9 +29,30 @@ pub const Transport = struct {
     plain_recv_seq: u32 = 0,
 
     pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, timeout_ms: u32) ConnectError!Transport {
-        const addr = net.IpAddress.resolve(io, host, port) catch return error.UnknownHost;
-        const fd = try tcpConnect(addr, timeout_ms);
-        return .{ .io = io, .gpa = gpa, .fd = fd };
+        const options: net.IpAddress.ConnectOptions = .{
+            .mode = .stream,
+            .protocol = .tcp,
+            .timeout = if (timeout_ms > 0)
+                .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(timeout_ms)) } }
+            else
+                .none,
+        };
+
+        // 先按字面地址处理（含带 zone 的 IPv6），不要把 IP 当域名走 DNS。
+        if (net.IpAddress.resolve(io, host, port)) |addr| {
+            const stream = addr.connect(io, options) catch return error.ConnectFailed;
+            return .{ .io = io, .gpa = gpa, .stream = stream, .fd = stream.socket.handle };
+        } else |_| {}
+
+        // 域名：用 HostName.connect 解析全部 A/AAAA 并逐个尝试，和系统 ssh
+        // 一样会在 IPv6 失败后回退 IPv4；只调 IpAddress.resolve 只能解析字面
+        // 地址，任何域名都会在这里变成“连接失败”。
+        const host_name = net.HostName.init(host) catch return error.UnknownHost;
+        const stream = host_name.connect(io, port, options) catch |err| switch (err) {
+            error.UnknownHostName, error.NoAddressReturned => return error.UnknownHost,
+            else => return error.ConnectFailed,
+        };
+        return .{ .io = io, .gpa = gpa, .stream = stream, .fd = stream.socket.handle };
     }
 
     /// 用一个已有的 fd 作为传输层（ProxyJump 的 direct-tcpip 桥接）。
@@ -52,65 +73,6 @@ pub const Transport = struct {
         }
         self.stream = null;
         self.fd = -1;
-    }
-
-    /// 自己做非阻塞 connect + poll，std 的 Io 实现在带超时时还是 TODO。
-    fn tcpConnect(addr: net.IpAddress, timeout_ms: u32) ConnectError!posix.fd_t {
-        const family: u32 = switch (addr) {
-            .ip4 => linux.AF.INET,
-            .ip6 => linux.AF.INET6,
-        };
-        const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, linux.IPPROTO.TCP);
-        if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
-        const fd: posix.fd_t = @intCast(rc);
-        errdefer _ = linux.close(fd);
-
-        var storage: [@sizeOf(linux.sockaddr.in6)]u8 = @splat(0);
-        var addr_len: posix.socklen_t = 0;
-        switch (addr) {
-            .ip4 => |a| {
-                var sin = std.mem.zeroes(linux.sockaddr.in);
-                sin.family = linux.AF.INET;
-                sin.port = std.mem.nativeToBig(u16, a.port);
-                sin.addr = @bitCast(a.bytes);
-                @memcpy(storage[0..@sizeOf(linux.sockaddr.in)], std.mem.asBytes(&sin));
-                addr_len = @sizeOf(linux.sockaddr.in);
-            },
-            .ip6 => |a| {
-                var sin6 = std.mem.zeroes(linux.sockaddr.in6);
-                sin6.family = linux.AF.INET6;
-                sin6.port = std.mem.nativeToBig(u16, a.port);
-                sin6.flowinfo = a.flow;
-                sin6.addr = a.bytes;
-                sin6.scope_id = a.interface.index;
-                @memcpy(storage[0..@sizeOf(linux.sockaddr.in6)], std.mem.asBytes(&sin6));
-                addr_len = @sizeOf(linux.sockaddr.in6);
-            },
-        }
-
-        switch (linux.errno(linux.connect(fd, @ptrCast(&storage), addr_len))) {
-            .SUCCESS => {},
-            .INPROGRESS, .AGAIN => {
-                var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-                const ms: i32 = if (timeout_ms > 0) @intCast(timeout_ms) else -1;
-                const ready = posix.poll(&fds, ms) catch return error.ConnectFailed;
-                if (ready == 0) return error.ConnectFailed;
-                if (fds[0].revents & (posix.POLL.OUT | posix.POLL.ERR | posix.POLL.HUP) == 0)
-                    return error.ConnectFailed;
-                var socket_err: c_int = 0;
-                var err_len: posix.socklen_t = @sizeOf(c_int);
-                if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&socket_err), &err_len)) != .SUCCESS)
-                    return error.ConnectFailed;
-                if (socket_err != 0) return error.ConnectFailed;
-            },
-            else => return error.ConnectFailed,
-        }
-
-        // 回到阻塞模式：owner 线程用 poll 决定何时读，读写本身是阻塞的。
-        const flags = linux.fcntl(fd, linux.F.GETFL, 0);
-        const nonblock: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
-        _ = linux.fcntl(fd, linux.F.SETFL, flags & ~nonblock);
-        return fd;
     }
 
     pub fn handshakeStrings(self: *Transport, alloc: std.mem.Allocator, client_version: []const u8) ![]u8 {
