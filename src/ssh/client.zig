@@ -331,6 +331,10 @@ fn verifyHostKey(
             const fp = try keys.fingerprint(alloc, c.host_key);
             defer alloc.free(fp);
             if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, true)) return error.HostKeyChanged;
+            // 用户确认后必须把新 key 写回去，否则每次连接都会拿旧 key 比对，
+            // 永远弹“主机密钥已变化”。
+            replaceKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
+                std.debug.print("known_hosts 更新失败: {t}\n", .{err});
             return;
         },
         .unknown => {
@@ -365,6 +369,27 @@ fn appendKnownHost(
     const path = try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
     defer alloc.free(path);
     try known_hosts.append(io, alloc, path, name, port, blob);
+}
+
+fn replaceKnownHost(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    name: []const u8,
+    port: u16,
+    blob: []const u8,
+) !void {
+    if (cfg.user_known_hosts.items.len == 0 and cfg.user_known_hosts_none) return;
+    if (cfg.user_known_hosts.items.len > 0) {
+        try known_hosts.replace(io, alloc, cfg.user_known_hosts.items[0], name, port, blob);
+        return;
+    }
+    const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+    defer alloc.free(home);
+    const path = try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
+    defer alloc.free(path);
+    try known_hosts.replace(io, alloc, path, name, port, blob);
 }
 
 fn appendAuthority(

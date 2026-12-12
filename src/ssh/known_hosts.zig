@@ -204,7 +204,7 @@ pub fn append(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const 
     return appendLine(io, alloc, path, host, port, blob, "");
 }
 
-fn appendLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const u8, port: u16, blob: []const u8, prefix: []const u8) !void {
+fn formatLine(alloc: std.mem.Allocator, host: []const u8, port: u16, blob: []const u8, prefix: []const u8) ![]u8 {
     const name = try hostKeyName(alloc, host, port);
     defer alloc.free(name);
 
@@ -218,7 +218,7 @@ fn appendLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const 
     _ = enc.encode(b64, blob);
 
     var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(alloc);
+    errdefer line.deinit(alloc);
     try line.appendSlice(alloc, prefix);
     try line.appendSlice(alloc, name);
     try line.append(alloc, ' ');
@@ -226,12 +226,87 @@ fn appendLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const 
     try line.append(alloc, ' ');
     try line.appendSlice(alloc, b64);
     try line.append(alloc, '\n');
+    return line.toOwnedSlice(alloc);
+}
+
+fn appendLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const u8, port: u16, blob: []const u8, prefix: []const u8) !void {
+    const line = try formatLine(alloc, host, port, blob, prefix);
+    defer alloc.free(line);
 
     _ = std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path) orelse ".") catch {};
     const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
     defer f.close(io);
     const end = try f.stat(io);
-    try f.writePositionalAll(io, line.items, end.size);
+    try f.writePositionalAll(io, line, end.size);
+}
+
+/// 主机密钥变化且用户确认后，用新 key 替换该主机在 known_hosts 里的旧条目。
+/// 只删普通主机行，保留 @revoked/@cert-authority；否则下次连接仍会拿旧 key
+/// 比对，反复弹“主机密钥已变化”。
+fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const u8, port: u16, blob: []const u8) !void {
+    const name = try hostKeyName(alloc, host, port);
+    defer alloc.free(name);
+    const names = [_][]const u8{ name, host };
+
+    const old = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => try alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer alloc.free(old);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, old, '\n');
+    while (lines.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        var host_field: ?[]const u8 = null;
+        if (trimmed.len > 0 and trimmed[0] != '#') {
+            var line = trimmed;
+            var marker = false;
+            if (std.mem.startsWith(u8, line, "@revoked ")) {
+                marker = true;
+                line = std.mem.trimStart(u8, line["@revoked ".len..], " \t");
+            } else if (std.mem.startsWith(u8, line, "@cert-authority ")) {
+                marker = true;
+                line = std.mem.trimStart(u8, line["@cert-authority ".len..], " \t");
+            }
+            if (!marker) {
+                var fields = std.mem.tokenizeAny(u8, line, " \t");
+                if (fields.next()) |hf| {
+                    var hit = false;
+                    if (std.mem.startsWith(u8, hf, "|1|")) {
+                        hit = matchesHashed(alloc, hf, &names);
+                    } else {
+                        var hs = std.mem.splitScalar(u8, hf, ',');
+                        while (hs.next()) |pattern| {
+                            for (names) |n| {
+                                if (hostMatches(pattern, n)) hit = true;
+                            }
+                        }
+                    }
+                    if (hit) host_field = hf;
+                }
+            }
+        }
+        if (host_field != null) continue;
+        try out.appendSlice(alloc, raw);
+        try out.append(alloc, '\n');
+    }
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(alloc, '\n');
+    const line = try formatLine(alloc, host, port, blob, "");
+    defer alloc.free(line);
+    try out.appendSlice(alloc, line);
+
+    _ = std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path) orelse ".") catch {};
+    var atomic = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch
+        return error.KnownHostsWriteFailed;
+    defer atomic.deinit(io);
+    atomic.file.writeStreamingAll(io, out.items) catch return error.KnownHostsWriteFailed;
+    atomic.replace(io) catch return error.KnownHostsWriteFailed;
+}
+
+pub fn replace(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const u8, port: u16, blob: []const u8) !void {
+    return replaceLine(io, alloc, path, host, port, blob);
 }
 
 test "wildcard host matching" {
@@ -279,4 +354,41 @@ test "revoked key is reported separately" {
 
     const files = [_][]const u8{path};
     try std.testing.expectEqual(Verdict.revoked, try check(io, std.testing.allocator, &files, "revoked.example", 22, blob));
+}
+
+test "changed host key replaces the old entry" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_blob = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x04old!";
+    const new_blob = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x04new!";
+    const other_blob = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x05other";
+    const enc = base64.standard_no_pad.Encoder;
+    var old_b64_buf: [128]u8 = undefined;
+    var other_b64_buf: [128]u8 = undefined;
+    const old_b64 = enc.encode(&old_b64_buf, old_blob);
+    const other_b64 = enc.encode(&other_b64_buf, other_blob);
+
+    const old_line = try std.fmt.allocPrint(alloc, "changed.example ssh-ed25519 {s}\nother.example ssh-ed25519 {s}\n", .{ old_b64, other_b64 });
+    defer alloc.free(old_line);
+    var f = try tmp.dir.createFile(io, "known_hosts", .{});
+    defer f.close(io);
+    try f.writePositionalAll(io, old_line, 0);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path_buf);
+    const path = try std.fmt.allocPrint(alloc, "{s}/known_hosts", .{path_buf[0..len]});
+    defer alloc.free(path);
+
+    try replace(io, alloc, path, "changed.example", 22, new_blob);
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
+    defer alloc.free(data);
+
+    var new_b64_buf: [128]u8 = undefined;
+    const new_b64 = enc.encode(&new_b64_buf, new_blob);
+    try std.testing.expect(std.mem.indexOf(u8, data, old_b64) == null);
+    try std.testing.expect(std.mem.indexOf(u8, data, new_b64) != null);
+    try std.testing.expect(std.mem.indexOf(u8, data, other_b64) != null);
 }
