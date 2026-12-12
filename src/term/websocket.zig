@@ -308,7 +308,14 @@ pub fn serve(
                     const cols = control.cols orelse continue;
                     const rows = control.rows orelse continue;
                     if (cols < 2 or rows < 1) continue;
-                    pty.resize(s.master, cols, rows);
+                    // 远程 SSH 会话的“PTY”在对面，pty.resize(s.master) 只会
+                    // 改本地 socketpair；必须发 SSH window-change，否则远端一
+                    // 直停在建立时的 80x24，ps 等命令按 80 列截断。
+                    if (s.remote) |r| {
+                        r.resize(r.ctx, cols, rows);
+                    } else {
+                        pty.resize(s.master, cols, rows);
+                    }
                 }
             },
             else => return,
