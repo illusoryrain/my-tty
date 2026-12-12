@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    # 每天跑一次完整矩阵，包含 terminal/SFTP 基准。
+    - cron: "0 3 * * *"
 
 permissions:
   contents: read
