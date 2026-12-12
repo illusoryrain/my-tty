@@ -117,7 +117,7 @@ fn parseFile(st: *State, path: []const u8) Error!void {
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |raw| {
         const line = stripInlineComment(std.mem.trim(u8, raw, " \t\r"));
-        if (line.len == 0 or line[0] == '#') continue;
+        if (line.len == 0) continue;
 
         const key_end = std.mem.indexOfAny(u8, line, " \t=") orelse line.len;
         const key = line[0..key_end];
@@ -405,7 +405,7 @@ test "host patterns" {
     try std.testing.expect(hostListMatches("prod staging", "staging"));
     try std.testing.expect(!hostListMatches("prod !blocked", "blocked"));
     try std.testing.expect(hostListMatches("*", "anything"));
-    try std.testing.expect(!hostListMatches("*", "anything") == false);
+    try std.testing.expect(hostListMatches("*", "anything"));
 }
 
 test "glob matching" {

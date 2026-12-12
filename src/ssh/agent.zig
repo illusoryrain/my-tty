@@ -13,7 +13,6 @@ const SIGN_REQUEST: u8 = 13;
 const SIGN_RESPONSE: u8 = 14;
 
 pub const RSA_SHA2_256: u32 = 2;
-pub const RSA_SHA2_512: u32 = 4;
 
 pub const Identity = struct {
     blob: []const u8,

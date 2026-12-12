@@ -117,7 +117,6 @@ pub const Conn = struct {
     out_fd: posix.fd_t = -1,
     in_fd: posix.fd_t = -1,
     wake_fd: posix.fd_t = -1,
-    exit_status: ?u32 = null,
     closed: bool = false,
 
     // SFTP 字节流
@@ -695,19 +694,6 @@ pub const Conn = struct {
         }
     }
 
-    pub fn openTerminal(self: *Conn, term: []const u8, cols: u16, rows: u16) !void {
-        try self.openChannel(&self.term_local, &self.term_remote, &self.term_window);
-        try self.requestPty(term, cols, rows);
-
-        var w = wire.Writer.init(self.alloc);
-        defer w.deinit();
-        try w.u32be(self.term_remote);
-        try w.string("shell");
-        try w.boolean(true);
-        try self.packet(Msg.CHANNEL_REQUEST, w.items());
-        try self.expectChannelSuccess();
-    }
-
     /// 带 PTY 的 exec：用于注入 shell 包装命令（记录 pid 以便跟踪 cwd）。
     pub fn openTerminalExec(self: *Conn, term: []const u8, cols: u16, rows: u16, command: []const u8) !void {
         try self.openChannel(&self.term_local, &self.term_remote, &self.term_window);
@@ -972,7 +958,7 @@ pub const Conn = struct {
                 const channel = try c.u32be();
                 const data = try c.string();
                 if (channel == self.term_local) {
-                                self.writeOutput(data);
+                    self.writeOutput(data);
                     try self.consumeWindow(channel, @intCast(data.len));
                 } else if (channel == self.sftp_local) {
                     try self.sftp_in.appendSlice(self.alloc, data);
@@ -997,11 +983,8 @@ pub const Conn = struct {
             Msg.CHANNEL_REQUEST => {
                 var c = wire.Cursor.init(body);
                 const channel = try c.u32be();
-                const request = try c.string();
+                _ = try c.string(); // request name
                 const want_reply = try c.boolean();
-                if (std.mem.eql(u8, request, "exit-status")) {
-                    self.exit_status = try c.u32be();
-                }
                 if (want_reply) {
                     if (channel == self.term_local) {
                         var w = wire.Writer.init(self.alloc);
@@ -1018,7 +1001,7 @@ pub const Conn = struct {
             Msg.IGNORE, Msg.DEBUG, Msg.EXT_INFO => {},
             Msg.DISCONNECT => return error.ProtocolError,
             Msg.KEXINIT => try self.rekey(payload.items),
-            else => try self.packet(Msg.UNIMPLEMENTED, &.{0, 0, 0, 0}),
+            else => try self.packet(Msg.UNIMPLEMENTED, &.{ 0, 0, 0, 0 }),
         }
     }
 

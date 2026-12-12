@@ -58,8 +58,7 @@ const JumpTarget = struct {
     port: ?u16 = null,
 };
 
-pub fn parseJump(arena: std.mem.Allocator, value: []const u8, default_port: u16) !JumpTarget {
-    _ = default_port;
+pub fn parseJump(arena: std.mem.Allocator, value: []const u8) !JumpTarget {
     var rest = value;
     // 多级跳板用逗号分隔；这里只取第一级，后续由它的配置继续递归。
     if (std.mem.indexOfScalar(u8, rest, ',')) |i| rest = rest[0..i];
@@ -114,7 +113,7 @@ fn openAuthed(
     if (cfg.proxy_jump) |pj| {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
-        const target = try parseJump(arena_state.allocator(), pj, 22);
+        const target = try parseJump(arena_state.allocator(), pj);
         const j = try openAuthed(io, alloc, environ, target.alias, prompt, password_hint, depth + 1, target.user, target.port);
         // 交给 errdefer 管理，失败路径不会泄漏跳板连接。
         jump = j;
@@ -302,11 +301,11 @@ fn verifyHostKey(
     }
 
     const verdict = known_hosts.check(io, alloc, files.items, name, port, c.host_key) catch .unknown;
-    // @revoked 的钥匙任何情况下都不接受，连 StrictHostKeyChecking=no 也不行。
-    if (verdict == .revoked) return error.HostKeyRejected;
 
     // 主机证书：信任锚是 @cert-authority 里的 CA 公钥。
     if (c.host_ca.len > 0) {
+        // @revoked 的钥匙任何情况下都不接受，连 StrictHostKeyChecking=no 也不行。
+        if (verdict == .revoked) return error.HostKeyRejected;
         if (verdict == .match) return;
         const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, port, c.host_ca) catch false;
         if (trusted) return;
@@ -427,33 +426,36 @@ fn authenticateIdentities(
     const arena = arena_state.allocator();
 
     // agent 身份优先：带 passphrase 的私钥通常都由 agent 持有。
-    if (environ.getPosix("SSH_AUTH_SOCK")) |sock| {
-        var ag = agent_mod.Agent.connect(io, alloc, sock) catch null;
-        if (ag) |*a| {
-            defer a.deinit();
-            const ids = a.identities(arena) catch &.{};
-            for (ids) |id| {
-                const algo = sigAlgoForBlob(id.blob) orelse continue;
-                const S = struct {
-                    a: *agent_mod.Agent,
-                    arena: std.mem.Allocator,
-                    key_blob: []const u8,
-                    rsa: bool,
-                    fn sign(ctx: *anyopaque, data: []const u8, sig_algo: []const u8) anyerror![]u8 {
-                        const s: *@This() = @ptrCast(@alignCast(ctx));
-                        _ = sig_algo;
-                        return s.a.sign(s.arena, s.key_blob, data, s.rsa);
-                    }
-                };
-                var sctx = S{ .a = a, .arena = arena, .key_blob = id.blob, .rsa = std.mem.eql(u8, algo, "rsa-sha2-256") };
-                c.authPublicKeyBlob(user, id.blob, algo, algo, &sctx, S.sign) catch |err| switch (err) {
-                    error.AuthRejected => {
-                        if (c.authPartial()) return .partial;
-                        continue;
-                    },
-                    else => return err,
-                };
-                return .success;
+    // IdentitiesOnly=yes 时只允许配置文件明确列出的身份，不能用 agent 里
+    // 其它现成的 key。
+    if (!cfg.identities_only) {
+        if (environ.getPosix("SSH_AUTH_SOCK")) |sock| {
+            var ag = agent_mod.Agent.connect(io, alloc, sock) catch null;
+            if (ag) |*a| {
+                defer a.deinit();
+                const ids = a.identities(arena) catch &.{};
+                for (ids) |id| {
+                    const algo = sigAlgoForBlob(id.blob) orelse continue;
+                    const S = struct {
+                        a: *agent_mod.Agent,
+                        arena: std.mem.Allocator,
+                        key_blob: []const u8,
+                        rsa: bool,
+                        fn sign(ctx: *anyopaque, data: []const u8, _: []const u8) anyerror![]u8 {
+                            const s: *@This() = @ptrCast(@alignCast(ctx));
+                            return s.a.sign(s.arena, s.key_blob, data, s.rsa);
+                        }
+                    };
+                    var sctx = S{ .a = a, .arena = arena, .key_blob = id.blob, .rsa = std.mem.eql(u8, algo, "rsa-sha2-256") };
+                    c.authPublicKeyBlob(user, id.blob, algo, algo, &sctx, S.sign) catch |err| switch (err) {
+                        error.AuthRejected => {
+                            if (c.authPartial()) return .partial;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    return .success;
+                }
             }
         }
     }
@@ -463,6 +465,8 @@ fn authenticateIdentities(
     defer paths.deinit(arena);
     for (cfg.identity_files.items) |p| try paths.append(arena, p);
     if (paths.items.len == 0) {
+        // IdentitiesOnly=yes 且没有 IdentityFile：没有可用的显式身份。
+        if (cfg.identities_only) return .rejected;
         const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
         defer alloc.free(home);
         for ([_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" }) |name| {
@@ -639,6 +643,7 @@ fn hasEncryptedIdentity(
     defer paths.deinit(arena);
     for (cfg.identity_files.items) |p| paths.append(arena, p) catch return false;
     if (paths.items.len == 0) {
+        if (cfg.identities_only) return false;
         const home = pty.resolveHome(io, alloc, environ) catch return false;
         defer alloc.free(home);
         for ([_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" }) |name| {

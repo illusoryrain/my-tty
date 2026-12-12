@@ -4,7 +4,6 @@ const net = std.Io.net;
 const Io = std.Io;
 const session = @import("../session_manager.zig");
 const ssh_client = @import("../ssh/client.zig");
-const ssh_conn = @import("../ssh/conn.zig");
 const pty = @import("../pty.zig");
 const Manager = session.Manager;
 const Attachment = session.Attachment;
@@ -48,9 +47,7 @@ const WsPrompt = struct {
     ws: *http.Server.WebSocket,
     scratch: [1024]u8 = undefined,
     pw: [4096]u8 = undefined,
-    pw_len: usize = 0,
     newpw: [4096]u8 = undefined,
-    newpw_len: usize = 0,
 
     fn sendJson(self: *WsPrompt, comptime T: type, value: T) bool {
         var buf: [2048]u8 = undefined;
@@ -93,7 +90,6 @@ const WsPrompt = struct {
             const pw = control.password orelse continue;
             if (pw.len > self.pw.len) return null;
             @memcpy(self.pw[0..pw.len], pw);
-            self.pw_len = pw.len;
             return self.pw[0..pw.len];
         }
     }
@@ -114,7 +110,6 @@ const WsPrompt = struct {
             const pw = control.password orelse continue;
             if (pw.len > self.pw.len) return null;
             @memcpy(self.pw[0..pw.len], pw);
-            self.pw_len = pw.len;
             return self.pw[0..pw.len];
         }
     }
@@ -135,7 +130,6 @@ const WsPrompt = struct {
             const pw = control.password orelse continue;
             if (pw.len > self.newpw.len) return null;
             @memcpy(self.newpw[0..pw.len], pw);
-            self.newpw_len = pw.len;
             return self.newpw[0..pw.len];
         }
     }
@@ -173,7 +167,6 @@ const WsPrompt = struct {
             const pw = control.password orelse continue;
             if (pw.len > self.pw.len) return null;
             @memcpy(self.pw[0..pw.len], pw);
-            self.pw_len = pw.len;
             return self.pw[0..pw.len];
         }
     }
@@ -251,7 +244,7 @@ pub fn serve(
             error.ConnectFailed => "{\"t\":\"error\",\"reason\":\"connect_failed\"}",
             error.KexFailed, error.KexAlgorithmMismatch => "{\"t\":\"error\",\"reason\":\"ssh_kex_failed\"}",
             error.ChannelFailed => "{\"t\":\"error\",\"reason\":\"ssh_channel_failed\"}",
-            error.UnsupportedKeyword, error.UnsupportedMatch => "{\"t\":\"error\",\"reason\":\"ssh_config_unsupported\"}", 
+            error.UnsupportedKeyword, error.UnsupportedMatch => "{\"t\":\"error\",\"reason\":\"ssh_config_unsupported\"}",
             error.TooManySessions => "{\"t\":\"error\",\"reason\":\"too_many_sessions\"}",
             error.SessionBusy => "{\"t\":\"error\",\"reason\":\"session_busy\"}",
             error.PtySpawnFailed => "{\"t\":\"error\",\"reason\":\"pty_failed\"}",

@@ -9,8 +9,6 @@ const base64 = std.base64;
 
 pub const Verdict = enum { match, changed, revoked, unknown };
 
-pub const Strict = enum { yes, accept_new, no };
-
 fn decode64(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     var t = text;
     while (t.len > 0 and t[t.len - 1] == '=') t = t[0 .. t.len - 1];
@@ -96,9 +94,8 @@ fn checkFile(io: Io, alloc: std.mem.Allocator, path: []const u8, names: []const 
 
         var fields = std.mem.tokenizeAny(u8, line, " \t");
         const host_field = fields.next() orelse continue;
-        const key_type = fields.next() orelse continue;
+        _ = fields.next() orelse continue; // key type
         const key_b64 = fields.next() orelse continue;
-        _ = key_type;
 
         var host_hit = false;
         if (std.mem.startsWith(u8, host_field, "|1|")) {
@@ -141,7 +138,7 @@ pub fn check(
             .match => return .match,
             .changed => changed = true,
             .revoked => return .revoked,
-            .unknown => {},
+            .unknown => {}, // checkFile 只返回 match/changed/revoked
         };
     }
     return if (changed) .changed else .unknown;
@@ -259,8 +256,9 @@ fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const
     var lines = std.mem.splitScalar(u8, old, '\n');
     while (lines.next()) |raw| {
         const trimmed = std.mem.trim(u8, raw, " \t\r");
-        var host_field: ?[]const u8 = null;
-        if (trimmed.len > 0 and trimmed[0] != '#') {
+        if (trimmed.len == 0) continue;
+        var drop = false;
+        if (trimmed[0] != '#') {
             var line = trimmed;
             var marker = false;
             if (std.mem.startsWith(u8, line, "@revoked ")) {
@@ -273,26 +271,23 @@ fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const
             if (!marker) {
                 var fields = std.mem.tokenizeAny(u8, line, " \t");
                 if (fields.next()) |hf| {
-                    var hit = false;
                     if (std.mem.startsWith(u8, hf, "|1|")) {
-                        hit = matchesHashed(alloc, hf, &names);
+                        drop = matchesHashed(alloc, hf, &names);
                     } else {
                         var hs = std.mem.splitScalar(u8, hf, ',');
                         while (hs.next()) |pattern| {
                             for (names) |n| {
-                                if (hostMatches(pattern, n)) hit = true;
+                                if (hostMatches(pattern, n)) drop = true;
                             }
                         }
                     }
-                    if (hit) host_field = hf;
                 }
             }
         }
-        if (host_field != null) continue;
+        if (drop) continue;
         try out.appendSlice(alloc, raw);
         try out.append(alloc, '\n');
     }
-    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(alloc, '\n');
     const line = try formatLine(alloc, host, port, blob, "");
     defer alloc.free(line);
     try out.appendSlice(alloc, line);
@@ -329,7 +324,6 @@ test "hashed known_hosts entry matches" {
     defer std.testing.allocator.free(field);
     try std.testing.expect(matchesHashed(std.testing.allocator, field, &.{"example.com"}));
 }
-
 
 test "revoked key is reported separately" {
     const io = std.testing.io;

@@ -12,7 +12,6 @@ const wire = @import("wire.zig");
 pub const ConnectError = error{
     UnknownHost,
     ConnectFailed,
-    SocketFailed,
 } || std.mem.Allocator.Error;
 
 pub const Transport = struct {
@@ -77,7 +76,7 @@ pub const Transport = struct {
 
     pub fn handshakeStrings(self: *Transport, alloc: std.mem.Allocator, client_version: []const u8) ![]u8 {
         // 先发自己的标识串；对端可能先发，也可能后发，顺序不重要。
-        try self.writeRaw(alloc, client_version);
+        try self.writeRaw(client_version);
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(alloc);
         while (true) {
@@ -128,8 +127,7 @@ pub const Transport = struct {
         self.in.shrinkRetainingCapacity(self.in.items.len - n);
     }
 
-    pub fn writeRaw(self: *Transport, alloc: std.mem.Allocator, bytes: []const u8) !void {
-        _ = alloc;
+    pub fn writeRaw(self: *Transport, bytes: []const u8) !void {
         var off: usize = 0;
         while (off < bytes.len) {
             const rc = std.os.linux.write(self.fd, bytes[off..].ptr, bytes.len - off);
@@ -205,11 +203,7 @@ pub const Transport = struct {
             while (i < pad) : (i += 1) try out.append(alloc, 0);
             self.plain_send_seq +%= 1;
         }
-        try self.writeRaw(alloc, out.items);
-    }
-
-    pub fn hasCipher(self: *const Transport) bool {
-        return self.chacha != null;
+        try self.writeRaw(out.items);
     }
 
     /// 上一次 read 可能一次读进多个包；这些包要优先处理，不能等下一次 poll。

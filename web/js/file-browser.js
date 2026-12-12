@@ -3,7 +3,7 @@ import { api, joinPath, notice, parentOf } from "./file-api.js";
 import { requestCwd } from "./terminal-connection.js";
 import { activePane } from "./terminal-pane.js";
 import { baseName } from "./text-editor.js";
-import { fileSource, onFileSource } from "./file-source.js";
+import { onFileSource } from "./file-source.js";
 
 export let currentDir = "";
 export const treeExpanded = new Set([""]);

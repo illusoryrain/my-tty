@@ -92,7 +92,7 @@ pub fn handle(
                 const seconds = @min(@as(i96, 3600), 120 + @divTrunc(bytes, 32 * 1024));
                 conn.connSetDeadline(io, fd, seconds);
             }
-            return ssh_fs_routes.handle(io, gpa, manager, request);
+            return ssh_fs_routes.handle(gpa, manager, request);
         }
         if (std.mem.eql(u8, path, "/api/ssh/hosts")) {
             conn.connSetDeadline(io, fd, 15);

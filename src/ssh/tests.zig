@@ -191,11 +191,11 @@ test "proxy jump target parsing" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    const one = try client.parseJump(a, "deploy@jump.example:2222", 22);
+    const one = try client.parseJump(a, "deploy@jump.example:2222");
     try std.testing.expectEqualStrings("jump.example", one.alias);
     try std.testing.expectEqual(@as(?u16, 2222), one.port);
 
-    const two = try client.parseJump(a, "jump1,jump2", 22);
+    const two = try client.parseJump(a, "jump1,jump2");
     try std.testing.expectEqualStrings("jump1", two.alias);
     try std.testing.expectEqual(@as(?u16, null), two.port);
 }

@@ -296,11 +296,6 @@ pub const Chacha = struct {
         ChaCha20.xor(body, body, 1, key[0..32].*, zero_nonce);
         return body;
     }
-
-    pub fn resetSeq(self: *Chacha) void {
-        self.send_seq = 0;
-        self.recv_seq = 0;
-    }
 };
 
 /// 未加密阶段的包长度（4 字节大端）。

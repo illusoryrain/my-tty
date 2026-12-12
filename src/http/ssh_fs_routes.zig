@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const http = std.http;
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const session_mod = @import("../session_manager.zig");
@@ -59,7 +58,6 @@ fn openCtx(
 }
 
 pub fn handle(
-    io: Io,
     gpa: Allocator,
     manager: *session_mod.Manager,
     request: *http.Server.Request,
@@ -81,7 +79,7 @@ pub fn handle(
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/write")) {
         if (request.head.method != .PUT) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return write(io, gpa, arena, manager, request) catch |err| failMapped(request, arena, err);
+        return write(gpa, arena, manager, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/mkdir")) {
         if (request.head.method != .POST) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
@@ -101,7 +99,7 @@ pub fn handle(
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/upload")) {
         if (request.head.method != .PUT) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return upload(io, gpa, arena, manager, request) catch |err| failMapped(request, arena, err);
+        return upload(gpa, arena, manager, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/download")) {
         if (request.head.method != .GET) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
@@ -222,8 +220,7 @@ fn read(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.R
     });
 }
 
-fn readBody(io: Io, gpa: Allocator, arena: Allocator, request: *http.Server.Request, cap: usize) !?[]const u8 {
-    _ = io;
+fn readBody(gpa: Allocator, arena: Allocator, request: *http.Server.Request, cap: usize) !?[]const u8 {
     if (request.head.content_length) |len| {
         if (len > cap) {
             try respond.failClose(request, arena, .payload_too_large, "body_too_large");
@@ -248,7 +245,6 @@ fn readBody(io: Io, gpa: Allocator, arena: Allocator, request: *http.Server.Requ
 }
 
 fn write(
-    io: Io,
     gpa: Allocator,
     arena: Allocator,
     manager: *session_mod.Manager,
@@ -264,7 +260,7 @@ fn write(
     const exclusive = std.mem.eql(u8, try query.param(arena, request, "exclusive"), "1");
     const abs = try absolutize(arena, rel);
 
-    const body = (try readBody(io, gpa, arena, request, limits.max_write)) orelse return;
+    const body = (try readBody(gpa, arena, request, limits.max_write)) orelse return;
     defer gpa.free(body);
 
     if (exclusive) {
@@ -388,7 +384,6 @@ fn rename(arena: Allocator, manager: *session_mod.Manager, request: *http.Server
 }
 
 fn upload(
-    io: Io,
     gpa: Allocator,
     arena: Allocator,
     manager: *session_mod.Manager,
@@ -402,7 +397,7 @@ fn upload(
     if (rel.len == 0) return respond.fail(request, arena, .bad_request, "invalid_path");
     const abs = try absolutize(arena, rel);
 
-    const body = (try readBody(io, gpa, arena, request, limits.max_upload)) orelse return;
+    const body = (try readBody(gpa, arena, request, limits.max_upload)) orelse return;
     defer gpa.free(body);
 
     try writeViaTemp(arena, ctx.conn, abs, body, false);

@@ -13,9 +13,7 @@ pub const FXP = struct {
     pub const READ: u8 = 5;
     pub const WRITE: u8 = 6;
     pub const LSTAT: u8 = 7;
-    pub const FSTAT: u8 = 8;
     pub const SETSTAT: u8 = 9;
-    pub const FSETSTAT: u8 = 10;
     pub const OPENDIR: u8 = 11;
     pub const READDIR: u8 = 12;
     pub const REMOVE: u8 = 13;
@@ -23,9 +21,6 @@ pub const FXP = struct {
     pub const RMDIR: u8 = 15;
     pub const REALPATH: u8 = 16;
     pub const STAT: u8 = 17;
-    pub const RENAME: u8 = 18;
-    pub const READLINK: u8 = 19;
-    pub const SYMLINK: u8 = 20;
     pub const STATUS: u8 = 101;
     pub const HANDLE: u8 = 102;
     pub const DATA: u8 = 103;
@@ -37,7 +32,6 @@ pub const FXP = struct {
 pub const FXF = struct {
     pub const READ: u32 = 0x01;
     pub const WRITE: u32 = 0x02;
-    pub const APPEND: u32 = 0x04;
     pub const CREAT: u32 = 0x08;
     pub const TRUNC: u32 = 0x10;
     pub const EXCL: u32 = 0x20;
@@ -56,10 +50,6 @@ pub const StatusCode = struct {
     pub const EOF: u32 = 1;
     pub const NO_SUCH_FILE: u32 = 2;
     pub const PERMISSION_DENIED: u32 = 3;
-    pub const FAILURE: u32 = 4;
-    pub const BAD_MESSAGE: u32 = 5;
-    pub const NO_CONNECTION: u32 = 6;
-    pub const CONNECTION_LOST: u32 = 7;
     pub const OP_UNSUPPORTED: u32 = 8;
 };
 
@@ -120,15 +110,6 @@ pub fn firstNames(c: *wire.Cursor, out: *std.ArrayList(Name), alloc: std.mem.All
         const attrs = try getAttrs(c);
         try out.append(alloc, .{ .filename = filename, .longname = longname, .attrs = attrs });
     }
-}
-
-/// 只保留文件名里最后一段；SFTP 列表里的 name 是纯文件名。
-pub fn baseName(path: []const u8) []const u8 {
-    var i = path.len;
-    while (i > 0) : (i -= 1) {
-        if (path[i - 1] == '/' and i - 1 < path.len) return path[i..];
-    }
-    return path;
 }
 
 test "attrs round trip" {
