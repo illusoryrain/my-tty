@@ -170,6 +170,32 @@ const AuthMethod = enum {
     }
 };
 
+const AuthProgress = struct {
+    password: bool = false,
+    keys: bool = false,
+    keyboard: bool = false,
+
+    fn used(self: AuthProgress, method: AuthMethod) bool {
+        return switch (method) {
+            .password => self.password,
+            .publickey => self.keys,
+            .keyboard => self.keyboard,
+        };
+    }
+
+    fn mark(self: *AuthProgress, method: AuthMethod) void {
+        switch (method) {
+            .password => self.password = true,
+            .publickey => self.keys = true,
+            .keyboard => self.keyboard = true,
+        }
+    }
+
+    fn reset(self: *AuthProgress) void {
+        self.* = .{};
+    }
+};
+
 const password_order = [_]AuthMethod{ .password, .keyboard, .publickey };
 const key_order = [_]AuthMethod{ .publickey, .keyboard, .password };
 
@@ -189,9 +215,7 @@ fn authenticate(
     if (try c.beginAuth(user)) return true;
 
     var password = password_hint;
-    var tried_password = false;
-    var tried_keys = false;
-    var tried_keyboard = false;
+    var progress: AuthProgress = .{};
 
     while (true) {
         const methods = c.authMethods();
@@ -202,12 +226,7 @@ fn authenticate(
 
         var choice: ?AuthMethod = null;
         for (order) |candidate| {
-            const used = switch (candidate) {
-                .password => tried_password,
-                .publickey => tried_keys,
-                .keyboard => tried_keyboard,
-            };
-            if (!used and (!listed or containsMethod(methods, candidate.wireName()))) {
+            if (!progress.used(candidate) and (!listed or containsMethod(methods, candidate.wireName()))) {
                 choice = candidate;
                 break;
             }
@@ -216,7 +235,7 @@ fn authenticate(
 
         const outcome = switch (method) {
             .password => blk: {
-                tried_password = true;
+                progress.mark(.password);
                 if (password == null) {
                     if (!allow_prompt) return error.AuthPromptRequired;
                     password = prompt.password(prompt.ctx, cfg.host_name, user) orelse return false;
@@ -224,11 +243,11 @@ fn authenticate(
                 break :blk try passwordOnce(c, user, password.?, prompt);
             },
             .publickey => blk: {
-                tried_keys = true;
+                progress.mark(.publickey);
                 break :blk try authenticateIdentities(io, alloc, environ, cfg, c, user, prompt);
             },
             .keyboard => blk: {
-                tried_keyboard = true;
+                progress.mark(.keyboard);
                 break :blk try keyboardOnce(c, user, password, prompt);
             },
         };
@@ -239,11 +258,7 @@ fn authenticate(
         // password，在 AuthenticationMethods=publickey,password 的服务器上这
         // 一步必然被拒；公钥完成后剩下的 password 必须允许再试一次，否则正确
         // 密码也永远走不到。新一轮因子开始，清空上一轮的“已试过”标记。
-        if (outcome == .partial) {
-            tried_password = false;
-            tried_keys = false;
-            tried_keyboard = false;
-        }
+        if (outcome == .partial) progress.reset();
     }
 }
 
@@ -349,6 +364,35 @@ fn verifyHostKey(
     }
 }
 
+const KnownHostsAction = enum { append, replace, authority };
+
+fn updateKnownHost(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    name: []const u8,
+    port: u16,
+    blob: []const u8,
+    action: KnownHostsAction,
+) !void {
+    if (cfg.user_known_hosts.items.len == 0 and cfg.user_known_hosts_none) return;
+    const path = if (cfg.user_known_hosts.items.len > 0)
+        try alloc.dupe(u8, cfg.user_known_hosts.items[0])
+    else blk: {
+        const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+        defer alloc.free(home);
+        break :blk try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
+    };
+    defer alloc.free(path);
+
+    switch (action) {
+        .append => try known_hosts.append(io, alloc, path, name, port, blob),
+        .replace => try known_hosts.replace(io, alloc, path, name, port, blob),
+        .authority => try known_hosts.appendAuthority(io, alloc, path, name, port, blob),
+    }
+}
+
 fn appendKnownHost(
     io: Io,
     alloc: std.mem.Allocator,
@@ -358,16 +402,7 @@ fn appendKnownHost(
     port: u16,
     blob: []const u8,
 ) !void {
-    if (cfg.user_known_hosts.items.len == 0 and cfg.user_known_hosts_none) return;
-    if (cfg.user_known_hosts.items.len > 0) {
-        try known_hosts.append(io, alloc, cfg.user_known_hosts.items[0], name, port, blob);
-        return;
-    }
-    const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
-    defer alloc.free(home);
-    const path = try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
-    defer alloc.free(path);
-    try known_hosts.append(io, alloc, path, name, port, blob);
+    return updateKnownHost(io, alloc, environ, cfg, name, port, blob, .append);
 }
 
 fn replaceKnownHost(
@@ -379,16 +414,7 @@ fn replaceKnownHost(
     port: u16,
     blob: []const u8,
 ) !void {
-    if (cfg.user_known_hosts.items.len == 0 and cfg.user_known_hosts_none) return;
-    if (cfg.user_known_hosts.items.len > 0) {
-        try known_hosts.replace(io, alloc, cfg.user_known_hosts.items[0], name, port, blob);
-        return;
-    }
-    const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
-    defer alloc.free(home);
-    const path = try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
-    defer alloc.free(path);
-    try known_hosts.replace(io, alloc, path, name, port, blob);
+    return updateKnownHost(io, alloc, environ, cfg, name, port, blob, .replace);
 }
 
 fn appendAuthority(
@@ -400,16 +426,7 @@ fn appendAuthority(
     port: u16,
     ca_blob: []const u8,
 ) !void {
-    if (cfg.user_known_hosts.items.len == 0 and cfg.user_known_hosts_none) return;
-    if (cfg.user_known_hosts.items.len > 0) {
-        try known_hosts.appendAuthority(io, alloc, cfg.user_known_hosts.items[0], name, port, ca_blob);
-        return;
-    }
-    const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
-    defer alloc.free(home);
-    const path = try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home});
-    defer alloc.free(path);
-    try known_hosts.appendAuthority(io, alloc, path, name, port, ca_blob);
+    return updateKnownHost(io, alloc, environ, cfg, name, port, ca_blob, .authority);
 }
 
 fn authenticateIdentities(

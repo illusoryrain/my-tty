@@ -21,8 +21,11 @@ pub const Transport = struct {
     fd: posix.fd_t,
     chacha: ?wire.Chacha = null,
     strict: bool = false,
-    /// 未消费的字节。每次 readPacket 后把剩余部分前移。
+    /// 未消费的字节；start 之前是已经消费的前缀。
     in: std.ArrayList(u8) = .empty,
+    in_start: usize = 0,
+    /// 加密后的发送包复用一个缓冲区，避免每个包都分配。
+    send_out: std.ArrayList(u8) = .empty,
     /// 明文阶段的包序号；不支持 strict KEX 的服务器会在加密后继续沿用。
     plain_send_seq: u32 = 0,
     plain_recv_seq: u32 = 0,
@@ -61,6 +64,7 @@ pub const Transport = struct {
 
     pub fn deinit(self: *Transport) void {
         self.in.deinit(self.gpa);
+        self.send_out.deinit(self.gpa);
         self.close();
     }
 
@@ -90,14 +94,22 @@ pub const Transport = struct {
     }
 
     fn readByteBlocking(self: *Transport) !u8 {
-        while (true) {
-            if (self.in.items.len > 0) {
-                const b = self.in.items[0];
-                _ = self.in.orderedRemove(0);
-                return b;
-            }
-            try self.fill();
-        }
+        try self.ensure(1);
+        const b = self.in.items[self.in_start];
+        self.consume(1);
+        return b;
+    }
+
+    fn pending(self: *const Transport) []const u8 {
+        return self.in.items[self.in_start..];
+    }
+
+    fn compact(self: *Transport) void {
+        if (self.in_start == 0) return;
+        const rest = self.in.items.len - self.in_start;
+        std.mem.copyForwards(u8, self.in.items[0..rest], self.in.items[self.in_start..]);
+        self.in.items.len = rest;
+        self.in_start = 0;
     }
 
     fn fill(self: *Transport) !void {
@@ -110,21 +122,24 @@ pub const Transport = struct {
         try self.in.appendSlice(self.gpa, buf[0..n]);
     }
 
-    /// 保证 in 里至少 need 字节。
+    /// 保证未消费区至少有 need 字节。
     pub fn ensure(self: *Transport, need: usize) !void {
-        while (self.in.items.len < need) {
+        while (self.pending().len < need) {
+            self.compact();
             try self.fill();
         }
     }
 
     pub fn consume(self: *Transport, n: usize) void {
-        std.debug.assert(n <= self.in.items.len);
-        if (n == self.in.items.len) {
+        std.debug.assert(n <= self.pending().len);
+        self.in_start += n;
+        if (self.in_start == self.in.items.len) {
             self.in.clearRetainingCapacity();
-            return;
+            self.in_start = 0;
+        } else if (self.in_start >= 64 * 1024 and self.in_start * 2 >= self.in.items.len) {
+            // 只在消费超过低水位时搬一次，避免每包都 memmove。
+            self.compact();
         }
-        std.mem.copyForwards(u8, self.in.items[0 .. self.in.items.len - n], self.in.items[n..]);
-        self.in.shrinkRetainingCapacity(self.in.items.len - n);
     }
 
     pub fn writeRaw(self: *Transport, bytes: []const u8) !void {
@@ -146,7 +161,7 @@ pub const Transport = struct {
     pub fn readPacket(self: *Transport, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
         try self.ensure(4);
         var len_buf: [4]u8 = undefined;
-        @memcpy(&len_buf, self.in.items[0..4]);
+        @memcpy(&len_buf, self.pending()[0..4]);
 
         var plain_len: usize = undefined;
         if (self.chacha) |*c| {
@@ -165,7 +180,7 @@ pub const Transport = struct {
         const total = 4 + plain_len + tag_overhead;
         try self.ensure(total);
 
-        const body_start = 4;
+        const body_start = self.in_start + 4;
         const body_len = plain_len;
         var body: []u8 = undefined;
         if (self.chacha) |*c| {
@@ -185,29 +200,27 @@ pub const Transport = struct {
         self.consume(total);
     }
 
-    pub fn writePacket(self: *Transport, payload: []const u8, alloc: std.mem.Allocator) !void {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(alloc);
-
+    pub fn writePacket(self: *Transport, payload: []const u8) !void {
+        self.send_out.clearRetainingCapacity();
         if (self.chacha) |*c| {
-            try c.seal(payload, wire.paddingForAead(payload.len), &out, alloc);
+            try c.seal(payload, wire.paddingForAead(payload.len), &self.send_out, self.gpa);
         } else {
             const pad = wire.paddingForPlain(payload.len);
             const plain_len: u32 = @intCast(1 + payload.len + pad);
             var len_buf: [4]u8 = undefined;
             std.mem.writeInt(u32, &len_buf, plain_len, .big);
-            try out.appendSlice(alloc, &len_buf);
-            try out.append(alloc, pad);
-            try out.appendSlice(alloc, payload);
+            try self.send_out.appendSlice(self.gpa, &len_buf);
+            try self.send_out.append(self.gpa, pad);
+            try self.send_out.appendSlice(self.gpa, payload);
             var i: usize = 0;
-            while (i < pad) : (i += 1) try out.append(alloc, 0);
+            while (i < pad) : (i += 1) try self.send_out.append(self.gpa, 0);
             self.plain_send_seq +%= 1;
         }
-        try self.writeRaw(out.items);
+        try self.writeRaw(self.send_out.items);
     }
 
     /// 上一次 read 可能一次读进多个包；这些包要优先处理，不能等下一次 poll。
     pub fn hasBuffered(self: *const Transport) bool {
-        return self.in.items.len > 0;
+        return self.pending().len > 0;
     }
 };

@@ -94,3 +94,73 @@ jobs:
           fi
       - name: browser tests
         run: ./scripts/browser-test.sh
+  ssh-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: start local sshd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+          sudo useradd -m -s /bin/bash sshtest || true
+          echo 'sshtest:TestPass123!' | sudo chpasswd
+          sudo mkdir -p /run/sshd
+          sudo ssh-keygen -A
+          cat >/tmp/mytty-sshd_config <<'EOF'
+          Port 2222
+          ListenAddress 127.0.0.1
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          PidFile /tmp/mytty-sshd.pid
+          PasswordAuthentication yes
+          KbdInteractiveAuthentication no
+          UsePAM no
+          PermitRootLogin no
+          AllowUsers sshtest
+          StrictModes no
+          Subsystem sftp /usr/lib/openssh/sftp-server
+          LogLevel VERBOSE
+          EOF
+          sudo /usr/sbin/sshd -f /tmp/mytty-sshd_config -E /tmp/mytty-sshd.log
+          for i in $(seq 1 50); do (echo >/dev/tcp/127.0.0.1/2222) 2>/dev/null && break; sleep 0.1; done
+      - name: build
+        run: zig build
+      - name: ssh matrix
+        run: |
+          ROOT=$(mktemp -d)
+          mkdir -p "$ROOT/.ssh"
+          cat >"$ROOT/.ssh/config" <<'EOF'
+          Host matrix
+              HostName localhost
+              User sshtest
+              Port 2222
+              StrictHostKeyChecking accept-new
+              UserKnownHostsFile ~/.ssh/known_hosts
+          Host matrix-hop
+              HostName localhost
+              User sshtest
+              Port 2222
+              StrictHostKeyChecking no
+              UserKnownHostsFile ~/.ssh/known_hosts
+          Host matrix-jump
+              HostName localhost
+              User sshtest
+              Port 2222
+              ProxyJump matrix-hop
+              StrictHostKeyChecking no
+              UserKnownHostsFile ~/.ssh/known_hosts
+          EOF
+          HOME="$ROOT" ./zig-out/bin/my-tty --host 127.0.0.1 --port 8099 --password matrix-pass >/tmp/mytty-matrix.log 2>&1 &
+          APP=$!
+          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:8099/ >/dev/null && break; sleep 0.1; done
+          BASE=http://127.0.0.1:8099 MYTTY_PASSWORD=matrix-pass SSH_ALIAS=matrix SSH_PASSWORD='TestPass123!' SSH_USER=sshtest SSH_JUMP_ALIAS=matrix-jump node tests/ssh/matrix.mjs
+          BASE=http://127.0.0.1:8099 MYTTY_PASSWORD=matrix-pass SSH_ALIAS=matrix SSH_PASSWORD='TestPass123!' ./scripts/bench.sh
+          kill "$APP"

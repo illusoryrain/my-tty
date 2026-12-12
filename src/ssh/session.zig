@@ -160,4 +160,3 @@ pub const ChmodCmd = struct {
         try c.sftpSetMode(self.path, self.mode);
     }
 };
-

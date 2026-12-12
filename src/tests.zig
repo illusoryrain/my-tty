@@ -20,6 +20,7 @@ test {
     _ = @import("ssh/known_hosts.zig");
     _ = @import("ssh/config.zig");
     _ = @import("ssh/agent.zig");
+    _ = @import("ssh/fuzz_tests.zig");
     _ = @import("ssh/tests.zig");
     _ = @import("session_manager.zig");
     _ = @import("session_state.zig");

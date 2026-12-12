@@ -12,7 +12,6 @@ const pty = @import("pty.zig");
 pub const max_hosts = 256;
 pub const max_config_bytes = 256 * 1024;
 
-
 pub const AddParams = struct {
     host: []const u8,
     user: []const u8 = "",

@@ -145,7 +145,7 @@ pub fn fingerprint(alloc: std.mem.Allocator, blob: []const u8) ![]u8 {
     const size = enc.calcSize(digest.len);
     const out = try alloc.alloc(u8, "SHA256:".len + size);
     @memcpy(out[0.."SHA256:".len], "SHA256:");
-    _ = enc.encode(out["SHA256:".len ..], &digest);
+    _ = enc.encode(out["SHA256:".len..], &digest);
     return out;
 }
 

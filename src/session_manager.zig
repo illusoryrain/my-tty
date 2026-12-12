@@ -160,7 +160,7 @@ pub const Manager = struct {
             }
 
             if (s.attachment) |att| self.shutAttachment(att);
-            s.closing = true;
+            s.lifecycle = .closing;
             // 持有一个临时引用，保证 stop/join 期间结构体不会被别的线程回收。
             self.retain(s);
             const removed = self.removeLocked(s);
@@ -238,7 +238,7 @@ pub const Manager = struct {
                     // 旧 session id 进来时，必须得到一个新会话，不能接管旧 shell。
                     const owned = std.mem.eql(u8, &found.auth_session, &att.auth_session);
                     // closed/closing 的会话不能再接；但旧前端可能还持有指针。
-                    const reusable = owned and !found.closed and !found.closing;
+                    const reusable = owned and found.lifecycle == .active;
                     const busy = found.attachment != null or found.refs.load(.acquire) > 1;
                     found.mutex.unlock(self.io);
                     if (reusable) break :blk found;
@@ -331,7 +331,7 @@ pub const Manager = struct {
         }
 
         session.attachment = att;
-        if (session.closed) {
+        if (session.lifecycle == .closed) {
             // ssh 可能在 attach 之前就结束；回放完输出后补上退出帧。
             att.sendText("{\"t\":\"exit\"}") catch {};
             att.sendRaw("", .connection_close) catch {};
@@ -375,7 +375,7 @@ pub const Manager = struct {
         if (self.containsLocked(session)) {
             session.mutex.lockUncancelable(self.io);
             if (session.attachment == att) session.attachment = null;
-            session.closing = true;
+            session.lifecycle = .closing;
             session.mutex.unlock(self.io);
             release_list = self.removeLocked(session);
         }
@@ -410,14 +410,11 @@ pub const Manager = struct {
             }
             // 只有列表这一个引用时才安全回收；还有 Attachment/stop 持有时下一轮再说。
             const detached = s.attachment == null and s.refs.load(.acquire) == 1;
-            const expired = if (s.closing)
-                true
-            else if (s.closed)
-                ts - s.closed_ns > closed_grace_ns
-            else if (idle_minutes == 0)
-                true
-            else
-                ts - s.last_activity_ns > idle_ns;
+            const expired = switch (s.lifecycle) {
+                .closing => true,
+                .closed => ts - s.closed_ns > closed_grace_ns,
+                .active => idle_minutes == 0 or ts - s.last_activity_ns > idle_ns,
+            };
             s.mutex.unlock(self.io);
 
             if (detached and expired) {
@@ -535,7 +532,7 @@ pub const Manager = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const s = self.findLocked(id) orelse return null;
-        if (s.closing or s.closed) return null;
+        if (s.lifecycle != .active) return null;
         if (s.remote == null) return null;
         self.retain(s);
         return s;
@@ -559,7 +556,7 @@ pub const Manager = struct {
         for (self.sessions.items) |s| {
             if (!s.mutex.tryLock()) continue;
             const free = s.attachment == null and s.refs.load(.acquire) == 1;
-            const score: i96 = if (s.closed or s.closing) 0 else s.last_activity_ns;
+            const score: i96 = if (s.lifecycle != .active) 0 else s.last_activity_ns;
             s.mutex.unlock(self.io);
             if (free and score < victim_score) {
                 victim_score = score;

@@ -55,7 +55,6 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-
 fn argsContain(args: []const [:0]const u8, needle: []const u8) bool {
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, needle)) return true;
     return false;

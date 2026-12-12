@@ -31,22 +31,36 @@ pub const Attachment = struct {
     /// 阻塞在慢客户端上；队列有硬上限，超过就断开，避免无限占内存。
     out_mutex: Io.Mutex = .init,
     out_cond: Io.Condition = .init,
-    out_queue: std.ArrayList(Frame) = .empty,
+    /// 一块固定的字节队列；帧只保存 offset/len，不再逐帧 malloc。
+    out_buf: []u8 = &.{},
+    out_len: usize = 0,
+    out_start: usize = 0,
+    out_frames: std.ArrayList(Frame) = .empty,
     out_head: usize = 0,
-    out_bytes: usize = 0,
     out_closed: bool = false,
     writer: ?std.Thread = null,
+    /// writer 批量写 socket 的暂存区；只在 writer 线程使用。
+    write_buf: [max_write_batch]u8 = undefined,
 
     const max_out_bytes: usize = 1024 * 1024;
     /// 字节数管不住空帧：一条 0 字节 ping 只占队列项。限制帧数，避免慢客户端
     /// 用海量 ping 把内存堆到几百 MB。
     const max_out_frames: usize = 1024;
+    const max_write_batch: usize = 64 * 1024;
     const Frame = struct {
-        data: []u8,
+        offset: usize,
+        len: usize,
         op: http.Server.WebSocket.Opcode,
     };
 
+    fn ensureBuffers(self: *Attachment) !void {
+        if (self.out_buf.len != 0) return;
+        self.out_buf = try self.gpa.alloc(u8, max_out_bytes);
+        try self.out_frames.ensureTotalCapacity(self.gpa, max_out_frames);
+    }
+
     pub fn startWriter(self: *Attachment) !void {
+        try self.ensureBuffers();
         self.writer = try std.Thread.spawn(.{ .stack_size = writer_stack }, writerLoop, .{self});
     }
 
@@ -61,40 +75,45 @@ pub const Attachment = struct {
             thread.join();
             self.writer = null;
         }
-        // 队列本身也要释放：每个连接一条，只 clearRetainingCapacity 会永久
-        // 留下这块容量（空 ping 还会不断扩容）。
         self.deinitQueue();
     }
 
     pub fn dropQueued(self: *Attachment) void {
         self.out_mutex.lockUncancelable(self.io);
         defer self.out_mutex.unlock(self.io);
-        for (self.out_queue.items[self.out_head..]) |frame| self.gpa.free(frame.data);
-        self.out_queue.clearRetainingCapacity();
+        self.out_len = 0;
+        self.out_start = 0;
+        self.out_frames.clearRetainingCapacity();
         self.out_head = 0;
-        self.out_bytes = 0;
     }
 
     fn compactLocked(self: *Attachment) void {
-        if (self.out_head == 0) return;
-        const pending = self.out_queue.items.len - self.out_head;
-        if (pending == 0) {
-            self.out_queue.clearRetainingCapacity();
-        } else {
-            std.mem.copyForwards(Frame, self.out_queue.items[0..pending], self.out_queue.items[self.out_head..]);
-            self.out_queue.items.len = pending;
+        if (self.out_start == 0 and self.out_head == 0) return;
+        const old_start = self.out_start;
+        const rest = self.out_len - old_start;
+        if (rest > 0) std.mem.copyForwards(u8, self.out_buf[0..rest], self.out_buf[old_start..self.out_len]);
+        self.out_len = rest;
+        self.out_start = 0;
+
+        const pending = self.out_frames.items.len - self.out_head;
+        if (pending > 0) {
+            std.mem.copyForwards(Frame, self.out_frames.items[0..pending], self.out_frames.items[self.out_head..]);
+            for (self.out_frames.items[0..pending]) |*frame| frame.offset -= old_start;
         }
+        self.out_frames.items.len = pending;
         self.out_head = 0;
     }
 
     fn deinitQueue(self: *Attachment) void {
         self.out_mutex.lockUncancelable(self.io);
         defer self.out_mutex.unlock(self.io);
-        for (self.out_queue.items[self.out_head..]) |frame| self.gpa.free(frame.data);
-        self.out_queue.deinit(self.gpa);
-        self.out_queue = .empty;
+        if (self.out_buf.len > 0) self.gpa.free(self.out_buf);
+        self.out_buf = &.{};
+        self.out_frames.deinit(self.gpa);
+        self.out_frames = .empty;
+        self.out_len = 0;
+        self.out_start = 0;
         self.out_head = 0;
-        self.out_bytes = 0;
     }
 
     pub fn sendRaw(self: *Attachment, data: []const u8, op: http.Server.WebSocket.Opcode) !void {
@@ -102,15 +121,30 @@ pub const Attachment = struct {
         self.out_mutex.lockUncancelable(self.io);
         defer self.out_mutex.unlock(self.io);
         if (self.out_closed) return error.Closed;
-        self.compactLocked();
-        if (self.out_queue.items.len >= max_out_frames) return error.QueueFull;
-        if (self.out_bytes + data.len > max_out_bytes) return error.QueueFull;
-        const copy = self.gpa.dupe(u8, data) catch return error.OutOfMemory;
-        self.out_queue.append(self.gpa, .{ .data = copy, .op = op }) catch {
-            self.gpa.free(copy);
-            return error.OutOfMemory;
-        };
-        self.out_bytes += copy.len;
+        try self.ensureBuffers();
+
+        const chunks = if (data.len == 0) 1 else (data.len + max_write_batch - 1) / max_write_batch;
+        if (self.out_frames.items.len - self.out_head + chunks > max_out_frames) {
+            self.compactLocked();
+            if (self.out_frames.items.len - self.out_head + chunks > max_out_frames) return error.QueueFull;
+        }
+        if (self.out_len + data.len > max_out_bytes) {
+            self.compactLocked();
+            if (self.out_len + data.len > max_out_bytes) return error.QueueFull;
+        }
+
+        if (data.len == 0) {
+            self.out_frames.appendAssumeCapacity(.{ .offset = self.out_len, .len = 0, .op = op });
+        } else {
+            var off: usize = 0;
+            while (off < data.len) {
+                const n = @min(data.len - off, max_write_batch);
+                @memcpy(self.out_buf[self.out_len..][0..n], data[off..][0..n]);
+                self.out_frames.appendAssumeCapacity(.{ .offset = self.out_len, .len = n, .op = op });
+                self.out_len += n;
+                off += n;
+            }
+        }
         self.out_cond.signal(self.io);
     }
 
@@ -121,36 +155,52 @@ pub const Attachment = struct {
     fn writerLoop(self: *Attachment) void {
         while (true) {
             self.out_mutex.lockUncancelable(self.io);
-            while (self.out_head == self.out_queue.items.len and !self.out_closed) {
+            while (self.out_head == self.out_frames.items.len and !self.out_closed) {
                 self.out_cond.waitUncancelable(self.io, &self.out_mutex);
             }
-            if (self.out_head == self.out_queue.items.len) {
-                self.out_queue.clearRetainingCapacity();
+            if (self.out_head == self.out_frames.items.len) {
+                self.out_len = 0;
+                self.out_start = 0;
+                self.out_frames.clearRetainingCapacity();
                 self.out_head = 0;
                 self.out_mutex.unlock(self.io);
                 return;
             }
-            const frame = self.out_queue.items[self.out_head];
-            self.out_head += 1;
-            self.out_bytes -= frame.data.len;
-            if (self.out_head == self.out_queue.items.len) {
-                self.out_queue.clearRetainingCapacity();
+
+            const first = self.out_frames.items[self.out_head];
+            var end = self.out_head + 1;
+            var total = first.len;
+            if (first.op == .binary) {
+                while (end < self.out_frames.items.len) {
+                    const next = self.out_frames.items[end];
+                    if (next.op != .binary or total + next.len > max_write_batch) break;
+                    total += next.len;
+                    end += 1;
+                }
+            }
+
+            @memcpy(self.write_buf[0..total], self.out_buf[first.offset..][0..total]);
+            const op = first.op;
+            self.out_head = end;
+            if (self.out_head == self.out_frames.items.len) {
+                self.out_len = 0;
+                self.out_start = 0;
+                self.out_frames.clearRetainingCapacity();
                 self.out_head = 0;
+            } else {
+                self.out_start = self.out_frames.items[self.out_head].offset;
             }
             self.out_mutex.unlock(self.io);
 
             self.send_mutex.lockUncancelable(self.io);
-            self.ws.writeMessage(frame.data, frame.op) catch {
+            self.ws.writeMessage(self.write_buf[0..total], op) catch {
                 self.send_mutex.unlock(self.io);
                 self.alive.store(false, .release);
                 self.stream.shutdown(self.io, .both) catch {};
-                self.gpa.free(frame.data);
                 return;
             };
             self.send_mutex.unlock(self.io);
-            const closing = frame.op == .connection_close;
-            self.gpa.free(frame.data);
-            if (closing) {
+            if (op == .connection_close) {
                 self.stream.shutdown(self.io, .both) catch {};
                 return;
             }
@@ -172,6 +222,8 @@ pub fn sendTakenOver(att: *Attachment) bool {
     att.sendRaw(&taken_over_close, .connection_close) catch return false;
     return true;
 }
+
+pub const Lifecycle = enum { active, closing, closed };
 
 pub const Session = struct {
     io: Io,
@@ -204,7 +256,7 @@ pub const Session = struct {
     stop_mutex: Io.Mutex = .init,
     /// 唤醒 pump 的 eventfd；-1 表示创建失败，退回 poll 超时。
     wake_fd: posix.fd_t = -1,
-    closed: bool = false,
+    lifecycle: Lifecycle = .active,
     closed_ns: i96 = 0,
     last_activity_ns: i96 = 0,
     /// 远程连接（SSH）。child 为 -1 时 cwd 来自这里，而不是 /proc。
@@ -357,6 +409,7 @@ pub fn refreshCwd(s: *Session, force: bool) void {
 
 pub fn pump(s: *Session) void {
     var read_buf: [pump_read_bytes]u8 = undefined;
+    var batch: [pump_read_bytes]u8 = undefined;
     var fds = [_]posix.pollfd{
         .{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = s.wake_fd, .events = posix.POLL.IN, .revents = 0 },
@@ -364,7 +417,26 @@ pub fn pump(s: *Session) void {
     // 500ms 一跳保证 cwd 轮询；stop 会写 wake_fd，不必等超时。
     var idle_ticks: u8 = 0;
     var last_cwd_ns: i96 = 0;
-    while (!s.stopping.load(.acquire)) {
+
+    const emit = struct {
+        fn run(session: *Session, data: []const u8) void {
+            const io = session.io;
+            session.mutex.lockUncancelable(io);
+            session.appendLocked(data);
+            if (session.attachment != null) session.last_activity_ns = session.now();
+            if (session.attachment) |att| {
+                if (att.alive.load(.acquire)) {
+                    att.sendRaw(data, .binary) catch {
+                        att.alive.store(false, .release);
+                        att.stream.shutdown(io, .both) catch {};
+                    };
+                }
+            }
+            session.mutex.unlock(io);
+        }
+    }.run;
+
+    outer: while (!s.stopping.load(.acquire)) {
         fds[0].revents = 0;
         fds[1].revents = 0;
         const ready = posix.poll(&fds, 500) catch break;
@@ -376,31 +448,37 @@ pub fn pump(s: *Session) void {
         if (fds[1].revents != 0) break;
         idle_ticks = 0;
         if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) == 0) continue;
-        const n = posix.read(s.master, &read_buf) catch |err| switch (err) {
-            error.WouldBlock => continue,
-            else => break,
-        };
-        if (n == 0) break;
 
-        const io = s.io;
-        s.mutex.lockUncancelable(io);
-        s.appendLocked(read_buf[0..n]);
-        // 只有还挂着前端时才用输出刷新活动时间：断线后后台程序继续输出
-        // 也不应该让会话永远不过期。
-        if (s.attachment != null) s.last_activity_ns = s.now();
-        if (s.attachment) |att| {
-            if (att.alive.load(.acquire)) {
-                att.sendRaw(read_buf[0..n], .binary) catch {
-                    att.alive.store(false, .release);
-                    att.stream.shutdown(io, .both) catch {};
-                };
+        var batch_len: usize = 0;
+        while (true) {
+            const n = posix.read(s.master, &read_buf) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => break :outer,
+            };
+            if (n == 0) break :outer;
+
+            if (batch_len + n > batch.len) {
+                emit(s, batch[0..batch_len]);
+                batch_len = 0;
             }
+            @memcpy(batch[batch_len..][0..n], read_buf[0..n]);
+            batch_len += n;
+            if (batch_len == batch.len) {
+                emit(s, batch[0..batch_len]);
+                batch_len = 0;
+            }
+
+            // 同一次 poll 之后通常还有后续小包；用 0 超时继续读，凑满
+            // 64 KiB 再交给 WebSocket，避免一个 PTY 小包一个 frame。
+            var more = [_]posix.pollfd{.{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 }};
+            const r = posix.poll(&more, 0) catch break;
+            if (r == 0 or more[0].revents & posix.POLL.IN == 0) break;
         }
-        s.mutex.unlock(io);
+        if (batch_len > 0) emit(s, batch[0..batch_len]);
 
         // `cd` 的提示符就是最后一块输出，没必要等下一次 500ms 空闲心跳才发现 cwd
         // 变了。输出后最多每 100ms 查一次，持续刷屏时每秒也只多读 10 次 /proc。
-        const now_ns = Io.Clock.awake.now(io).nanoseconds;
+        const now_ns = Io.Clock.awake.now(s.io).nanoseconds;
         if (now_ns - last_cwd_ns >= 100 * std.time.ns_per_ms) {
             last_cwd_ns = now_ns;
             refreshCwd(s, false);
@@ -409,7 +487,7 @@ pub fn pump(s: *Session) void {
 
     const io = s.io;
     s.mutex.lockUncancelable(io);
-    s.closed = true;
+    s.lifecycle = .closed;
     s.closed_ns = s.now();
     if (!s.stopping.load(.acquire)) {
         if (s.attachment) |att| {
@@ -555,8 +633,8 @@ test "output queue is bounded by frame count as well as bytes" {
     var i: usize = 0;
     while (i < Attachment.max_out_frames) : (i += 1) try att.sendRaw("", .pong);
     try std.testing.expectError(error.QueueFull, att.sendRaw("", .pong));
-    try std.testing.expectEqual(@as(usize, 0), att.out_bytes);
-    try std.testing.expectEqual(Attachment.max_out_frames, att.out_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), att.out_len);
+    try std.testing.expectEqual(Attachment.max_out_frames, att.out_frames.items.len);
 }
 
 test "cwd control bytes fit the escaped json buffer" {
@@ -567,6 +645,8 @@ test "cwd control bytes fit the escaped json buffer" {
     path[0] = '/';
     @memset(path[1..], 1);
     try sendCwd(&att, &path);
-    try std.testing.expectEqual(@as(usize, 1), att.out_queue.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, att.out_queue.items[0].data, "\\u0001") != null);
+    try std.testing.expectEqual(@as(usize, 1), att.out_frames.items.len);
+    const frame = att.out_frames.items[0];
+    const queued = att.out_buf[frame.offset..][0..frame.len];
+    try std.testing.expect(std.mem.indexOf(u8, queued, "\\u0001") != null);
 }

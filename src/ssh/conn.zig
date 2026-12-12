@@ -115,6 +115,8 @@ pub const Conn = struct {
 
     /// 终端输出的写入端（pump 从另一端读）与输入的读取端（前端写另一端）。
     out_fd: posix.fd_t = -1,
+    /// owner 线程一次 poll 批次里的终端输出；攒到一次 write 再交给 pump。
+    term_out: std.ArrayList(u8) = .empty,
     in_fd: posix.fd_t = -1,
     wake_fd: posix.fd_t = -1,
     closed: bool = false,
@@ -176,6 +178,7 @@ pub const Conn = struct {
         }
         self.commands.deinit(self.alloc);
         self.sftp_in.deinit(self.alloc);
+        self.term_out.deinit(self.alloc);
         if (self.pid_file) |p| self.alloc.free(p);
         self.t.deinit();
         if (self.out_fd >= 0) _ = linux.close(self.out_fd);
@@ -193,7 +196,7 @@ pub const Conn = struct {
         defer w.deinit();
         try w.byte(typ);
         try w.raw(body);
-        try self.t.writePacket(w.items(), self.alloc);
+        try self.t.writePacket(w.items());
     }
 
     fn readPacket(self: *Conn, payload: *std.ArrayList(u8)) !u8 {
@@ -931,9 +934,16 @@ pub const Conn = struct {
 
     fn writeOutput(self: *Conn, data: []const u8) void {
         if (self.out_fd < 0) return;
+        self.term_out.appendSlice(self.alloc, data) catch return;
+    }
+
+    fn flushOutput(self: *Conn) void {
+        if (self.term_out.items.len == 0) return;
+        defer self.term_out.clearRetainingCapacity();
+        if (self.out_fd < 0) return;
         var off: usize = 0;
-        while (off < data.len) {
-            const rc = linux.write(self.out_fd, data[off..].ptr, data.len - off);
+        while (off < self.term_out.items.len) {
+            const rc = linux.write(self.out_fd, self.term_out.items[off..].ptr, self.term_out.items.len - off);
             switch (linux.errno(rc)) {
                 .SUCCESS => {
                     if (rc == 0) return;
@@ -1007,6 +1017,7 @@ pub const Conn = struct {
 
     fn finishTerminal(self: *Conn) void {
         if (self.closed) return;
+        self.flushOutput();
         self.closed = true;
         self.in_fd = -1;
         if (self.out_fd >= 0) {
@@ -1180,7 +1191,7 @@ pub const Conn = struct {
         try w.string(path);
         try w.u32be(sftp.FXF.READ);
         try w.u32be(0); // attrs flags
-        var reply = try self.sftpExchange(w.items());
+        const reply = try self.sftpExchange(w.items());
         defer self.alloc.free(reply);
         if (reply[0] != sftp.FXP.HANDLE) return sftpError(reply);
         var hc = wire.Cursor.init(reply[1..]);
@@ -1188,6 +1199,32 @@ pub const Conn = struct {
         const handle = try self.alloc.dupe(u8, try hc.string());
         defer self.alloc.free(handle);
 
+        const data = self.sftpReadBody(handle, max, arena) catch |err| {
+            // 出错也尽量关掉句柄；关不掉就放弃，不要掩盖原始错误。
+            w.clearRetainingCapacity();
+            w.byte(sftp.FXP.CLOSE) catch return err;
+            w.u32be(self.nextSftpId()) catch return err;
+            w.string(handle) catch return err;
+            if (self.sftpExchange(w.items())) |r| self.alloc.free(r) else |_| {}
+            return err;
+        };
+
+        w.clearRetainingCapacity();
+        try w.byte(sftp.FXP.CLOSE);
+        try w.u32be(self.nextSftpId());
+        try w.string(handle);
+        const cr = try self.sftpExchange(w.items());
+        defer self.alloc.free(cr);
+        try checkStatus(cr);
+        return data;
+    }
+
+    fn sftpReadBody(self: *Conn, handle: []const u8, max: usize, arena: std.mem.Allocator) ![]u8 {
+        if (max == 0) return &.{};
+        if (max > 256 * 1024) return self.sftpReadWindow(handle, max, arena);
+
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
         var data: std.ArrayList(u8) = .empty;
         defer data.deinit(self.alloc);
         var offset: u64 = 0;
@@ -1218,15 +1255,87 @@ pub const Conn = struct {
             }
             return error.ProtocolError;
         }
-
-        w.clearRetainingCapacity();
-        try w.byte(sftp.FXP.CLOSE);
-        try w.u32be(self.nextSftpId());
-        try w.string(handle);
-        const cr = self.sftpExchange(w.items()) catch null;
-        if (cr) |r| self.alloc.free(r);
-
         return arena.dupe(u8, data.items);
+    }
+
+    fn sftpReadWindow(self: *Conn, handle: []const u8, max: usize, arena: std.mem.Allocator) ![]u8 {
+        const window = 16;
+        const chunk_size = 32 * 1024;
+        const buf = try arena.alloc(u8, max);
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+
+        var pending_ids: [window]u32 = undefined;
+        var pending_offsets: [window]u64 = undefined;
+        var pending_lens: [window]u32 = undefined;
+        var pending: usize = 0;
+        var next: u64 = 0;
+        var max_end: usize = 0;
+        var eof = false;
+
+        while ((!eof and next < max) or pending > 0) {
+            while (!eof and next < max and pending < window) {
+                const n: u32 = @intCast(@min(max - @as(usize, @intCast(next)), chunk_size));
+                w.clearRetainingCapacity();
+                try w.byte(sftp.FXP.READ);
+                const id = self.nextSftpId();
+                try w.u32be(id);
+                try w.string(handle);
+                try w.u64be(next);
+                try w.u32be(n);
+                try self.sftpSend(w.items());
+                pending_ids[pending] = id;
+                pending_offsets[pending] = next;
+                pending_lens[pending] = n;
+                pending += 1;
+                next += n;
+            }
+            if (pending == 0) break;
+
+            const r = try self.sftpReadPacket();
+            defer self.alloc.free(r);
+            var c = wire.Cursor.init(r[1..]);
+            const id = try c.u32be();
+            var idx: ?usize = null;
+            for (pending_ids[0..pending], 0..) |pending_id, i| {
+                if (pending_id == id) {
+                    idx = i;
+                    break;
+                }
+            }
+            const pos = idx orelse return error.ProtocolError;
+            const offset = pending_offsets[pos];
+            const want = pending_lens[pos];
+            // 从 pending 数组里删除这一项。
+            var i = pos;
+            while (i + 1 < pending) : (i += 1) {
+                pending_ids[i] = pending_ids[i + 1];
+                pending_offsets[i] = pending_offsets[i + 1];
+                pending_lens[i] = pending_lens[i + 1];
+            }
+            pending -= 1;
+
+            if (r[0] == sftp.FXP.DATA) {
+                const chunk = try c.string();
+                const at: usize = @intCast(offset);
+                if (at < max) {
+                    const n = @min(chunk.len, max - at);
+                    @memcpy(buf[at..][0..n], chunk[0..n]);
+                    if (at + n > max_end) max_end = at + n;
+                }
+                if (chunk.len < want) eof = true;
+            } else if (r[0] == sftp.FXP.STATUS) {
+                const code = try c.u32be();
+                if (code == sftp.StatusCode.EOF) {
+                    eof = true;
+                } else {
+                    return sftpError(r);
+                }
+            } else {
+                return error.ProtocolError;
+            }
+        }
+        return buf[0..max_end];
     }
 
     pub fn sftpWrite(self: *Conn, path: []const u8, data: []const u8) !void {
@@ -1255,20 +1364,24 @@ pub const Conn = struct {
         const handle = try self.alloc.dupe(u8, try hc.string());
         defer self.alloc.free(handle);
 
-        var offset: usize = 0;
-        while (offset < data.len) {
-            const n = @min(data.len - offset, 32 * 1024);
-            w.clearRetainingCapacity();
-            try w.byte(sftp.FXP.WRITE);
-            try w.u32be(self.nextSftpId());
-            try w.string(handle);
-            try w.u64be(offset);
-            try w.string(data[offset..][0..n]);
-            const r = try self.sftpExchange(w.items());
-            defer self.alloc.free(r);
-            if (r[0] != sftp.FXP.STATUS) return error.ProtocolError;
-            try checkStatus(r);
-            offset += n;
+        if (data.len > 256 * 1024) {
+            try self.sftpWriteWindow(handle, data);
+        } else {
+            var offset: usize = 0;
+            while (offset < data.len) {
+                const n = @min(data.len - offset, 32 * 1024);
+                w.clearRetainingCapacity();
+                try w.byte(sftp.FXP.WRITE);
+                try w.u32be(self.nextSftpId());
+                try w.string(handle);
+                try w.u64be(offset);
+                try w.string(data[offset..][0..n]);
+                const r = try self.sftpExchange(w.items());
+                defer self.alloc.free(r);
+                if (r[0] != sftp.FXP.STATUS) return error.ProtocolError;
+                try checkStatus(r);
+                offset += n;
+            }
         }
 
         w.clearRetainingCapacity();
@@ -1278,6 +1391,52 @@ pub const Conn = struct {
         const cr = try self.sftpExchange(w.items());
         defer self.alloc.free(cr);
         try checkStatus(cr);
+    }
+
+    fn sftpWriteWindow(self: *Conn, handle: []const u8, data: []const u8) !void {
+        const window = 16;
+        const chunk_size = 32 * 1024;
+        var w = wire.Writer.init(self.alloc);
+        defer w.deinit();
+
+        var pending_ids: [window]u32 = undefined;
+        var pending: usize = 0;
+        var next: usize = 0;
+        while (next < data.len or pending > 0) {
+            while (next < data.len and pending < window) {
+                const n = @min(data.len - next, chunk_size);
+                w.clearRetainingCapacity();
+                try w.byte(sftp.FXP.WRITE);
+                const id = self.nextSftpId();
+                try w.u32be(id);
+                try w.string(handle);
+                try w.u64be(next);
+                try w.string(data[next..][0..n]);
+                try self.sftpSend(w.items());
+                pending_ids[pending] = id;
+                pending += 1;
+                next += n;
+            }
+            if (pending == 0) break;
+
+            const r = try self.sftpReadPacket();
+            defer self.alloc.free(r);
+            var c = wire.Cursor.init(r[1..]);
+            const id = try c.u32be();
+            var idx: ?usize = null;
+            for (pending_ids[0..pending], 0..) |pending_id, i| {
+                if (pending_id == id) {
+                    idx = i;
+                    break;
+                }
+            }
+            const pos = idx orelse return error.ProtocolError;
+            var i = pos;
+            while (i + 1 < pending) : (i += 1) pending_ids[i] = pending_ids[i + 1];
+            pending -= 1;
+            if (r[0] != sftp.FXP.STATUS) return error.ProtocolError;
+            try checkStatus(r);
+        }
     }
 
     pub fn sftpOp(self: *Conn, typ: u8, path: []const u8) !void {
@@ -1409,7 +1568,17 @@ pub const Conn = struct {
                 self.finishTerminal();
                 break;
             };
+            // 一次 TCP read 往往带着多个 SSH 包。先把成批的包处理完，再回到
+            // poll，让终端的 64 KiB 批量发送真正攒得起来。
+            var drained: u8 = 0;
+            while (self.t.hasBuffered() and drained < 64) : (drained += 1) {
+                self.pumpOnce(0) catch {
+                    self.finishTerminal();
+                    break;
+                };
+            }
             self.drainCommands();
+            self.flushOutput();
             const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
             if (self.keepalive_interval > 0 and
                 now_ns - self.last_keepalive >= @as(i96, self.keepalive_interval) * std.time.ns_per_s)
