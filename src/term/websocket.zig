@@ -249,6 +249,8 @@ pub fn serve(
             error.HostKeyRejected, error.HostKeyChanged => "{\"t\":\"error\",\"reason\":\"hostkey_rejected\"}",
             error.NoIdentity, error.AuthFailed => "{\"t\":\"error\",\"reason\":\"auth_failed\"}",
             error.ConnectFailed => "{\"t\":\"error\",\"reason\":\"connect_failed\"}",
+            error.KexFailed, error.KexAlgorithmMismatch => "{\"t\":\"error\",\"reason\":\"ssh_kex_failed\"}",
+            error.ChannelFailed => "{\"t\":\"error\",\"reason\":\"ssh_channel_failed\"}",
             error.UnsupportedKeyword, error.UnsupportedMatch => "{\"t\":\"error\",\"reason\":\"ssh_config_unsupported\"}", 
             error.TooManySessions => "{\"t\":\"error\",\"reason\":\"too_many_sessions\"}",
             error.SessionBusy => "{\"t\":\"error\",\"reason\":\"session_busy\"}",

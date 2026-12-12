@@ -182,6 +182,16 @@ pub fn handleTest(
             .reason = "password_change_required",
             .@"error" = "密码已过期；点击“连接”后可设置新密码。",
         }),
+        .auth_ok_exec_failed => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "auth_ok_exec_failed",
+            .@"error" = "认证成功，但服务器拒绝执行测试命令；点击“连接”继续，终端可能仍可用。",
+        }),
+        .proxy_jump_untested => api_response.respondJson(request, gpa, .ok, .{
+            .ok = false,
+            .reason = "proxy_jump_untested",
+            .@"error" = "该主机配置了 ProxyJump；点击“连接”由实际连接流程测试跳板和认证。",
+        }),
         .auth_failed => |failure| {
             const methods = failure.allowed();
             var buf: [512]u8 = undefined;

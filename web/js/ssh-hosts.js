@@ -280,7 +280,9 @@ async function testConnection() {
         data.reason === "changed_host_key" ||
         data.reason === "auth_prompt_required" ||
         data.reason === "auth_interactive_required" ||
-        data.reason === "password_change_required")
+        data.reason === "password_change_required" ||
+        data.reason === "auth_ok_exec_failed" ||
+        data.reason === "proxy_jump_untested")
     ) {
       return "interactive";
     }

@@ -231,7 +231,9 @@ export function connectPane(pane) {
       if (
         msg.reason === "too_many_sessions" ||
         msg.reason === "ssh_unavailable" ||
-        msg.reason === "ssh_failed"
+        msg.reason === "ssh_failed" ||
+        msg.reason === "ssh_kex_failed" ||
+        msg.reason === "ssh_channel_failed"
       ) {
         pane.retryable = false;
       }
@@ -243,9 +245,13 @@ export function connectPane(pane) {
             ? "会话正忙（点击重试）"
             : msg.reason === "ssh_unavailable"
               ? "服务器没有可用的 ssh（点击重试）"
-              : msg.reason === "ssh_failed"
-                ? "SSH 启动失败（点击重试）"
-                : "会话异常（点击重连）",
+              : msg.reason === "ssh_kex_failed"
+                ? "SSH 算法不兼容（服务器版本过旧）"
+                : msg.reason === "ssh_channel_failed"
+                  ? "远程通道打开失败（服务器可能未启用 SFTP/PTY）"
+                  : msg.reason === "ssh_failed"
+                    ? "SSH 启动失败（点击重试）"
+                    : "会话异常（点击重连）",
         "error"
       );
     }

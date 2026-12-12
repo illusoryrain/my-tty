@@ -197,6 +197,9 @@ fn authenticate(
     while (true) {
         const methods = c.authMethods();
         const order = if (password_hint != null) password_order else key_order;
+        // 少数服务器（或隐藏认证方式的设备）在 method=none 时不返回方法列表。
+        // 这时不能直接放弃，否则永远不会发送密码；按本地优先顺序试一遍。
+        const listed = methods.len > 0;
 
         var choice: ?AuthMethod = null;
         for (order) |candidate| {
@@ -205,7 +208,7 @@ fn authenticate(
                 .publickey => tried_keys,
                 .keyboard => tried_keyboard,
             };
-            if (!used and containsMethod(methods, candidate.wireName())) {
+            if (!used and (!listed or containsMethod(methods, candidate.wireName()))) {
                 choice = candidate;
                 break;
             }
@@ -231,9 +234,17 @@ fn authenticate(
             },
         };
 
-        // 成功结束；partial 表示列表已换成下一个因子，继续；rejected 表示
-        // 这个方法已排除，下一轮选列表里剩下的方法。
+        // 成功结束；rejected 表示这个方法已排除，下一轮选列表里剩下的方法。
         if (outcome == .success) return true;
+        // partial 表示服务器接受了一个因子、已换成下一组方法。密码模式会先试
+        // password，在 AuthenticationMethods=publickey,password 的服务器上这
+        // 一步必然被拒；公钥完成后剩下的 password 必须允许再试一次，否则正确
+        // 密码也永远走不到。新一轮因子开始，清空上一轮的“已试过”标记。
+        if (outcome == .partial) {
+            tried_password = false;
+            tried_keys = false;
+            tried_keyboard = false;
+        }
     }
 }
 
@@ -304,7 +315,10 @@ fn verifyHostKey(
         const fp = try keys.fingerprint(alloc, c.host_key);
         defer alloc.free(fp);
         if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, verdict == .changed)) return error.HostKeyRejected;
-        try appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca);
+        // 用户已确认主机密钥；known_hosts 不可写（服务用户没有 home、只读挂载）
+        // 只影响下次是否还要确认，不能因此阻断已经确认的连接。
+        appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca) catch |err|
+            std.debug.print("known_hosts 写入失败: {t}\n", .{err});
         return;
     }
 
@@ -325,7 +339,8 @@ fn verifyHostKey(
             const fp = try keys.fingerprint(alloc, c.host_key);
             defer alloc.free(fp);
             if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, false)) return error.HostKeyRejected;
-            try appendKnownHost(io, alloc, environ, cfg, name, port, c.host_key);
+            appendKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
+                std.debug.print("known_hosts 写入失败: {t}\n", .{err});
             return;
         },
     }
@@ -554,6 +569,11 @@ pub const Probe = union(enum) {
     auth_prompt_required,
     auth_interactive_required,
     password_change_required,
+    /// 认证已成功，但服务器拒绝 exec（例如只允许交互式 shell）。
+    /// 不能把它当成密码失败，否则 UI 会拦住实际终端连接。
+    auth_ok_exec_failed,
+    /// 配置了 ProxyJump；预检直接连目标会得出错误结论，交给实际连接流程。
+    proxy_jump_untested,
     auth_failed: AuthFailure,
     failed: []const u8,
 };
@@ -622,6 +642,10 @@ pub fn probe(
     var cfg = try config.resolve(io, alloc, environ, alias);
     defer cfg.deinit();
 
+    // 预检没有实现 ProxyJump；直接连目标会在“目标只允许从跳板访问”时误报失败。
+    // 让 UI 继续走实际连接流程，那里会建立跳板。
+    if (cfg.proxy_jump != null) return .proxy_jump_untested;
+
     const c = try alloc.create(conn_mod.Conn);
     defer alloc.destroy(c);
     c.* = conn_mod.Conn.connect(alloc, io, cfg.host_name, cfg.port, cfg.connect_timeout) catch return .{ .failed = "连接失败" };
@@ -649,12 +673,12 @@ pub fn probe(
     const name = cfg.host_key_alias orelse cfg.host_name;
     if (c.host_ca.len > 0) {
         const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, cfg.port, c.host_ca) catch false;
-        if (!trusted) return .unknown_host_key;
+        if (!trusted and cfg.strict != .no) return .unknown_host_key;
     } else {
         switch (known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_key) catch .unknown) {
             .match => {},
-            .unknown => return .unknown_host_key,
-            .changed => return .changed_host_key,
+            .unknown => if (cfg.strict != .no) return .unknown_host_key,
+            .changed => if (cfg.strict != .no) return .changed_host_key,
             .revoked => return .revoked_host_key,
         }
     }
@@ -688,7 +712,7 @@ pub fn probe(
         return .{ .auth_failed = failure };
     }
 
-    c.openExec("true") catch return .{ .failed = "无法打开远程会话" };
+    c.openExec("true") catch return .auth_ok_exec_failed;
     var waited: u32 = 0;
     while (!c.closed and waited < 100) : (waited += 1) {
         c.pumpOnce(100) catch break;

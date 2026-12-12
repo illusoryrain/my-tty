@@ -116,7 +116,7 @@ fn parseFile(st: *State, path: []const u8) Error!void {
 
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
+        const line = stripInlineComment(std.mem.trim(u8, raw, " \t\r"));
         if (line.len == 0 or line[0] == '#') continue;
 
         const key_end = std.mem.indexOfAny(u8, line, " \t=") orelse line.len;
@@ -141,7 +141,35 @@ fn parseFile(st: *State, path: []const u8) Error!void {
     }
 }
 
+/// 行尾注释：OpenSSH 把空白后的 `#` 当注释（引号内的 `#` 和紧贴值的
+/// `foo#bar` 不算）。不处理的话 `User root # login` 会把整段当用户名，
+/// 终端 ssh 能登录、这里密码永远认证失败。
+fn stripInlineComment(line: []const u8) []const u8 {
+    var in_quote = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const ch = line[i];
+        if (in_quote and ch == '\\' and i + 1 < line.len) {
+            i += 1;
+            continue;
+        }
+        if (ch == '"') {
+            in_quote = !in_quote;
+            continue;
+        }
+        if (ch == '#' and !in_quote and (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t'))
+            return std.mem.trimEnd(u8, line[0..i], " \t");
+    }
+    return line;
+}
+
 fn include(st: *State, value: []const u8) Error!void {
+    // Include 里的 Host 只影响被包含文件；返回后恢复父文件的 Host 上下文。
+    // 否则 `Host x / Include other.conf / User root` 在 other.conf 以不匹配的
+    // Host 结尾时，后面的 User/Port 会被静默跳过，登录用户就错了。
+    const saved_active = st.active;
+    defer st.active = saved_active;
+
     var pattern = value;
     var owned: ?[]u8 = null;
     defer if (owned) |p| st.alloc.free(p);
@@ -320,6 +348,8 @@ fn applyKeyword(st: *State, key: []const u8, value: []const u8) Error!void {
     if (std.ascii.eqlIgnoreCase(key, "ProxyJump")) {
         if (st.seen_proxy_jump) return;
         st.seen_proxy_jump = true;
+        // `ProxyJump none` 是 OpenSSH 用来取消上层默认跳板的写法。
+        if (std.ascii.eqlIgnoreCase(value, "none")) return;
         out.proxy_jump = try st.alloc.dupe(u8, value);
         return;
     }
@@ -351,7 +381,11 @@ fn applyKeyword(st: *State, key: []const u8, value: []const u8) Error!void {
         return error.UnsupportedKeyword;
     if (std.ascii.eqlIgnoreCase(key, "Compression") and !std.ascii.eqlIgnoreCase(value, "no"))
         return error.UnsupportedKeyword;
-    if (std.ascii.eqlIgnoreCase(key, "ProxyCommand")) return error.UnsupportedKeyword;
+    if (std.ascii.eqlIgnoreCase(key, "ProxyCommand")) {
+        // `ProxyCommand none` 同样是取消默认代理，不是真正的外部命令。
+        if (std.ascii.eqlIgnoreCase(value, "none")) return;
+        return error.UnsupportedKeyword;
+    }
 
     // 其它关键字（ForwardAgent、SendEnv 等）与连接无关，忽略。
 }
@@ -377,4 +411,12 @@ test "host patterns" {
 test "glob matching" {
     try std.testing.expect(globMatch("*.example.com", "a.example.com"));
     try std.testing.expect(!globMatch("*.example.com", "example.com"));
+}
+
+test "inline comments are ignored like OpenSSH" {
+    try std.testing.expectEqualStrings("User root", stripInlineComment("User root # login user"));
+    try std.testing.expectEqualStrings("Port 22", stripInlineComment("Port 22\t# default"));
+    try std.testing.expectEqualStrings("User foo#bar", stripInlineComment("User foo#bar"));
+    try std.testing.expectEqualStrings("User \"foo # bar\"", stripInlineComment("User \"foo # bar\" # comment"));
+    try std.testing.expectEqualStrings("", stripInlineComment("# whole line"));
 }
