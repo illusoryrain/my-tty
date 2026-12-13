@@ -550,6 +550,7 @@ function selectedIndex() {
 }
 
 function renderTree() {
+  rowCache.clear();
   // 结构变化会改变视口上方的行数（例如另一个大目录的列表晚到），只保留
   // scrollTop 会让内容整体跳走。选中行还在视口附近时，记住它当时的位置，
   // 重建后按新下标补回去。
@@ -581,57 +582,120 @@ export function renderWindow(force) {
   windowStart = start;
   windowEnd = end;
 
-  const out = [];
-  if (start > 0) {
-    out.push(`<li class="tree-spacer" style="height:${start * rowHeight}px" aria-hidden="true"></li>`);
-  }
-  for (let i = start; i < end; i += 1) out.push(rowHtml(flatRows[i]));
-  if (end < total) {
-    out.push(`<li class="tree-spacer" style="height:${(total - end) * rowHeight}px" aria-hidden="true"></li>`);
-  }
-
   const scrollTop = fileList.scrollTop;
-  fileList.innerHTML = out.join("");
+  const fragment = document.createDocumentFragment();
+  if (start > 0) fragment.append(spacerNode(start * rowHeight));
+  for (let i = start; i < end; i += 1) fragment.append(rowNode(flatRows[i]));
+  if (end < total) fragment.append(spacerNode((total - end) * rowHeight));
+  fileList.replaceChildren(fragment);
   fileList.scrollTop = scrollTop;
 }
 
-function rowHtml(row) {
-  // 每层缩进 17px（原嵌套 ul 的 13px margin + 4px padding），并用 CSS 变量
-  // 告诉样式表要画多宽的祖先导引线。
-  const indent = 4 + row.depth * 17;
-  if (row.kind === "status") {
-    return `<li class="empty" style="padding-left:${indent}px">${row.text}</li>`;
+function spacerNode(height) {
+  const li = document.createElement("li");
+  li.className = "tree-spacer";
+  li.setAttribute("aria-hidden", "true");
+  li.style.height = `${height}px`;
+  return li;
+}
+
+const rowCache = new Map();
+
+function rowNode(row) {
+  if (row.kind === "status") return statusNode(row);
+  const key = `${row.isDir ? "d" : "f"}:${row.path}`;
+  let node = rowCache.get(key);
+  if (!node) {
+    node = makeEntryNode(row);
+    rowCache.set(key, node);
   }
-  const name = htmlEscape(row.name);
-  const isDir = row.isDir;
-  const open = row.open;
-  const selected = isDir && row.path === currentDir ? " selected" : "";
-  const out = [
-    `<li class="tree-node"><div class="entry ${isDir ? "directory" : "file"}${selected}" data-path="${htmlEscape(row.path)}" data-name="${name}" style="padding-left:${indent}px;--indent:${indent}px">`,
-  ];
-  if (isDir) {
-    const title = open ? "折叠" : "展开";
-    out.push(
-      `<button type="button" class="caret${open ? " open" : ""}" data-act="toggle" title="${title}" aria-label="${title}"></button>`
-    );
+  updateEntryNode(node, row);
+  return node;
+}
+
+function statusNode(row) {
+  const li = document.createElement("li");
+  li.className = "empty";
+  li.style.paddingLeft = `${4 + row.depth * 17}px`;
+  li.textContent = row.text;
+  return li;
+}
+
+function makeEntryNode(row) {
+  const li = document.createElement("li");
+  li.className = "tree-node";
+
+  const entry = document.createElement("div");
+  entry.className = "entry";
+  entry.dataset.path = row.path;
+  entry.dataset.name = row.name;
+
+  const caret = row.isDir ? document.createElement("button") : document.createElement("span");
+  if (row.isDir) {
+    caret.type = "button";
+    caret.className = "caret";
+    caret.dataset.act = "toggle";
   } else {
-    out.push('<span class="caret-spacer"></span>');
+    caret.className = "caret-spacer";
   }
-  out.push(`<button type="button" class="name" data-act="open" title="${name}">${name}</button>`);
-  if (!isDir) out.push(`<span class="size">${humanSize(row.size)}</span>`);
-  out.push('<span class="actions">');
-  const downloadTitle = isDir ? "下载目录（tar）" : "下载";
-  out.push(
-    `<button type="button" class="icon" data-act="download" title="${downloadTitle}" aria-label="${downloadTitle}"></button>`
-  );
-  out.push(
-    '<button type="button" class="icon" data-act="rename" title="重命名" aria-label="重命名"></button>'
-  );
-  out.push(
-    '<button type="button" class="icon" data-act="delete" title="删除" aria-label="删除"></button>'
-  );
-  out.push("</span></div></li>");
-  return out.join("");
+
+  const name = document.createElement("button");
+  name.type = "button";
+  name.className = "name";
+  name.dataset.act = "open";
+  name.textContent = row.name;
+
+  const size = document.createElement("span");
+  size.className = "size";
+
+  const actions = document.createElement("span");
+  actions.className = "actions";
+  for (const act of ["download", "rename", "delete"]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "icon";
+    button.dataset.act = act;
+    actions.append(button);
+  }
+
+  entry.append(caret, name, size, actions);
+  li.append(entry);
+  return li;
+}
+
+function updateEntryNode(li, row) {
+  const entry = li.firstChild;
+  const indent = 4 + row.depth * 17;
+  entry.className = `entry ${row.isDir ? "directory" : "file"}${row.isDir && row.path === currentDir ? " selected" : ""}`;
+  entry.dataset.path = row.path;
+  entry.dataset.name = row.name;
+  entry.style.paddingLeft = `${indent}px`;
+  entry.style.setProperty("--indent", `${indent}px`);
+
+  if (row.isDir) {
+    const caret = entry.firstChild;
+    caret.className = `caret${row.open ? " open" : ""}`;
+    const title = row.open ? "折叠" : "展开";
+    caret.title = title;
+    caret.setAttribute("aria-label", title);
+  }
+
+  const name = entry.children[1];
+  name.textContent = row.name;
+  name.title = row.name;
+  const size = entry.children[2];
+  size.hidden = row.isDir;
+  size.textContent = row.isDir ? "" : humanSize(row.size);
+
+  const actions = entry.children[3];
+  const download = actions.children[0];
+  const downloadTitle = row.isDir ? "下载目录（tar）" : "下载";
+  download.title = downloadTitle;
+  download.setAttribute("aria-label", downloadTitle);
+  actions.children[1].title = "重命名";
+  actions.children[1].setAttribute("aria-label", "重命名");
+  actions.children[2].title = "删除";
+  actions.children[2].setAttribute("aria-label", "删除");
 }
 
 export function scrollTreeToSelected(alignTop = false) {

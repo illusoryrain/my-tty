@@ -157,8 +157,14 @@ pub const Transport = struct {
         }
     }
 
-    /// 读一个 SSH 包，返回负载（复制到 out）。
-    pub fn readPacket(self: *Transport, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+    pub const PacketView = struct {
+        /// 指向 in 里的已解密负载；处理完必须 consume。
+        payload: []const u8,
+        consumed: usize,
+    };
+
+    /// 读一个 SSH 包，返回 in 里的视图，不复制。
+    pub fn readPacketView(self: *Transport) !PacketView {
         try self.ensure(4);
         var len_buf: [4]u8 = undefined;
         @memcpy(&len_buf, self.pending()[0..4]);
@@ -193,11 +199,15 @@ pub const Transport = struct {
 
         const pad_len = body[0];
         if (pad_len < 4 or pad_len + 1 > body.len) return error.BadPadding;
-        const payload = body[1 .. body.len - pad_len];
+        return .{ .payload = body[1 .. body.len - pad_len], .consumed = total };
+    }
 
+    /// 兼容需要拥有 payload 的调用方；热路径直接使用 readPacketView。
+    pub fn readPacket(self: *Transport, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        const p = try self.readPacketView();
         out.clearRetainingCapacity();
-        try out.appendSlice(alloc, payload);
-        self.consume(total);
+        try out.appendSlice(alloc, p.payload);
+        self.consume(p.consumed);
     }
 
     pub fn writePacket(self: *Transport, payload: []const u8) !void {

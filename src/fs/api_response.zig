@@ -12,7 +12,7 @@ pub fn keepAliveForRequest(request: *const http.Server.Request) bool {
 }
 
 /// JSON / 固定文本响应的头：和 server.zig 的静态资源用同一套安全头。
-fn apiHeaders(buf: *[2 + http_security.security_headers.len]http.Header) []const http.Header {
+pub fn apiHeaders(buf: *[2 + http_security.security_headers.len]http.Header) []const http.Header {
     buf[0] = .{ .name = "content-type", .value = "application/json; charset=utf-8" };
     buf[1] = .{ .name = "cache-control", .value = "no-store" };
     @memcpy(buf[2..], &http_security.security_headers);

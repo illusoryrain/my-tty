@@ -19,11 +19,81 @@ pub const Auth = struct {
     password_hash: [32]u8,
     ttl_days: u32,
     idle_hours: u32,
-    /// 上一次命中的槽位；单用户/单浏览器时把常见的查找变成一次比较。
-    last_slot: usize = 0,
     mutex: Io.Mutex = .init,
     sessions: [max_sessions]Session = @splat(.{}),
+    /// 固定容量开放寻址索引；256 个会话放在 512 槽里。
+    session_index: [index_size]IndexEntry = @splat(.{}),
     tickets: [max_tickets]Ticket = @splat(.{}),
+
+    const index_size = 512;
+    const IndexState = enum { empty, used, tombstone };
+    const IndexEntry = struct {
+        id: [16]u8 = @splat(0),
+        slot: u16 = 0,
+        state: IndexState = .empty,
+    };
+
+    fn indexHash(id: *const [16]u8) usize {
+        return @as(usize, @intCast(std.mem.readInt(u64, id[0..8], .little))) % index_size;
+    }
+
+    fn indexFindLocked(self: *Auth, id: *const [16]u8) ?usize {
+        var i = indexHash(id);
+        var probes: usize = 0;
+        while (probes < index_size) : (probes += 1) {
+            const e = &self.session_index[i];
+            switch (e.state) {
+                .empty => return null,
+                .used => if (config.constantTimeEql(&e.id, id)) return e.slot,
+                .tombstone => {},
+            }
+            i = (i + 1) % index_size;
+        }
+        return null;
+    }
+
+    fn indexInsertLocked(self: *Auth, id: *const [16]u8, slot: usize) void {
+        var i = indexHash(id);
+        var first_tombstone: ?usize = null;
+        var probes: usize = 0;
+        while (probes < index_size) : (probes += 1) {
+            const e = &self.session_index[i];
+            switch (e.state) {
+                .empty => {
+                    const at = first_tombstone orelse i;
+                    self.session_index[at] = .{ .id = id.*, .slot = @intCast(slot), .state = .used };
+                    return;
+                },
+                .tombstone => if (first_tombstone == null) {
+                    first_tombstone = i;
+                },
+                .used => if (config.constantTimeEql(&e.id, id)) {
+                    e.slot = @intCast(slot);
+                    return;
+                },
+            }
+            i = (i + 1) % index_size;
+        }
+        const at = first_tombstone orelse unreachable;
+        self.session_index[at] = .{ .id = id.*, .slot = @intCast(slot), .state = .used };
+    }
+
+    fn indexRemoveLocked(self: *Auth, id: *const [16]u8) void {
+        var i = indexHash(id);
+        var probes: usize = 0;
+        while (probes < index_size) : (probes += 1) {
+            const e = &self.session_index[i];
+            switch (e.state) {
+                .empty => return,
+                .used => if (config.constantTimeEql(&e.id, id)) {
+                    e.state = .tombstone;
+                    return;
+                },
+                .tombstone => {},
+            }
+            i = (i + 1) % index_size;
+        }
+    }
 
     const Session = struct {
         id: [16]u8 = @splat(0),
@@ -94,14 +164,13 @@ pub const Auth = struct {
                 slot = i;
                 break;
             }
-            // 满员时淘汰“最久没被任何请求碰过”的会话，而不是最早登录的那个：
-            // 所有会话都是 now+7天，按 expires 淘汰等于专挑用户每天在用的老窗口，
-            // 反而留下刚登录后再没动过的槽位。
             if (s.last_seen_ns < lru) {
                 lru = s.last_seen_ns;
                 slot = i;
             }
         }
+        const old = &self.sessions[slot];
+        if (old.used) self.indexRemoveLocked(&old.id);
 
         var raw: [16]u8 = undefined;
         self.io.random(&raw);
@@ -111,6 +180,7 @@ pub const Auth = struct {
             .last_seen_ns = now,
             .used = true,
         };
+        self.indexInsertLocked(&raw, slot);
 
         const now_s: i64 = @intCast(@divTrunc(Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
         const expires_at_s = now_s + @as(i64, @intCast(self.ttl_days)) * 86400;
@@ -134,13 +204,8 @@ pub const Auth = struct {
         const now = self.nowNs();
         const idle_limit = self.idleNs();
 
-        // 先看上次命中的槽位：一个浏览器一直开着时，几乎总是这里直接命中。
-        if (self.checkSession(self.last_slot, raw, now, idle_limit)) return true;
-        for (0..self.sessions.len) |i| {
-            if (i == self.last_slot) continue;
-            if (self.checkSession(i, raw, now, idle_limit)) return true;
-        }
-        return false;
+        const slot = self.indexFindLocked(raw) orelse return false;
+        return self.checkSession(slot, raw, now, idle_limit);
     }
 
     /// 只检查会话是否仍然有效，不刷新 last_seen。用于已经建立的 WebSocket：
@@ -152,12 +217,11 @@ pub const Auth = struct {
     }
 
     fn sessionValidLocked(self: *Auth, raw: *const [16]u8, now: i96, idle_limit: i96) bool {
-        for (&self.sessions) |*s| {
-            if (!s.used or s.expires_ns <= now) continue;
-            if (self.idle_hours != 0 and now - s.last_seen_ns > idle_limit) continue;
-            if (config.constantTimeEql(&s.id, raw)) return true;
-        }
-        return false;
+        const slot = self.indexFindLocked(raw) orelse return false;
+        const s = &self.sessions[slot];
+        if (!s.used or s.expires_ns <= now) return false;
+        if (self.idle_hours != 0 and now - s.last_seen_ns > idle_limit) return false;
+        return config.constantTimeEql(&s.id, raw);
     }
 
     /// 校验单个槽位；顺带清理过期/空闲会话，命中时刷新 last_seen。
@@ -166,15 +230,16 @@ pub const Auth = struct {
         if (!s.used) return false;
         if (s.expires_ns <= now) {
             s.used = false;
+            self.indexRemoveLocked(&s.id);
             return false;
         }
         if (self.idle_hours != 0 and now - s.last_seen_ns > idle_limit) {
             s.used = false;
+            self.indexRemoveLocked(&s.id);
             return false;
         }
         if (!config.constantTimeEql(&s.id, raw)) return false;
         s.last_seen_ns = now;
-        self.last_slot = i;
         return true;
     }
 
@@ -246,9 +311,13 @@ pub const Auth = struct {
             if (!s.used) continue;
             if (s.expires_ns <= now) {
                 s.used = false;
+                self.indexRemoveLocked(&s.id);
                 continue;
             }
-            if (self.idle_hours != 0 and now - s.last_seen_ns > idle_limit) s.used = false;
+            if (self.idle_hours != 0 and now - s.last_seen_ns > idle_limit) {
+                s.used = false;
+                self.indexRemoveLocked(&s.id);
+            }
         }
         for (&self.tickets) |*t| {
             if (t.used and t.expires_ns <= now) t.used = false;
@@ -262,14 +331,13 @@ pub const Auth = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        for (&self.sessions) |*s| {
-            if (s.used and config.constantTimeEql(&s.id, &raw)) {
-                s.used = false;
-                s.expires_ns = 0;
-                return raw;
-            }
-        }
-        return null;
+        const slot = self.indexFindLocked(&raw) orelse return null;
+        const s = &self.sessions[slot];
+        if (!s.used or !config.constantTimeEql(&s.id, &raw)) return null;
+        s.used = false;
+        s.expires_ns = 0;
+        self.indexRemoveLocked(&raw);
+        return raw;
     }
 };
 

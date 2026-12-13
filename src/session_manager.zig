@@ -63,6 +63,7 @@ pub const Manager = struct {
     auth_state: ?*auth.Auth = null,
     mutex: Io.Mutex = .init,
     sessions: std.ArrayList(*Session) = .empty,
+    session_map: std.AutoHashMap([16]u8, *Session),
     /// 被接管、但还没 detach 的旧前端。写线程如果卡住，由 sweep 在 2 秒后
     /// 直接 shutdown，避免旧连接永久占着 socket，也保证 attach 不必等它。
     retire_mutex: Io.Mutex = .init,
@@ -70,13 +71,16 @@ pub const Manager = struct {
     /// 当前还挂着的 WebSocket 前端数量；退出时用来判断是否可以安全释放会话。
     live_attachments: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     pub fn init(io: Io, gpa: Allocator, cfg: *const config.Config) Manager {
-        return .{ .io = io, .gpa = gpa, .cfg = cfg };
+        var m = Manager{ .io = io, .gpa = gpa, .cfg = cfg, .session_map = undefined };
+        m.session_map = .init(gpa);
+        return m;
     }
 
     /// 只释放列表本身；会话应当在 shutdown() 里清理干净。
     pub fn deinit(self: *Manager) void {
         self.retiring.deinit(self.gpa);
         self.sessions.deinit(self.gpa);
+        self.session_map.deinit();
     }
 
     fn retire(self: *Manager, att: *Attachment) void {
@@ -543,10 +547,7 @@ pub const Manager = struct {
     }
 
     fn findLocked(self: *Manager, id: [16]u8) ?*Session {
-        for (self.sessions.items) |s| {
-            if (std.mem.eql(u8, &s.id, &id)) return s;
-        }
-        return null;
+        return self.session_map.get(id);
     }
 
     /// 优先淘汰已退出/最久没活动的空闲会话。
@@ -628,8 +629,14 @@ pub const Manager = struct {
             self.abandonSpawn(spawned, s, buf, wake_fd);
             return err;
         };
+        self.session_map.put(s.id, s) catch |err| {
+            _ = self.sessions.pop();
+            self.abandonSpawn(spawned, s, buf, wake_fd);
+            return err;
+        };
 
         s.pump_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, pump, .{s}) catch |err| {
+            _ = self.session_map.remove(s.id);
             _ = self.sessions.pop();
             self.abandonSpawn(spawned, s, buf, wake_fd);
             return err;
@@ -694,8 +701,17 @@ pub const Manager = struct {
             if (wake_fd >= 0) _ = linux.close(wake_fd);
             return err;
         };
+        self.session_map.put(s.id, s) catch |err| {
+            _ = self.sessions.pop();
+            self.gpa.free(buf);
+            self.gpa.destroy(s);
+            _ = linux.close(master);
+            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            return err;
+        };
 
         s.pump_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, pump, .{s}) catch |err| {
+            _ = self.session_map.remove(s.id);
             _ = self.sessions.pop();
             self.gpa.free(buf);
             self.gpa.destroy(s);
@@ -704,6 +720,7 @@ pub const Manager = struct {
             return err;
         };
         s.remote_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, ssh_conn.Conn.loop, .{conn}) catch |err| {
+            _ = self.session_map.remove(s.id);
             _ = self.sessions.pop();
             s.remote.?.stop(s.remote.?.ctx);
             s.pump_thread.?.join();
@@ -723,6 +740,7 @@ pub const Manager = struct {
         for (self.sessions.items, 0..) |s, i| {
             if (s == needle) {
                 _ = self.sessions.swapRemove(i);
+                _ = self.session_map.remove(s.id);
                 return true;
             }
         }

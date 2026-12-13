@@ -316,6 +316,7 @@ function queueOutput(pane, bytes) {
     // 它会正常显示，所以也不能退回。
     pane.offset = Math.max(0, pane.offset - pane.outQueued - bytes.byteLength);
     pane.outQueue = [];
+    pane.outHead = 0;
     pane.outQueued = 0;
     pane.dropping = true;
     setPaneStatus(pane, "输出过快，正在重连", "pending");
@@ -334,32 +335,40 @@ export function flushOutput(pane) {
   // 切标签/回到前台时可以直接调用，不必关心是否已有 write 在途。
   if (pane.outWriting) return;
   if (pane.tab !== activeTab || document.hidden) return;
-  if (pane.outQueue.length === 0 || !pane.el.isConnected) {
+  if (pane.outHead >= pane.outQueue.length || !pane.el.isConnected) {
     pane.outQueue = [];
+    pane.outHead = 0;
     pane.outQueued = 0;
     return;
   }
-  let take = 0;
+  let end = pane.outHead;
   let bytes = 0;
-  while (take < pane.outQueue.length) {
-    const size = pane.outQueue[take].byteLength;
-    if (take > 0 && bytes + size > MAX_WRITE_BATCH) break;
+  while (end < pane.outQueue.length) {
+    const size = pane.outQueue[end].byteLength;
+    if (end > pane.outHead && bytes + size > MAX_WRITE_BATCH) break;
     bytes += size;
-    take += 1;
+    end += 1;
   }
   let chunk;
-  if (take === 1) {
-    chunk = pane.outQueue[0];
+  if (end - pane.outHead === 1) {
+    chunk = pane.outQueue[pane.outHead];
   } else {
     chunk = new Uint8Array(bytes);
     let at = 0;
-    for (let i = 0; i < take; i += 1) {
+    for (let i = pane.outHead; i < end; i += 1) {
       chunk.set(pane.outQueue[i], at);
       at += pane.outQueue[i].byteLength;
     }
   }
-  pane.outQueue.splice(0, take);
+  pane.outHead = end;
   pane.outQueued -= bytes;
+  if (pane.outHead === pane.outQueue.length) {
+    pane.outQueue = [];
+    pane.outHead = 0;
+  } else if (pane.outHead > 1024 && pane.outHead * 2 > pane.outQueue.length) {
+    pane.outQueue = pane.outQueue.slice(pane.outHead);
+    pane.outHead = 0;
+  }
   pane.outWriting = true;
   pane.term.write(chunk, () => {
     pane.outWriting = false;

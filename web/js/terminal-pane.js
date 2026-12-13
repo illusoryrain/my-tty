@@ -328,6 +328,7 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     authStopped: false,
     // 终端输出写队列：xterm 还在解析上一批时到达的帧先攒起来，下一批合成一次 write。
     outQueue: [],
+    outHead: 0,
     outQueued: 0,
     dropping: false,
     outWriting: false,

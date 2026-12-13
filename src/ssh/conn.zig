@@ -123,6 +123,8 @@ pub const Conn = struct {
 
     // SFTP 字节流
     sftp_in: std.ArrayList(u8) = .empty,
+    sftp_in_start: usize = 0,
+    sftp_writer: wire.Writer,
     sftp_next_id: u32 = 1,
     /// 远程 shell 写下的 pid 文件；用于通过 SFTP 读 /proc/<pid>/cwd。
     pid_file: ?[]u8 = null,
@@ -139,6 +141,8 @@ pub const Conn = struct {
     jump: ?*Conn = null,
     jump_thread: ?std.Thread = null,
 
+    /// 所有出站包复用同一个 writer，避免每包构造 ArrayList。
+    send_writer: wire.Writer,
     // owner 线程命令队列
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
@@ -156,7 +160,7 @@ pub const Conn = struct {
     }
 
     fn initWithTransport(alloc: std.mem.Allocator, io: Io, host: []const u8, t: transport.Transport) OpenError!Conn {
-        var self = Conn{ .alloc = alloc, .io = io, .t = t };
+        var self = Conn{ .alloc = alloc, .io = io, .t = t, .send_writer = wire.Writer.init(alloc), .sftp_writer = wire.Writer.init(alloc) };
         errdefer self.deinit();
         self.v_c = try std.fmt.allocPrint(alloc, "SSH-2.0-{s}", .{version});
         self.host_name = try alloc.dupe(u8, host);
@@ -177,6 +181,8 @@ pub const Conn = struct {
             self.jump_thread = null;
         }
         self.commands.deinit(self.alloc);
+        self.send_writer.deinit();
+        self.sftp_writer.deinit();
         self.sftp_in.deinit(self.alloc);
         self.term_out.deinit(self.alloc);
         if (self.pid_file) |p| self.alloc.free(p);
@@ -192,11 +198,10 @@ pub const Conn = struct {
     }
 
     fn packet(self: *Conn, typ: u8, body: []const u8) !void {
-        var w = wire.Writer.init(self.alloc);
-        defer w.deinit();
-        try w.byte(typ);
-        try w.raw(body);
-        try self.t.writePacket(w.items());
+        self.send_writer.clearRetainingCapacity();
+        try self.send_writer.byte(typ);
+        try self.send_writer.raw(body);
+        try self.t.writePacket(self.send_writer.items());
     }
 
     fn readPacket(self: *Conn, payload: *std.ArrayList(u8)) !u8 {
@@ -869,6 +874,7 @@ pub const Conn = struct {
         };
         self.sftp_open = true;
         self.sftp_in.clearRetainingCapacity();
+        self.sftp_in_start = 0;
         self.sftpInit() catch |err| {
             self.sftp_open = false;
             self.sftp_failed = true;
@@ -957,10 +963,22 @@ pub const Conn = struct {
 
     /// 处理一个入站包。
     fn handlePacket(self: *Conn) !void {
-        var payload: std.ArrayList(u8) = .empty;
-        defer payload.deinit(self.alloc);
-        const typ = try self.readPacket(&payload);
-        const body = payload.items[1..];
+        const pkt = try self.t.readPacketView();
+        if (pkt.payload.len == 0) {
+            self.t.consume(pkt.consumed);
+            return error.ProtocolError;
+        }
+        const typ = pkt.payload[0];
+        const body = pkt.payload[1..];
+
+        if (typ == Msg.KEXINIT) {
+            // rekey 会继续读包，先把这一包变成自己的缓冲。
+            const copy = try self.alloc.dupe(u8, pkt.payload);
+            defer self.alloc.free(copy);
+            self.t.consume(pkt.consumed);
+            return self.rekey(copy);
+        }
+        defer self.t.consume(pkt.consumed);
 
         switch (typ) {
             Msg.CHANNEL_DATA => {
@@ -1010,7 +1028,6 @@ pub const Conn = struct {
             },
             Msg.IGNORE, Msg.DEBUG, Msg.EXT_INFO => {},
             Msg.DISCONNECT => return error.ProtocolError,
-            Msg.KEXINIT => try self.rekey(payload.items),
             else => try self.packet(Msg.UNIMPLEMENTED, &.{ 0, 0, 0, 0 }),
         }
     }
@@ -1063,32 +1080,48 @@ pub const Conn = struct {
         }
     }
 
-    /// 从 SFTP 字节流里取一个完整包（u32 长度 + 负载）。
-    fn sftpReadPacket(self: *Conn) ![]u8 {
+    /// 从 SFTP 字节流里取一个完整包（u32 长度 + 负载），返回 sftp_in 的视图。
+    const SftpView = struct { payload: []const u8, consumed: usize };
+
+    fn sftpConsume(self: *Conn, n: usize) void {
+        self.sftp_in_start += n;
+        if (self.sftp_in_start == self.sftp_in.items.len) {
+            self.sftp_in.clearRetainingCapacity();
+            self.sftp_in_start = 0;
+        } else if (self.sftp_in_start >= 64 * 1024 and self.sftp_in_start * 2 >= self.sftp_in.items.len) {
+            const rest = self.sftp_in.items.len - self.sftp_in_start;
+            std.mem.copyForwards(u8, self.sftp_in.items[0..rest], self.sftp_in.items[self.sftp_in_start..]);
+            self.sftp_in.items.len = rest;
+            self.sftp_in_start = 0;
+        }
+    }
+
+    fn sftpReadView(self: *Conn) !SftpView {
         while (true) {
-            if (self.sftp_failed and self.sftp_in.items.len < 4) return error.ChannelFailed;
-            if (self.sftp_in.items.len >= 4) {
-                const len = std.mem.readInt(u32, self.sftp_in.items[0..4], .big);
+            const pending = self.sftp_in.items[self.sftp_in_start..];
+            if (self.sftp_failed and pending.len < 4) return error.ChannelFailed;
+            if (pending.len >= 4) {
+                const len = std.mem.readInt(u32, pending[0..4], .big);
                 if (len > 256 * 1024) return error.PacketTooLarge;
-                if (self.sftp_in.items.len >= 4 + len) {
-                    const out = try self.alloc.dupe(u8, self.sftp_in.items[4..][0..len]);
-                    // 消费
-                    const total = 4 + len;
-                    std.mem.copyForwards(u8, self.sftp_in.items[0 .. self.sftp_in.items.len - total], self.sftp_in.items[total..]);
-                    self.sftp_in.shrinkRetainingCapacity(self.sftp_in.items.len - total);
-                    return out;
+                if (pending.len >= 4 + len) {
+                    return .{ .payload = pending[4..][0..len], .consumed = 4 + len };
                 }
             }
             try self.pumpOnce(200);
         }
     }
 
+    fn sftpReadPacket(self: *Conn) ![]u8 {
+        const view = try self.sftpReadView();
+        defer self.sftpConsume(view.consumed);
+        return self.alloc.dupe(u8, view.payload);
+    }
+
     fn sftpSend(self: *Conn, payload: []const u8) !void {
-        var w = wire.Writer.init(self.alloc);
-        defer w.deinit();
-        try w.u32be(@intCast(payload.len));
-        try w.raw(payload);
-        try self.sendChannelData(self.sftp_remote, &self.sftp_window, w.items());
+        self.sftp_writer.clearRetainingCapacity();
+        try self.sftp_writer.u32be(@intCast(payload.len));
+        try self.sftp_writer.raw(payload);
+        try self.sendChannelData(self.sftp_remote, &self.sftp_window, self.sftp_writer.items());
     }
 
     fn sftpExchange(self: *Conn, payload: []const u8) ![]u8 {
@@ -1292,8 +1325,9 @@ pub const Conn = struct {
             }
             if (pending == 0) break;
 
-            const r = try self.sftpReadPacket();
-            defer self.alloc.free(r);
+            const view = try self.sftpReadView();
+            defer self.sftpConsume(view.consumed);
+            const r = view.payload;
             var c = wire.Cursor.init(r[1..]);
             const id = try c.u32be();
             var idx: ?usize = null;
@@ -1419,8 +1453,9 @@ pub const Conn = struct {
             }
             if (pending == 0) break;
 
-            const r = try self.sftpReadPacket();
-            defer self.alloc.free(r);
+            const view = try self.sftpReadView();
+            defer self.sftpConsume(view.consumed);
+            const r = view.payload;
             var c = wire.Cursor.init(r[1..]);
             const id = try c.u32be();
             var idx: ?usize = null;
