@@ -42,10 +42,7 @@ onFileSource((src) => {
   treeRootError = false;
   currentDir = "";
   resetTreeViewport();
-  if (!filesEl.hidden) {
-    applyDir(src.path || "", true, true);
-    refreshFiles();
-  }
+  if (!filesEl.hidden) applyDir(src.path || "", true, true);
 });
 
 function cacheDelete(path) {
@@ -174,6 +171,7 @@ export function startFilesResize(ev) {
 /// 就会重新拉取十几份列表（可能几 MB JSON）。终端里的 cwd 变化已经由
 /// applyDir(force) 处理，这里只需要覆盖 UI 操作真正影响到的目录。
 export async function refreshFiles(touched) {
+  const cwdAtStart = currentDir;
   const dirs = new Set(["", currentDir]);
   for (const dir of touched || []) {
     if (typeof dir === "string") dirs.add(dir);
@@ -210,7 +208,8 @@ export async function refreshFiles(touched) {
     );
   }
   if (!failed.some((item) => item.dir === "")) treeRootError = false;
-  currentDir = loadedAncestor(currentDir);
+  // 刷新期间如果用户已经切到别的 pane/cwd，不能把新位置退回旧祖先。
+  if (currentDir === cwdAtStart) currentDir = loadedAncestor(currentDir);
 
   renderCrumbs();
   renderTree();

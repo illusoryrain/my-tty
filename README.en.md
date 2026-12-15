@@ -349,8 +349,9 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
   attaches to the same session. After a server restart the session is gone, the
   pane shows "remote session expired"; clicking it opens that host's password
   popup, and a successful reconnect reuses the existing tab.
-- **+ Split** in a remote tab reopens the host list instead of creating a local
-  shell.
+- Remote tabs support splitting too: **+ Split** adds a local shell pane to the
+  same tab, so a remote pane and a local pane can sit side by side. The file
+  panel follows the focused pane and switches between remote and local sources.
 - Only the modern algorithm matrix is supported: servers that only offer
   `ssh-rsa` / `diffie-hellman-group14-sha1` are rejected with a clear error
   rather than downgraded.

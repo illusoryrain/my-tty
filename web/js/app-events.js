@@ -84,10 +84,6 @@ document.addEventListener(
 
 addPaneBtn.addEventListener("click", () => {
   if (!activeTab || activeTab.kind !== "terminal") return;
-  if (activePane?.remoteTarget) {
-    window.dispatchEvent(new Event("myttty:ssh-open"));
-    return;
-  }
   createPane();
 });
 tabAddBtn.addEventListener("click", () => newTab());

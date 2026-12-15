@@ -337,7 +337,6 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
   tab.activePane = pane;
   if (tab === activeTab) panes = tab.panes;
   if (remoteTarget) {
-    tab.remoteTarget = remoteTarget;
     tab.label.textContent = remoteTarget;
     tab.label.title = `远程 ${remoteTarget}`;
   }
@@ -405,6 +404,7 @@ export function removePane(pane, respawn = true) {
   const list = tab ? tab.panes : panes;
   const idx = list.indexOf(pane);
   if (idx === -1) return;
+  const closing_remote = Boolean(pane.remoteTarget);
   pane.retryable = false;
   stopHeartbeat(pane);
   if (pane.retryTimer) {
@@ -440,7 +440,7 @@ export function removePane(pane, respawn = true) {
   saveSessions();
   if (list.length === 0) {
     if (respawn && started && tab) {
-      if (tab.remoteTarget) closeTab(tab);
+      if (closing_remote) closeTab(tab);
       else createPane("", tab);
     }
   } else if (tab === activeTab) {
