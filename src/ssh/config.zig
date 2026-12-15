@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const pty = @import("../pty.zig");
+const glob = @import("glob.zig");
 
 pub const Strict = enum { yes, accept_new, no };
 
@@ -207,34 +208,11 @@ fn hostListMatches(list: []const u8, alias: []const u8) bool {
     while (it.next()) |raw| {
         const negated = raw.len > 0 and raw[0] == '!';
         const pattern = if (negated) raw[1..] else raw;
-        if (!globMatch(pattern, alias)) continue;
+        if (!glob.match(pattern, alias)) continue;
         if (negated) return false;
         positive = true;
     }
     return positive;
-}
-
-fn globMatch(pattern: []const u8, text: []const u8) bool {
-    var pi: usize = 0;
-    var ti: usize = 0;
-    var star: ?usize = null;
-    var mark: usize = 0;
-    while (ti < text.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
-            pi += 1;
-            ti += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star = pi;
-            mark = ti;
-            pi += 1;
-        } else if (star) |s| {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
-        } else return false;
-    }
-    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
-    return pi == pattern.len;
 }
 
 fn matchCondition(st: *State, value: []const u8) Error!bool {
@@ -261,7 +239,7 @@ fn matchCondition(st: *State, value: []const u8) Error!bool {
         } else if (std.ascii.eqlIgnoreCase(key, "host") or std.ascii.eqlIgnoreCase(key, "originalhost")) {
             if (!hostListMatches(arg, st.alias)) ok = false;
         } else if (std.ascii.eqlIgnoreCase(key, "user")) {
-            if (!globMatch(arg, st.user)) ok = false;
+            if (!glob.match(arg, st.user)) ok = false;
         } else {
             return error.UnsupportedMatch;
         }
@@ -406,11 +384,6 @@ test "host patterns" {
     try std.testing.expect(!hostListMatches("prod !blocked", "blocked"));
     try std.testing.expect(hostListMatches("*", "anything"));
     try std.testing.expect(hostListMatches("*", "anything"));
-}
-
-test "glob matching" {
-    try std.testing.expect(globMatch("*.example.com", "a.example.com"));
-    try std.testing.expect(!globMatch("*.example.com", "example.com"));
 }
 
 test "inline comments are ignored like OpenSSH" {

@@ -271,12 +271,11 @@ pub fn appendHost(
     const path = try configPath(io, gpa, environ);
     defer gpa.free(path);
 
-    var existing: ?[]u8 = null;
-    existing = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return error.ConfigUnreadable,
     };
-    defer if (existing) |data| gpa.free(data);
+    defer if (existing) |file| gpa.free(file);
     const data = existing orelse "";
 
     var hosts: std.ArrayList([]const u8) = .empty;

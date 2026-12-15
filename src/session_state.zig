@@ -46,7 +46,7 @@ pub const Attachment = struct {
     /// 字节数管不住空帧：一条 0 字节 ping 只占队列项。限制帧数，避免慢客户端
     /// 用海量 ping 把内存堆到几百 MB。
     const max_out_frames: usize = 1024;
-    const max_write_batch: usize = 64 * 1024;
+    const max_write_batch: usize = 256 * 1024;
     const Frame = struct {
         offset: usize,
         len: usize,
@@ -56,12 +56,19 @@ pub const Attachment = struct {
     fn ensureBuffers(self: *Attachment) !void {
         if (self.out_buf.len != 0) return;
         self.out_buf = try self.gpa.alloc(u8, max_out_bytes);
+        errdefer {
+            self.gpa.free(self.out_buf);
+            self.out_buf = &.{};
+        }
         try self.out_frames.ensureTotalCapacity(self.gpa, max_out_frames);
     }
 
     pub fn startWriter(self: *Attachment) !void {
         try self.ensureBuffers();
-        self.writer = try std.Thread.spawn(.{ .stack_size = writer_stack }, writerLoop, .{self});
+        self.writer = std.Thread.spawn(.{ .stack_size = writer_stack }, writerLoop, .{self}) catch |err| {
+            self.deinitQueue();
+            return err;
+        };
     }
 
     pub fn stopWriter(self: *Attachment) void {
@@ -131,6 +138,11 @@ pub const Attachment = struct {
         if (self.out_len + data.len > max_out_bytes) {
             self.compactLocked();
             if (self.out_len + data.len > max_out_bytes) return error.QueueFull;
+        }
+        // 已消费帧仍占着数组尾部槽位；即使 pending 很少，也要先压缩才能
+        // appendAssumeCapacity，否则长期运行时下标会越过分配容量。
+        if (self.out_frames.items.len + chunks > self.out_frames.capacity) {
+            self.compactLocked();
         }
 
         if (data.len == 0) {
@@ -408,7 +420,6 @@ pub fn refreshCwd(s: *Session, force: bool) void {
 }
 
 pub fn pump(s: *Session) void {
-    var read_buf: [pump_read_bytes]u8 = undefined;
     var batch: [pump_read_bytes]u8 = undefined;
     var fds = [_]posix.pollfd{
         .{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 },
@@ -451,17 +462,12 @@ pub fn pump(s: *Session) void {
 
         var batch_len: usize = 0;
         while (true) {
-            const n = posix.read(s.master, &read_buf) catch |err| switch (err) {
+            // 直接读进聚合缓冲的剩余空间，省掉一次 64 KiB 的临时拷贝。
+            const n = posix.read(s.master, batch[batch_len..]) catch |err| switch (err) {
                 error.WouldBlock => break,
                 else => break :outer,
             };
             if (n == 0) break :outer;
-
-            if (batch_len + n > batch.len) {
-                emit(s, batch[0..batch_len]);
-                batch_len = 0;
-            }
-            @memcpy(batch[batch_len..][0..n], read_buf[0..n]);
             batch_len += n;
             if (batch_len == batch.len) {
                 emit(s, batch[0..batch_len]);
@@ -635,6 +641,22 @@ test "output queue is bounded by frame count as well as bytes" {
     try std.testing.expectError(error.QueueFull, att.sendRaw("", .pong));
     try std.testing.expectEqual(@as(usize, 0), att.out_len);
     try std.testing.expectEqual(Attachment.max_out_frames, att.out_frames.items.len);
+}
+
+test "output queue compacts consumed frames that still occupy capacity" {
+    var att = testAttachment();
+    defer att.deinitQueue();
+
+    var i: usize = 0;
+    while (i < Attachment.max_out_frames) : (i += 1) try att.sendRaw("", .pong);
+    // 模拟写线程不断消费前面的帧，但队列始终没有彻底清空过。旧实现只按
+    // pending 判上限，已消费帧会一直占着数组槽位，最终写到容量之外。
+    var round: usize = 0;
+    while (round < Attachment.max_out_frames * 2) : (round += 1) {
+        att.out_head = att.out_frames.items.len - 1;
+        try att.sendRaw("", .pong);
+    }
+    try std.testing.expect(att.out_frames.items.len <= att.out_frames.capacity);
 }
 
 test "cwd control bytes fit the escaped json buffer" {

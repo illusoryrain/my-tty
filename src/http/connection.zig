@@ -23,23 +23,29 @@ pub fn main(
     auth_state: *auth.Auth,
     manager: *session.Manager,
 ) void {
+    var token: conn.Token = undefined;
+    conn.register(io, stream.socket.handle, &token) catch {
+        _ = conn.release();
+        stream.close(io);
+        return;
+    };
     defer {
-        conn.connRemove(io, stream.socket.handle);
+        conn.unregister(io, &token);
         _ = conn.release();
         stream.close(io);
     }
     const peer_addr = stream.socket.address;
 
     var read_buf: [64 * 1024]u8 = undefined;
-    var write_buf: [16 * 1024]u8 = undefined;
+    var write_buf: [64 * 1024]u8 = undefined;
     var reader = stream.reader(io, &read_buf);
     var writer = stream.writer(io, &write_buf);
     var server: http.Server = .init(&reader.interface, &writer.interface);
 
     while (true) {
-        conn.armIdle(io, stream.socket.handle);
+        conn.armIdle(io, &token);
         var request = server.receiveHead() catch return;
-        conn.disarmIdle(io, stream.socket.handle);
+        conn.disarmIdle(&token);
 
         switch (request.upgradeRequested()) {
             .websocket => |maybe_key| {
@@ -93,7 +99,7 @@ pub fn main(
                 return;
             },
             .none => {
-                route.handle(io, gpa, cfg, auth_state, manager, peer_addr, stream.socket.handle, &request) catch return;
+                route.handle(io, gpa, cfg, auth_state, manager, peer_addr, &token, &request) catch return;
                 // 客户端要求关闭，或请求 body 没有干净读完时，绝不能在同一个连接上
                 // 继续解析下一段字节：残余 body 会被当成新请求（请求走私/响应错位）。
                 if (!request.head.keep_alive) return;

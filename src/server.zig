@@ -121,16 +121,10 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
             continue;
         }
 
-        conn.connAdd(io, stream.socket.handle) catch {
-            conn.release();
-            stream.close(io);
-            continue;
-        };
         conn.tuneSocket(stream.socket.handle);
         const thread = std.Thread.spawn(.{ .stack_size = connection_stack }, connection.main, .{
             io, gpa, stream, cfg, &auth_state, &manager,
         }) catch {
-            conn.connRemove(io, stream.socket.handle);
             conn.release();
             stream.close(io);
             continue;

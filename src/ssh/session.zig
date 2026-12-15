@@ -53,11 +53,13 @@ pub const ListCmd = struct {
     cmd: conn_mod.Command,
     path: []const u8,
     arena: std.mem.Allocator,
+    /// 0 = 不限制；调用方想要前 N 条时传 N + 少量余量。
+    max_entries: usize = 0,
     names: []sftp.Name = &.{},
 
     pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
         const self: *ListCmd = @fieldParentPtr("cmd", cmd);
-        self.names = try c.sftpList(self.path, self.arena);
+        self.names = try c.sftpList(self.path, self.arena, self.max_entries);
     }
 };
 
@@ -158,5 +160,65 @@ pub const ChmodCmd = struct {
     pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
         const self: *ChmodCmd = @fieldParentPtr("cmd", cmd);
         try c.sftpSetMode(self.path, self.mode);
+    }
+};
+
+pub const OpenWriteCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    pflags: u32,
+    arena: std.mem.Allocator,
+    handle: []u8 = &.{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *OpenWriteCmd = @fieldParentPtr("cmd", cmd);
+        self.handle = try c.sftpOpenWrite(self.path, self.pflags, self.arena);
+    }
+};
+
+pub const WriteAtCmd = struct {
+    cmd: conn_mod.Command,
+    handle: []const u8,
+    offset: u64,
+    data: []const u8,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *WriteAtCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpWriteAt(self.handle, self.offset, self.data);
+    }
+};
+
+pub const OpenReadCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    arena: std.mem.Allocator,
+    handle: []u8 = &.{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *OpenReadCmd = @fieldParentPtr("cmd", cmd);
+        self.handle = try c.sftpOpenRead(self.path, self.arena);
+    }
+};
+
+pub const ReadAtCmd = struct {
+    cmd: conn_mod.Command,
+    handle: []const u8,
+    offset: u64,
+    out: []u8,
+    data: []u8 = &.{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *ReadAtCmd = @fieldParentPtr("cmd", cmd);
+        self.data = try c.sftpReadAt(self.handle, self.offset, self.out);
+    }
+};
+
+pub const CloseHandleCmd = struct {
+    cmd: conn_mod.Command,
+    handle: []const u8,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *CloseHandleCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpCloseHandle(self.handle);
     }
 };

@@ -11,12 +11,34 @@ pub fn keepAliveForRequest(request: *const http.Server.Request) bool {
     return http_request.bodyComplete(request);
 }
 
+fn fillApiHeaders(dst: []http.Header, gzip: bool) []const http.Header {
+    var n: usize = 0;
+    dst[n] = .{ .name = "content-type", .value = "application/json; charset=utf-8" };
+    n += 1;
+    dst[n] = .{ .name = "cache-control", .value = "no-store" };
+    n += 1;
+    if (gzip) {
+        dst[n] = .{ .name = "content-encoding", .value = "gzip" };
+        n += 1;
+        dst[n] = .{ .name = "vary", .value = "accept-encoding" };
+        n += 1;
+    }
+    @memcpy(dst[n..][0..http_security.security_headers.len], &http_security.security_headers);
+    n += http_security.security_headers.len;
+    return dst[0..n];
+}
+
 /// JSON / 固定文本响应的头：和 server.zig 的静态资源用同一套安全头。
 pub fn apiHeaders(buf: *[2 + http_security.security_headers.len]http.Header) []const http.Header {
-    buf[0] = .{ .name = "content-type", .value = "application/json; charset=utf-8" };
-    buf[1] = .{ .name = "cache-control", .value = "no-store" };
-    @memcpy(buf[2..], &http_security.security_headers);
-    return buf;
+    return fillApiHeaders(buf, false);
+}
+
+/// 同 apiHeaders，但在流式/压缩响应里附带 content-encoding 与 vary。
+pub fn apiHeadersMaybeGzip(
+    buf: *[4 + http_security.security_headers.len]http.Header,
+    gzip: bool,
+) []const http.Header {
+    return fillApiHeaders(buf, gzip);
 }
 
 pub fn respondJson(request: *http.Server.Request, alloc: Allocator, status: http.Status, value: anytype) anyerror!void {
@@ -52,22 +74,9 @@ fn respondJsonKeepAlive(
     }
 
     var header_buf: [4 + http_security.security_headers.len]http.Header = undefined;
-    var n: usize = 0;
-    header_buf[n] = .{ .name = "content-type", .value = "application/json; charset=utf-8" };
-    n += 1;
-    header_buf[n] = .{ .name = "cache-control", .value = "no-store" };
-    n += 1;
-    if (gzipped != null) {
-        header_buf[n] = .{ .name = "content-encoding", .value = "gzip" };
-        n += 1;
-        header_buf[n] = .{ .name = "vary", .value = "accept-encoding" };
-        n += 1;
-    }
-    @memcpy(header_buf[n..][0..http_security.security_headers.len], &http_security.security_headers);
-    n += http_security.security_headers.len;
     return request.respond(body, .{
         .status = status,
-        .extra_headers = header_buf[0..n],
+        .extra_headers = apiHeadersMaybeGzip(&header_buf, gzipped != null),
         .keep_alive = keep_alive,
     });
 }
@@ -107,4 +116,47 @@ pub fn failMapped(request: *http.Server.Request, alloc: Allocator, err: anyerror
         error.OutOfMemory => fail(request, alloc, .internal_server_error, "out_of_memory"),
         else => fail(request, alloc, .internal_server_error, "io_error"),
     };
+}
+
+/// 大目录列表流式输出 JSON；客户端支持 gzip 时边生成边压缩，不把完整
+/// JSON 和压缩结果都拷进内存。entries 只需包含 name/kind/size 字段。
+pub fn respondEntryListStream(
+    request: *http.Server.Request,
+    rel: []const u8,
+    entries: anytype,
+    truncated: bool,
+) !void {
+    const use_gzip = http_request.acceptsGzip(request);
+    var header_buf: [4 + http_security.security_headers.len]http.Header = undefined;
+    var body_buf: [16 * 1024]u8 = undefined;
+    var body = try request.respondStreaming(&body_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .extra_headers = apiHeadersMaybeGzip(&header_buf, use_gzip),
+            .keep_alive = keepAliveForRequest(request),
+        },
+    });
+    if (use_gzip) {
+        const flate = std.compress.flate;
+        var window: [flate.max_window_len]u8 = undefined;
+        var compressor = try flate.Compress.init(&body.writer, &window, .gzip, .default);
+        try writeEntryListJson(&compressor.writer, rel, entries, truncated);
+        try compressor.finish();
+    } else {
+        try writeEntryListJson(&body.writer, rel, entries, truncated);
+    }
+    try body.end();
+}
+
+fn writeEntryListJson(w: *Io.Writer, rel: []const u8, entries: anytype, truncated: bool) !void {
+    try w.writeAll("{\"path\":");
+    try std.json.Stringify.value(rel, .{}, w);
+    try w.writeAll(",\"entries\":[");
+    for (entries, 0..) |entry, i| {
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.value(entry, .{}, w);
+    }
+    try w.writeAll("],\"truncated\":");
+    try std.json.Stringify.value(truncated, .{}, w);
+    try w.writeByte('}');
 }

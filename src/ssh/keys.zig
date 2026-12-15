@@ -8,6 +8,7 @@ const rsa = crypto.Certificate.rsa;
 const Sha256 = crypto.hash.sha2.Sha256;
 const Sha512 = crypto.hash.sha2.Sha512;
 const wire = @import("wire.zig");
+const glob = @import("glob.zig");
 
 pub const Kind = enum { ed25519, rsa, ecdsa_p256 };
 
@@ -229,7 +230,7 @@ pub fn parsePrivate(alloc: std.mem.Allocator, data: []const u8, passphrase: ?[]c
         .kind = kind,
         .blob = try alloc.dupe(u8, pub_blob),
     };
-    errdefer alloc.free(key.blob);
+    errdefer key.deinit(alloc);
 
     switch (kind) {
         .ed25519 => {
@@ -246,11 +247,12 @@ pub fn parsePrivate(alloc: std.mem.Allocator, data: []const u8, passphrase: ?[]c
             _ = try p.mpint(); // iqmp
             _ = try p.mpint(); // p
             _ = try p.mpint(); // q
-            key.rsa = .{
-                .n = try alloc.dupe(u8, n),
-                .e = try alloc.dupe(u8, e),
-                .d = try alloc.dupe(u8, d),
-            };
+            const n_copy = try alloc.dupe(u8, n);
+            errdefer alloc.free(n_copy);
+            const e_copy = try alloc.dupe(u8, e);
+            errdefer alloc.free(e_copy);
+            const d_copy = try alloc.dupe(u8, d);
+            key.rsa = .{ .n = n_copy, .e = e_copy, .d = d_copy };
         },
         .ecdsa_p256 => {
             _ = try p.string(); // curve
@@ -497,29 +499,6 @@ pub fn parseCert(alloc: std.mem.Allocator, blob: []const u8) !Cert {
     };
 }
 
-fn principalMatches(pattern: []const u8, name: []const u8) bool {
-    var pi: usize = 0;
-    var ni: usize = 0;
-    var star: ?usize = null;
-    var mark: usize = 0;
-    while (ni < name.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == name[ni])) {
-            pi += 1;
-            ni += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star = pi;
-            mark = ni;
-            pi += 1;
-        } else if (star) |s| {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
-        } else return false;
-    }
-    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
-    return pi == pattern.len;
-}
-
 /// 校验证书签名、有效期与主机名/用户名。
 pub fn verifyCert(alloc: std.mem.Allocator, cert: Cert, now: u64, name: []const u8, want_host: bool) !void {
     if (cert.is_host != want_host) return error.CertificateTypeMismatch;
@@ -527,7 +506,7 @@ pub fn verifyCert(alloc: std.mem.Allocator, cert: Cert, now: u64, name: []const 
     var matched = cert.principals.len == 0;
     var it = std.mem.splitScalar(u8, cert.principals, ',');
     while (it.next()) |p| {
-        if (principalMatches(p, name)) matched = true;
+        if (glob.match(p, name)) matched = true;
     }
     if (!matched) return error.CertificatePrincipalMismatch;
     try verifySignature(alloc, cert.ca_blob, cert.signature, cert.signed);

@@ -25,22 +25,13 @@ pub fn respondNotModified(request: *http.Server.Request, cache_control: []const 
     const list = buildHeaders(&headers, &extra);
     return request.respond("", .{ .status = .not_modified, .extra_headers = list });
 }
+
 pub fn deny(request: *http.Server.Request) !void {
     // 未认证请求可能带着一个永远不会发完的 body；不要为了 keep-alive 去 drain 它。
     return respondClose(request, "{\"error\":\"unauthorized\"}\n", .unauthorized);
 }
 
-pub fn respond(request: *http.Server.Request, body: []const u8, status: http.Status) !void {
-    var headers: [8]http.Header = undefined;
-    const list = buildHeaders(&headers, &.{
-        .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
-        .{ .name = "cache-control", .value = "no-store" },
-    });
-    return request.respond(body, .{ .status = status, .extra_headers = list });
-}
-
-/// 请求体没有完整读完时用这个：明确让客户端关闭连接，避免残余 body 被当作下一个请求。
-pub fn respondClose(request: *http.Server.Request, body: []const u8, status: http.Status) !void {
+fn respondPlain(request: *http.Server.Request, body: []const u8, status: http.Status, keep_alive: bool) !void {
     var headers: [8]http.Header = undefined;
     const list = buildHeaders(&headers, &.{
         .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
@@ -49,8 +40,17 @@ pub fn respondClose(request: *http.Server.Request, body: []const u8, status: htt
     return request.respond(body, .{
         .status = status,
         .extra_headers = list,
-        .keep_alive = false,
+        .keep_alive = keep_alive,
     });
+}
+
+pub fn respond(request: *http.Server.Request, body: []const u8, status: http.Status) !void {
+    return respondPlain(request, body, status, true);
+}
+
+/// 请求体没有完整读完时用这个：明确让客户端关闭连接，避免残余 body 被当作下一个请求。
+pub fn respondClose(request: *http.Server.Request, body: []const u8, status: http.Status) !void {
+    return respondPlain(request, body, status, false);
 }
 
 pub fn buildHeaders(dst: []http.Header, extra: []const http.Header) []const http.Header {

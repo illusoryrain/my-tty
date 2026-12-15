@@ -1,6 +1,5 @@
 const std = @import("std");
 const http = std.http;
-const http_security = @import("../http_security.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
@@ -14,6 +13,7 @@ const Entry = struct {
     kind: []const u8,
     size: u64,
 };
+
 pub fn list(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     const rel = paths.normalized(arena, try query.param(arena, request, "path")) catch
         return respond.fail(request, arena, .bad_request, "invalid_path");
@@ -59,8 +59,9 @@ pub fn list(io: Io, arena: Allocator, request: *http.Server.Request) !void {
 
     std.mem.sort(Entry, entries.items, {}, entryLessThan);
 
+    if (entries.items.len > 1024)
+        return respond.respondEntryListStream(request, rel, entries.items, truncated);
     const Payload = struct { path: []const u8, entries: []const Entry, truncated: bool };
-    if (entries.items.len > 1024) return respondListStream(request, rel, entries.items, truncated);
     return respond.respondJson(request, arena, .ok, Payload{
         .path = rel,
         .entries = entries.items,
@@ -68,34 +69,6 @@ pub fn list(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     });
 }
 
-fn respondListStream(
-    request: *http.Server.Request,
-    rel: []const u8,
-    entries: []const Entry,
-    truncated: bool,
-) !void {
-    var header_buf: [2 + http_security.security_headers.len]http.Header = undefined;
-    var body_buf: [16 * 1024]u8 = undefined;
-    var body = try request.respondStreaming(&body_buf, .{
-        .respond_options = .{
-            .status = .ok,
-            .extra_headers = respond.apiHeaders(&header_buf),
-            .keep_alive = respond.keepAliveForRequest(request),
-        },
-    });
-    var w = &body.writer;
-    try w.writeAll("{\"path\":");
-    try std.json.Stringify.value(rel, .{}, w);
-    try w.writeAll(",\"entries\":[");
-    for (entries, 0..) |entry, i| {
-        if (i != 0) try w.writeByte(',');
-        try std.json.Stringify.value(entry, .{}, w);
-    }
-    try w.writeAll("],\"truncated\":");
-    try std.json.Stringify.value(truncated, .{}, w);
-    try w.writeByte('}');
-    try body.end();
-}
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
     const a_dir = std.mem.eql(u8, a.kind, "directory");
     const b_dir = std.mem.eql(u8, b.kind, "directory");

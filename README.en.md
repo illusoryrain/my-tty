@@ -50,8 +50,9 @@ Frontend assets are embedded at compile time, pre-compressed to gzip at startup
 References to the entry script, stylesheets, and the font inside the page carry a
 content hash (`/app.js?v=…`); those URLs are cached for a year as `immutable`, so
 opening the page no longer revalidates every file, and any content change changes
-the URL. Frontend JS is native ES modules: modules import each other by bare path
-and revalidate with `no-cache` + ETag. The page itself and unversioned URLs also
+the URL. Frontend JS is native ES modules: the module graph shares one content
+version and relative imports are rewritten to `./xxx.js?v=…`, so reloads no
+longer revalidate every module. The page itself and unversioned URLs still
 revalidate with `no-cache`, get a 304 on a hit, and automatically pick up new
 files after a restart. JSON API responses above 1 KiB are gzipped on demand as
 well (big directory listings and text file reads benefit most) and fall back to

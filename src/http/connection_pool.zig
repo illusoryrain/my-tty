@@ -33,16 +33,21 @@ pub fn release() void {
 
 var conn_mutex: Io.Mutex = .init;
 
-const ConnSlot = struct {
-    last_ns: i96 = 0,
+/// 每条连接在自己的线程栈上持有一个 Token，注册到全局表里供维护线程扫描。
+/// 热路径（等请求头、设置超时）只更新本线程的原子字段，不再每次请求抢全局锁；
+/// 注销和扫描共用 conn_mutex，保证 Token 出表后维护线程不会再访问它。
+pub const Token = struct {
+    fd: posix.fd_t = -1,
+    waiting_head: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 单调时钟（纳秒）。只用来比较超时，不需要 i96 精度。
+    last_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 0 = 无截止时间；非 0 时到点就 shutdown，用于未登录登录请求的慢 body。
-    deadline_ns: i96 = 0,
-    waiting_head: bool = false,
+    deadline_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
 /// 用 fd 直接索引连接表，连接数由部署层控制，应用不预先分配固定槽位。
 var conn_gpa: Allocator = undefined;
-var conn_slots: std.AutoHashMapUnmanaged(posix.fd_t, ConnSlot) = .empty;
+var conn_slots: std.AutoHashMapUnmanaged(posix.fd_t, *Token) = .empty;
 
 pub fn init(gpa: Allocator) !void {
     conn_gpa = gpa;
@@ -59,70 +64,70 @@ pub fn monotonicNs(io: Io) i96 {
     return Io.Clock.awake.now(io).nanoseconds;
 }
 
-fn slotLocked(io: Io, fd: posix.fd_t) !*ConnSlot {
-    const gop = try conn_slots.getOrPut(conn_gpa, fd);
-    if (!gop.found_existing) gop.value_ptr.* = .{};
-    gop.value_ptr.last_ns = monotonicNs(io);
-    return gop.value_ptr;
+fn monotonicU64(io: Io) u64 {
+    const ns = monotonicNs(io);
+    if (ns <= 0) return 0;
+    return std.math.cast(u64, ns) orelse std.math.maxInt(u64);
 }
 
-fn addLocked(io: Io, fd: posix.fd_t) !void {
-    _ = try slotLocked(io, fd);
-}
-
-/// 登记一条已接受的连接。登记失败时调用方应关闭连接。
-pub fn connAdd(io: Io, fd: posix.fd_t) !void {
+/// 登记一条已接受的连接。失败时调用方应关闭连接。
+pub fn register(io: Io, fd: posix.fd_t, token: *Token) !void {
+    token.* = .{ .fd = fd, .last_ns = .init(monotonicU64(io)) };
     conn_mutex.lockUncancelable(io);
-    defer conn_mutex.unlock(io);
-    try addLocked(io, fd);
+    conn_slots.put(conn_gpa, fd, token) catch |err| {
+        conn_mutex.unlock(io);
+        return err;
+    };
+    conn_mutex.unlock(io);
 }
 
 /// 标记连接正在等请求头。
-pub fn armIdle(io: Io, fd: posix.fd_t) void {
-    conn_mutex.lockUncancelable(io);
-    defer conn_mutex.unlock(io);
-    const slot = slotLocked(io, fd) catch return;
-    slot.waiting_head = true;
+pub fn armIdle(io: Io, token: *Token) void {
+    token.last_ns.store(monotonicU64(io), .release);
+    token.waiting_head.store(true, .release);
 }
 
 /// 请求头已经收到：处理请求期间不再参与空闲清理。
-pub fn disarmIdle(io: Io, fd: posix.fd_t) void {
-    conn_mutex.lockUncancelable(io);
-    defer conn_mutex.unlock(io);
-    if (conn_slots.getPtr(fd)) |s| s.waiting_head = false;
+pub fn disarmIdle(token: *Token) void {
+    token.waiting_head.store(false, .release);
 }
 
 /// 给一个连接设置整体截止时间（秒）；用于登录这种小 body 的请求。
-pub fn connSetDeadline(io: Io, fd: posix.fd_t, seconds: i96) void {
-    conn_mutex.lockUncancelable(io);
-    defer conn_mutex.unlock(io);
-    if (conn_slots.getPtr(fd)) |s| {
-        s.deadline_ns = if (seconds == 0) 0 else monotonicNs(io) + seconds * std.time.ns_per_s;
+pub fn connSetDeadline(io: Io, token: *Token, seconds: i96) void {
+    if (seconds == 0) {
+        token.deadline_ns.store(0, .release);
+        return;
     }
+    const delta: u64 = std.math.cast(u64, seconds) orelse std.math.maxInt(u64);
+    const now = monotonicU64(io);
+    const add = delta *| @as(u64, std.time.ns_per_s);
+    token.deadline_ns.store(now +| add, .release);
 }
 
-pub fn connClearDeadline(io: Io, fd: posix.fd_t) void {
-    connSetDeadline(io, fd, 0);
+pub fn connClearDeadline(token: *Token) void {
+    token.deadline_ns.store(0, .release);
 }
 
-pub fn connRemove(io: Io, fd: posix.fd_t) void {
+pub fn unregister(io: Io, token: *Token) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    _ = conn_slots.remove(fd);
+    _ = conn_slots.remove(token.fd);
 }
 
 pub fn sweepIdleConnections(io: Io) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    const ts = monotonicNs(io);
+    const ts = monotonicU64(io);
+    const idle_limit: u64 = @intCast(idle_seconds * std.time.ns_per_s);
     var it = conn_slots.iterator();
     while (it.next()) |entry| {
         const fd = entry.key_ptr.*;
-        const s = entry.value_ptr;
-        if (s.waiting_head and ts - s.last_ns > idle_seconds * std.time.ns_per_s) {
-            _ = linux.shutdown(fd, 2); // 唤醒阻塞在 receiveHead 的线程
-        } else if (s.deadline_ns != 0 and ts > s.deadline_ns) {
-            _ = linux.shutdown(fd, 2); // 请求整体超时（慢 body）
+        const token = entry.value_ptr.*;
+        const last = token.last_ns.load(.acquire);
+        const idle = token.waiting_head.load(.acquire) and ts > last and ts - last > idle_limit;
+        const deadline = token.deadline_ns.load(.acquire);
+        if (idle or (deadline != 0 and ts > deadline)) {
+            _ = linux.shutdown(fd, 2); // 唤醒阻塞在 receiveHead 或慢速读写的线程
         }
     }
 }

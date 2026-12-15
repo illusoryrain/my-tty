@@ -116,9 +116,10 @@ pub fn handleStatus(request: *http.Server.Request) !void {
     return respond.respond(request, "{\"authenticated\":true}", .ok);
 }
 
-pub fn authorized(auth_state: *auth.Auth, request: *const http.Server.Request) bool {
-    const cookie = auth.cookieFromRequest(request) orelse return false;
-    return auth_state.validate(cookie);
+/// 校验请求 Cookie，并返回绑定的登录会话 id。
+pub fn authorized(auth_state: *auth.Auth, request: *const http.Server.Request) ?[16]u8 {
+    const cookie = auth.cookieFromRequest(request) orelse return null;
+    return auth_state.validateId(cookie);
 }
 
 /// WebSocket：会话 Cookie 或一次性票据都行（浏览器/自动化客户端各取所需）。

@@ -216,6 +216,7 @@ fn authenticate(
 
     var password = password_hint;
     var progress: AuthProgress = .{};
+    var partial_rounds: u8 = 0;
 
     while (true) {
         const methods = c.authMethods();
@@ -258,7 +259,11 @@ fn authenticate(
         // password，在 AuthenticationMethods=publickey,password 的服务器上这
         // 一步必然被拒；公钥完成后剩下的 password 必须允许再试一次，否则正确
         // 密码也永远走不到。新一轮因子开始，清空上一轮的“已试过”标记。
-        if (outcome == .partial) progress.reset();
+        if (outcome == .partial) {
+            partial_rounds += 1;
+            if (partial_rounds > 8) return false;
+            progress.reset();
+        }
     }
 }
 
@@ -321,6 +326,8 @@ fn verifyHostKey(
     if (c.host_ca.len > 0) {
         // @revoked 的钥匙任何情况下都不接受，连 StrictHostKeyChecking=no 也不行。
         if (verdict == .revoked) return error.HostKeyRejected;
+        if ((known_hosts.check(io, alloc, files.items, name, port, c.host_ca) catch .unknown) == .revoked)
+            return error.HostKeyRejected;
         if (verdict == .match) return;
         const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, port, c.host_ca) catch false;
         if (trusted) return;
@@ -480,16 +487,8 @@ fn authenticateIdentities(
     // 配置文件里的 IdentityFile；没配置时用 OpenSSH 的默认身份。
     var paths: std.ArrayList([]const u8) = .empty;
     defer paths.deinit(arena);
-    for (cfg.identity_files.items) |p| try paths.append(arena, p);
-    if (paths.items.len == 0) {
-        // IdentitiesOnly=yes 且没有 IdentityFile：没有可用的显式身份。
-        if (cfg.identities_only) return .rejected;
-        const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
-        defer alloc.free(home);
-        for ([_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" }) |name| {
-            try paths.append(arena, try std.fmt.allocPrint(arena, "{s}/.ssh/{s}", .{ home, name }));
-        }
-    }
+    try collectIdentityPaths(arena, io, alloc, environ, cfg, &paths);
+    if (cfg.identities_only and paths.items.len == 0) return .rejected;
 
     for (paths.items) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
@@ -645,6 +644,25 @@ pub const AuthFailure = struct {
     }
 };
 
+const default_identity_names = [_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" };
+
+fn collectIdentityPaths(
+    arena: std.mem.Allocator,
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    paths: *std.ArrayList([]const u8),
+) !void {
+    for (cfg.identity_files.items) |p| try paths.append(arena, p);
+    if (paths.items.len > 0 or cfg.identities_only) return;
+    const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+    defer alloc.free(home);
+    for (default_identity_names) |name| {
+        try paths.append(arena, try std.fmt.allocPrint(arena, "{s}/.ssh/{s}", .{ home, name }));
+    }
+}
+
 /// 配置里的身份文件是否有加密私钥；用于 HTTP 测试提示用户去连接流程输口令。
 fn hasEncryptedIdentity(
     io: Io,
@@ -658,15 +676,7 @@ fn hasEncryptedIdentity(
 
     var paths: std.ArrayList([]const u8) = .empty;
     defer paths.deinit(arena);
-    for (cfg.identity_files.items) |p| paths.append(arena, p) catch return false;
-    if (paths.items.len == 0) {
-        if (cfg.identities_only) return false;
-        const home = pty.resolveHome(io, alloc, environ) catch return false;
-        defer alloc.free(home);
-        for ([_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" }) |name| {
-            paths.append(arena, std.fmt.allocPrint(arena, "{s}/.ssh/{s}", .{ home, name }) catch return false) catch return false;
-        }
-    }
+    collectIdentityPaths(arena, io, alloc, environ, cfg, &paths) catch return false;
     for (paths.items) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
         _ = keys.parsePrivate(arena, data, null) catch |err| switch (err) {
@@ -719,6 +729,9 @@ pub fn probe(
 
     const name = cfg.host_key_alias orelse cfg.host_name;
     if (c.host_ca.len > 0) {
+        if ((known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_key) catch .unknown) == .revoked or
+            (known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_ca) catch .unknown) == .revoked)
+            return .revoked_host_key;
         const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, cfg.port, c.host_ca) catch false;
         if (!trusted and cfg.strict != .no) return .unknown_host_key;
     } else {

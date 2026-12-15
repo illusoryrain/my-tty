@@ -113,13 +113,15 @@ pub const Transport = struct {
     }
 
     fn fill(self: *Transport) !void {
-        var buf: [16 * 1024]u8 = undefined;
-        const n = posix.read(self.fd, &buf) catch |err| switch (err) {
+        const read_chunk = 64 * 1024;
+        try self.in.ensureUnusedCapacity(self.gpa, read_chunk);
+        const dest = self.in.unusedCapacitySlice();
+        const n = posix.read(self.fd, dest[0..read_chunk]) catch |err| switch (err) {
             error.WouldBlock => return,
             else => return error.ConnectFailed,
         };
         if (n == 0) return error.ConnectionClosed;
-        try self.in.appendSlice(self.gpa, buf[0..n]);
+        self.in.items.len += n;
     }
 
     /// 保证未消费区至少有 need 字节。
@@ -198,7 +200,7 @@ pub const Transport = struct {
         }
 
         const pad_len = body[0];
-        if (pad_len < 4 or pad_len + 1 > body.len) return error.BadPadding;
+        if (pad_len < 4 or @as(usize, pad_len) >= body.len) return error.BadPadding;
         return .{ .payload = body[1 .. body.len - pad_len], .consumed = total };
     }
 

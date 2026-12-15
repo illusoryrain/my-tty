@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const session_mod = @import("../session_manager.zig");
 const ssh_session = @import("../ssh/session.zig");
+const ssh_conn = @import("../ssh/conn.zig");
 const sftp = @import("../ssh/sftp.zig");
 const content_hash = @import("../content_hash.zig");
 const fs_paths = @import("../fs/paths.zig");
@@ -34,32 +35,28 @@ fn absolutize(arena: Allocator, rel: []const u8) ![]u8 {
 }
 
 pub const Ctx = struct {
-    manager: *session_mod.Manager,
     session: *session_mod.Session,
-    conn: *@import("../ssh/conn.zig").Conn,
+    conn: *ssh_conn.Conn,
 };
 
 fn openCtx(
     arena: Allocator,
     manager: *session_mod.Manager,
+    auth_session: [16]u8,
     request: *http.Server.Request,
 ) !?Ctx {
     const id = try parseConn(arena, request) orelse return null;
-    const s = manager.acquireSession(id) orelse return null;
-    const remote = s.remote orelse {
-        manager.releaseSession(s);
-        return null;
-    };
+    const s = manager.acquireSession(id, auth_session) orelse return null;
     return .{
-        .manager = manager,
         .session = s,
-        .conn = @ptrCast(@alignCast(remote.ctx)),
+        .conn = @ptrCast(@alignCast(s.remote.?.ctx)),
     };
 }
 
 pub fn handle(
     gpa: Allocator,
     manager: *session_mod.Manager,
+    auth_session: [16]u8,
     request: *http.Server.Request,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -71,52 +68,55 @@ pub fn handle(
 
     if (std.mem.eql(u8, path, "/api/ssh/fs/list")) {
         if (request.head.method != .GET) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return list(arena, manager, request) catch |err| failMapped(request, arena, err);
+        return list(arena, manager, auth_session, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/read")) {
         if (request.head.method != .GET) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return read(arena, manager, request) catch |err| failMapped(request, arena, err);
+        return read(arena, manager, auth_session, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/write")) {
         if (request.head.method != .PUT) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return write(gpa, arena, manager, request) catch |err| failMapped(request, arena, err);
+        return write(gpa, arena, manager, auth_session, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/mkdir")) {
         if (request.head.method != .POST) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return simpleOp(arena, manager, request, .mkdir) catch |err| failMapped(request, arena, err);
+        return simpleOp(arena, manager, auth_session, request, .mkdir) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/chmod")) {
         if (request.head.method != .POST) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return chmod(arena, manager, request) catch |err| failMapped(request, arena, err);
+        return chmod(arena, manager, auth_session, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/rename")) {
         if (request.head.method != .POST) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return rename(arena, manager, request) catch |err| failMapped(request, arena, err);
+        return rename(arena, manager, auth_session, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/delete")) {
         if (request.head.method != .DELETE) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return simpleOp(arena, manager, request, .delete) catch |err| failMapped(request, arena, err);
+        return simpleOp(arena, manager, auth_session, request, .delete) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/upload")) {
         if (request.head.method != .PUT) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return upload(gpa, arena, manager, request) catch |err| failMapped(request, arena, err);
+        return upload(arena, manager, auth_session, request) catch |err| failMapped(request, arena, err);
     }
     if (std.mem.eql(u8, path, "/api/ssh/fs/download")) {
         if (request.head.method != .GET) return respond.fail(request, arena, .method_not_allowed, "method_not_allowed");
-        return download(arena, manager, request) catch |err| failMapped(request, arena, err);
+        return download(arena, manager, auth_session, request) catch |err| switch (err) {
+            // 响应流已经开始后再出错不能补发一个 JSON 错误响应；直接让连接
+            // 断开，客户端会看到截断的下载。
+            error.StreamFailed => return err,
+            else => failMapped(request, arena, err),
+        };
     }
     return respond.fail(request, arena, .not_found, "not_found");
 }
 
-const kindOf = struct {
-    fn get(perms: u32) []const u8 {
-        return switch (perms & 0o170000) {
-            0o040000 => "directory",
-            0o120000 => "sym_link",
-            else => "file",
-        };
-    }
-};
+fn kindOf(perms: u32) []const u8 {
+    return switch (perms & 0o170000) {
+        0o040000 => "directory",
+        0o120000 => "sym_link",
+        else => "file",
+    };
+}
 
 const Entry = struct {
     name: []const u8,
@@ -124,15 +124,21 @@ const Entry = struct {
     size: u64,
 };
 
-fn list(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.Request) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+fn list(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8, request: *http.Server.Request) !void {
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
     const rel = try pathOf(arena, request);
     const abs = try absolutize(arena, rel);
 
-    var cmd = ssh_session.ListCmd{ .cmd = .{ .run = ssh_session.ListCmd.run }, .path = abs, .arena = arena };
+    // 多要 3 条：给 "."、".." 和截断判定留余量，避免远端超大目录无限收集。
+    var cmd = ssh_session.ListCmd{
+        .cmd = .{ .run = ssh_session.ListCmd.run },
+        .path = abs,
+        .arena = arena,
+        .max_entries = limits.max_list_entries + 3,
+    };
     try ctx.conn.submit(&cmd.cmd);
 
     var entries: std.ArrayList(Entry) = .empty;
@@ -147,14 +153,14 @@ fn list(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.R
             truncated = true;
             break;
         }
-        var kind = kindOf.get(item.attrs.perms);
+        var kind = kindOf(item.attrs.perms);
         var size = item.attrs.size;
         // 符号链接按指向的类型展示：指向文件的可以编辑，指向目录的可以展开。
         if (std.mem.eql(u8, kind, "sym_link")) {
             if (joinAbs(arena, abs, item.filename) catch null) |target| {
                 var st = ssh_session.StatCmd{ .cmd = .{ .run = ssh_session.StatCmd.run }, .path = target };
                 if (ctx.conn.submit(&st.cmd)) |_| {
-                    kind = kindOf.get(st.attrs.perms);
+                    kind = kindOf(st.attrs.perms);
                     size = st.attrs.size;
                 } else |_| {}
             }
@@ -167,6 +173,7 @@ fn list(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.R
     }
     std.mem.sort(Entry, entries.items, {}, entryLessThan);
 
+    if (entries.items.len > 1024) return respond.respondEntryListStream(request, rel, entries.items, truncated);
     const Payload = struct { path: []const u8, entries: []const Entry, truncated: bool };
     return respond.respondJson(request, arena, .ok, Payload{
         .path = rel,
@@ -187,8 +194,8 @@ fn entryLessThan(_: void, a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-fn read(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.Request) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+fn read(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8, request: *http.Server.Request) !void {
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
@@ -198,12 +205,14 @@ fn read(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.R
 
     var stat = ssh_session.StatCmd{ .cmd = .{ .run = ssh_session.StatCmd.run }, .path = abs };
     try ctx.conn.submit(&stat.cmd);
-    if (!std.mem.eql(u8, kindOf.get(stat.attrs.perms), "file"))
+    if (!std.mem.eql(u8, kindOf(stat.attrs.perms), "file"))
         return respond.fail(request, arena, .bad_request, "not_a_file");
     if (stat.attrs.size > limits.max_read)
         return respond.fail(request, arena, .payload_too_large, "file_too_large");
 
-    var cmd = ssh_session.ReadCmd{ .cmd = .{ .run = ssh_session.ReadCmd.run }, .path = abs, .max = limits.max_read, .arena = arena };
+    // 改用 stat 得到的真实文件大小作为读上限：小文件走同步路径，
+    // 不会因为传 max_read（1 MiB）而分配整块窗口缓冲、发 16 个流水线 READ。
+    var cmd = ssh_session.ReadCmd{ .cmd = .{ .run = ssh_session.ReadCmd.run }, .path = abs, .max = @intCast(stat.attrs.size), .arena = arena };
     try ctx.conn.submit(&cmd.cmd);
     const bytes = cmd.data;
 
@@ -248,9 +257,10 @@ fn write(
     gpa: Allocator,
     arena: Allocator,
     manager: *session_mod.Manager,
+    auth_session: [16]u8,
     request: *http.Server.Request,
 ) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
@@ -296,25 +306,33 @@ fn write(
     });
 }
 
-fn writeViaTemp(arena: Allocator, conn: *@import("../ssh/conn.zig").Conn, abs: []const u8, body: []const u8, exclusive: bool) !void {
+fn tempPath(arena: Allocator, conn: *ssh_conn.Conn, abs: []const u8) ![]u8 {
+    var rand: [8]u8 = undefined;
+    conn.io.random(&rand);
+    const hex = std.fmt.bytesToHex(rand, .lower);
+    const dir = std.fs.path.dirname(abs) orelse "/";
+    return std.fmt.allocPrint(arena, "{s}/.my-tty-tmp-{s}", .{ dir, hex[0..] });
+}
+
+fn deleteQuietly(conn: *ssh_conn.Conn, path: []const u8) void {
+    var rm = ssh_session.DeleteCmd{ .cmd = .{ .run = ssh_session.DeleteCmd.run }, .path = path, .is_dir = false };
+    conn.submit(&rm.cmd) catch {};
+}
+
+fn writeViaTemp(arena: Allocator, conn: *ssh_conn.Conn, abs: []const u8, body: []const u8, exclusive: bool) !void {
     if (exclusive) {
         // 新建文件：直接 O_EXCL 写，避免覆盖。
         var cmd = ssh_session.WriteExclusiveCmd{ .cmd = .{ .run = ssh_session.WriteExclusiveCmd.run }, .path = abs, .data = body };
         return conn.submit(&cmd.cmd);
     }
-    var rand: [8]u8 = undefined;
-    conn.io.random(&rand);
-    const hex = std.fmt.bytesToHex(rand, .lower);
-    const dir = std.fs.path.dirname(abs) orelse "/";
-    const tmp = try std.fmt.allocPrint(arena, "{s}/.my-tty-tmp-{s}", .{ dir, hex[0..] });
+    const tmp = try tempPath(arena, conn, abs);
+    var cleanup = true;
+    defer if (cleanup) deleteQuietly(conn, tmp);
     var w = ssh_session.WriteCmd{ .cmd = .{ .run = ssh_session.WriteCmd.run }, .path = tmp, .data = body };
     try conn.submit(&w.cmd);
     var r = ssh_session.RenameCmd{ .cmd = .{ .run = ssh_session.RenameCmd.run }, .from = tmp, .to = abs };
-    conn.submit(&r.cmd) catch |err| {
-        var rm = ssh_session.DeleteCmd{ .cmd = .{ .run = ssh_session.DeleteCmd.run }, .path = tmp, .is_dir = false };
-        conn.submit(&rm.cmd) catch {};
-        return err;
-    };
+    try conn.submit(&r.cmd);
+    cleanup = false;
 }
 
 const SimpleKind = enum { mkdir, delete };
@@ -322,10 +340,11 @@ const SimpleKind = enum { mkdir, delete };
 fn simpleOp(
     arena: Allocator,
     manager: *session_mod.Manager,
+    auth_session: [16]u8,
     request: *http.Server.Request,
     kind: SimpleKind,
 ) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
@@ -341,7 +360,7 @@ fn simpleOp(
         .delete => {
             var stat = ssh_session.LstatCmd{ .cmd = .{ .run = ssh_session.LstatCmd.run }, .path = abs };
             try ctx.conn.submit(&stat.cmd);
-            const is_dir = std.mem.eql(u8, kindOf.get(stat.attrs.perms), "directory");
+            const is_dir = std.mem.eql(u8, kindOf(stat.attrs.perms), "directory");
             var cmd = ssh_session.DeleteCmd{ .cmd = .{ .run = ssh_session.DeleteCmd.run }, .path = abs, .is_dir = is_dir };
             try ctx.conn.submit(&cmd.cmd);
         },
@@ -349,8 +368,8 @@ fn simpleOp(
     return respond.respondJson(request, arena, .ok, .{ .ok = true, .path = rel });
 }
 
-fn chmod(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.Request) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+fn chmod(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8, request: *http.Server.Request) !void {
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
@@ -366,8 +385,8 @@ fn chmod(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.
     return respond.respondJson(request, arena, .ok, .{ .ok = true, .path = rel });
 }
 
-fn rename(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.Request) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+fn rename(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8, request: *http.Server.Request) !void {
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
@@ -383,13 +402,15 @@ fn rename(arena: Allocator, manager: *session_mod.Manager, request: *http.Server
     return respond.respondJson(request, arena, .ok, .{ .ok = true, .path = to_rel });
 }
 
+const stream_chunk_bytes = 512 * 1024;
+
 fn upload(
-    gpa: Allocator,
     arena: Allocator,
     manager: *session_mod.Manager,
+    auth_session: [16]u8,
     request: *http.Server.Request,
 ) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
@@ -397,15 +418,88 @@ fn upload(
     if (rel.len == 0) return respond.fail(request, arena, .bad_request, "invalid_path");
     const abs = try absolutize(arena, rel);
 
-    const body = (try readBody(gpa, arena, request, limits.max_upload)) orelse return;
-    defer gpa.free(body);
+    if (request.head.content_length) |len| {
+        if (len > limits.max_upload)
+            return respond.failClose(request, arena, .payload_too_large, "upload_too_large");
+    }
+    var head_buf: [16 * 1024]u8 = undefined;
+    const body_reader = request.readerExpectContinue(&head_buf) catch
+        return respond.fail(request, arena, .bad_request, "bad_body");
 
-    try writeViaTemp(arena, ctx.conn, abs, body, false);
-    return respond.respondJson(request, arena, .ok, .{ .ok = true, .path = rel, .size = body.len });
+    var total: u64 = 0;
+    streamWriteViaTemp(arena, ctx.conn, abs, body_reader, request, &total) catch |err| switch (err) {
+        error.BadBody => return respond.failClose(request, arena, .bad_request, "bad_body"),
+        error.BodyTooLarge => return respond.failClose(request, arena, .payload_too_large, "upload_too_large"),
+        else => return err,
+    };
+    return respond.respondJson(request, arena, .ok, .{ .ok = true, .path = rel, .size = total });
 }
 
-fn download(arena: Allocator, manager: *session_mod.Manager, request: *http.Server.Request) !void {
-    const ctx = try openCtx(arena, manager, request) orelse
+/// 把 HTTP 请求体按块写进远程临时文件再原子改名：内存只保留一个块，
+/// 不再把最多 64 MiB 的上传整体缓冲在服务端。
+fn streamWriteViaTemp(
+    arena: Allocator,
+    conn: *ssh_conn.Conn,
+    abs: []const u8,
+    body_reader: *std.Io.Reader,
+    request: *http.Server.Request,
+    total_out: *u64,
+) !void {
+    const tmp = try tempPath(arena, conn, abs);
+    var cleanup = true;
+    defer if (cleanup) deleteQuietly(conn, tmp);
+
+    var open = ssh_session.OpenWriteCmd{
+        .cmd = .{ .run = ssh_session.OpenWriteCmd.run },
+        .path = tmp,
+        .pflags = sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.TRUNC,
+        .arena = arena,
+    };
+    try conn.submit(&open.cmd);
+
+    var handle_open = true;
+    defer if (handle_open) {
+        var close = ssh_session.CloseHandleCmd{ .cmd = .{ .run = ssh_session.CloseHandleCmd.run }, .handle = open.handle };
+        conn.submit(&close.cmd) catch {};
+    };
+
+    var chunk: [stream_chunk_bytes]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        var filled: usize = 0;
+        while (filled < chunk.len) {
+            const n = body_reader.readSliceShort(chunk[filled..]) catch return error.BadBody;
+            if (n == 0) break;
+            filled += n;
+            if (total + filled > limits.max_upload) return error.BodyTooLarge;
+        }
+        if (filled == 0) break;
+        var w = ssh_session.WriteAtCmd{
+            .cmd = .{ .run = ssh_session.WriteAtCmd.run },
+            .handle = open.handle,
+            .offset = total,
+            .data = chunk[0..filled],
+        };
+        try conn.submit(&w.cmd);
+        total += filled;
+        if (filled < chunk.len) break;
+    }
+
+    // 先关闭句柄再检查请求体完整性并改名，close 失败说明服务端可能没落盘。
+    var close = ssh_session.CloseHandleCmd{ .cmd = .{ .run = ssh_session.CloseHandleCmd.run }, .handle = open.handle };
+    try conn.submit(&close.cmd);
+    handle_open = false;
+
+    if (!http_request.bodyComplete(request)) return error.BadBody;
+
+    var r = ssh_session.RenameCmd{ .cmd = .{ .run = ssh_session.RenameCmd.run }, .from = tmp, .to = abs };
+    try conn.submit(&r.cmd);
+    cleanup = false;
+    total_out.* = total;
+}
+
+fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8, request: *http.Server.Request) !void {
+    const ctx = try openCtx(arena, manager, auth_session, request) orelse
         return respond.fail(request, arena, .not_found, "no_remote_session");
     defer manager.releaseSession(ctx.session);
 
@@ -415,13 +509,22 @@ fn download(arena: Allocator, manager: *session_mod.Manager, request: *http.Serv
 
     var stat = ssh_session.StatCmd{ .cmd = .{ .run = ssh_session.StatCmd.run }, .path = abs };
     try ctx.conn.submit(&stat.cmd);
-    if (!std.mem.eql(u8, kindOf.get(stat.attrs.perms), "file"))
+    if (!std.mem.eql(u8, kindOf(stat.attrs.perms), "file"))
         return respond.fail(request, arena, .bad_request, "not_a_file");
     if (stat.attrs.size > limits.max_upload)
         return respond.fail(request, arena, .payload_too_large, "file_too_large");
 
-    var cmd = ssh_session.ReadCmd{ .cmd = .{ .run = ssh_session.ReadCmd.run }, .path = abs, .max = @intCast(stat.attrs.size), .arena = arena };
-    try ctx.conn.submit(&cmd.cmd);
+    var open = ssh_session.OpenReadCmd{
+        .cmd = .{ .run = ssh_session.OpenReadCmd.run },
+        .path = abs,
+        .arena = arena,
+    };
+    try ctx.conn.submit(&open.cmd);
+    var handle_open = true;
+    defer if (handle_open) {
+        var close = ssh_session.CloseHandleCmd{ .cmd = .{ .run = ssh_session.CloseHandleCmd.run }, .handle = open.handle };
+        ctx.conn.submit(&close.cmd) catch {};
+    };
 
     var disposition_buf: [fs_paths.max_disposition_bytes]u8 = undefined;
     const disposition = fs_paths.contentDisposition(&disposition_buf, fs_paths.basename(rel));
@@ -431,10 +534,37 @@ fn download(arena: Allocator, manager: *session_mod.Manager, request: *http.Serv
         .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "x-content-type-options", .value = "nosniff" },
     };
-    return request.respond(cmd.data, .{
-        .extra_headers = &headers,
-        .keep_alive = respond.keepAliveForRequest(request),
+
+    var stream_buf: [64 * 1024]u8 = undefined;
+    var body = try request.respondStreaming(&stream_buf, .{
+        .respond_options = .{
+            .extra_headers = &headers,
+            .keep_alive = respond.keepAliveForRequest(request),
+        },
     });
+
+    // 流式读取：每块只占 256 KiB，不再把最多 64 MiB 的文件读进 arena。
+    var chunk: [stream_chunk_bytes]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < stat.attrs.size) {
+        const want: usize = @intCast(@min(stat.attrs.size - offset, chunk.len));
+        var rc = ssh_session.ReadAtCmd{
+            .cmd = .{ .run = ssh_session.ReadAtCmd.run },
+            .handle = open.handle,
+            .offset = offset,
+            .out = chunk[0..want],
+        };
+        ctx.conn.submit(&rc.cmd) catch return error.StreamFailed;
+        const data = rc.data;
+        if (data.len == 0) break;
+        body.writer.writeAll(data) catch return error.StreamFailed;
+        offset += data.len;
+    }
+
+    var close = ssh_session.CloseHandleCmd{ .cmd = .{ .run = ssh_session.CloseHandleCmd.run }, .handle = open.handle };
+    ctx.conn.submit(&close.cmd) catch return error.StreamFailed;
+    handle_open = false;
+    body.end() catch return error.StreamFailed;
 }
 
 fn failMapped(request: *http.Server.Request, arena: Allocator, err: anyerror) !void {

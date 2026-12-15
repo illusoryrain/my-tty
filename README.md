@@ -46,8 +46,9 @@ release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，避�
 前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip；WOFF2 字体已经压缩，按原样内嵌，并生成
 本进程唯一的 ETag。入口脚本、样式和字体的引用会带上内容哈希（`/app.js?v=…`），
 这类 URL 以 `immutable` 强缓存一年，打开页面不再逐个发 304 校验；内容一变 URL 就变。
-前端 JS 是原生 ES module，模块之间按裸路径引用，仍然用 `no-cache` + ETag 校验。
-页面本身和不带版本号的 URL 也走 `no-cache` + ETag，命中回 304，重启后自动失效。
+前端 JS 是原生 ES module，整组模块共享统一版本号，模块间的相对 import 也会改写成
+`./xxx.js?v=…`，刷新页面无需逐个校验。页面本身和不带版本号的 URL 仍走 `no-cache` +
+ETag，命中回 304，重启后自动失效。
 大于 1 KiB 的 JSON API 响应同样按需 gzip（大目录列表、文本读取收益最大），
 客户端不支持时自动回退明文。
 

@@ -6,6 +6,7 @@ const crypto = std.crypto;
 const Sha1 = crypto.hash.Sha1;
 const HmacSha1 = crypto.auth.hmac.HmacSha1;
 const base64 = std.base64;
+const glob = @import("glob.zig");
 
 pub const Verdict = enum { match, changed, revoked, unknown };
 
@@ -19,28 +20,16 @@ fn decode64(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     return out;
 }
 
-fn hostMatches(pattern: []const u8, host: []const u8) bool {
-    // 只支持 OpenSSH 的通配符：* 匹配任意串，? 匹配单个字符。
-    var pi: usize = 0;
-    var hi: usize = 0;
-    var star: ?usize = null;
-    var mark: usize = 0;
-    while (hi < host.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == host[hi])) {
-            pi += 1;
-            hi += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star = pi;
-            mark = hi;
-            pi += 1;
-        } else if (star) |s| {
-            pi = s + 1;
-            mark += 1;
-            hi = mark;
-        } else return false;
+/// known_hosts 的主机字段（明文逗号分隔或 |1| 哈希形式）是否命中 names。
+fn hostFieldMatches(alloc: std.mem.Allocator, field: []const u8, names: []const []const u8) bool {
+    if (std.mem.startsWith(u8, field, "|1|")) return matchesHashed(alloc, field, names);
+    var hs = std.mem.splitScalar(u8, field, ',');
+    while (hs.next()) |pattern| {
+        for (names) |name| {
+            if (glob.match(pattern, name)) return true;
+        }
     }
-    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
-    return pi == pattern.len;
+    return false;
 }
 
 /// 本地 known_hosts 里的主机名：非 22 端口写作 [host]:port。
@@ -79,7 +68,8 @@ fn checkFile(io: Io, alloc: std.mem.Allocator, path: []const u8, names: []const 
     };
     defer alloc.free(data);
 
-    var result: ?Verdict = null;
+    var matched = false;
+    var changed = false;
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |raw| {
         var line = std.mem.trim(u8, raw, " \t\r");
@@ -97,26 +87,20 @@ fn checkFile(io: Io, alloc: std.mem.Allocator, path: []const u8, names: []const 
         _ = fields.next() orelse continue; // key type
         const key_b64 = fields.next() orelse continue;
 
-        var host_hit = false;
-        if (std.mem.startsWith(u8, host_field, "|1|")) {
-            host_hit = matchesHashed(alloc, host_field, names);
-        } else {
-            var hs = std.mem.splitScalar(u8, host_field, ',');
-            while (hs.next()) |pattern| {
-                for (names) |name| {
-                    if (hostMatches(pattern, name)) host_hit = true;
-                }
-            }
-        }
-        if (!host_hit) continue;
+        if (!hostFieldMatches(alloc, host_field, names)) continue;
 
         const key = decode64(alloc, key_b64) catch continue;
         defer alloc.free(key);
-        if (std.mem.eql(u8, key, blob)) return if (revoked) .revoked else .match;
+        if (std.mem.eql(u8, key, blob)) {
+            if (revoked) return .revoked;
+            matched = true;
+            continue;
+        }
         // @revoked 只吊销列出的那把钥匙，不匹配的条目不影响其它候选。
-        if (!revoked) result = .changed;
+        if (!revoked) changed = true;
     }
-    return result;
+    if (matched) return .match;
+    return if (changed) .changed else null;
 }
 
 pub fn check(
@@ -131,16 +115,18 @@ pub fn check(
     defer alloc.free(name);
     const names = [_][]const u8{ name, host };
 
+    var matched = false;
     var changed = false;
     for (files) |path| {
         const v = try checkFile(io, alloc, path, &names, blob);
         if (v) |verdict| switch (verdict) {
-            .match => return .match,
+            .match => matched = true,
             .changed => changed = true,
             .revoked => return .revoked,
             .unknown => {}, // checkFile 只返回 match/changed/revoked
         };
     }
+    if (matched) return .match;
     return if (changed) .changed else .unknown;
 }
 
@@ -173,18 +159,7 @@ pub fn checkAuthority(
             _ = fields.next() orelse continue; // key type
             const key_b64 = fields.next() orelse continue;
 
-            var host_hit = false;
-            if (std.mem.startsWith(u8, host_field, "|1|")) {
-                host_hit = matchesHashed(alloc, host_field, &names);
-            } else {
-                var hs = std.mem.splitScalar(u8, host_field, ',');
-                while (hs.next()) |pattern| {
-                    for (names) |n| {
-                        if (hostMatches(pattern, n)) host_hit = true;
-                    }
-                }
-            }
-            if (!host_hit) continue;
+            if (!hostFieldMatches(alloc, host_field, &names)) continue;
             const key = decode64(alloc, key_b64) catch continue;
             defer alloc.free(key);
             if (std.mem.eql(u8, key, ca_blob)) return true;
@@ -206,7 +181,10 @@ fn formatLine(alloc: std.mem.Allocator, host: []const u8, port: u16, blob: []con
     defer alloc.free(name);
 
     var key_type: []const u8 = "unknown";
-    if (blob.len >= 4) key_type = blob[4..][0..std.mem.readInt(u32, blob[0..4], .big)];
+    if (blob.len >= 4) {
+        const n = std.mem.readInt(u32, blob[0..4], .big);
+        if (n <= blob.len - 4) key_type = blob[4..][0..n];
+    }
 
     const enc = base64.standard_no_pad.Encoder;
     const size = enc.calcSize(blob.len);
@@ -270,18 +248,7 @@ fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const
             }
             if (!marker) {
                 var fields = std.mem.tokenizeAny(u8, line, " \t");
-                if (fields.next()) |hf| {
-                    if (std.mem.startsWith(u8, hf, "|1|")) {
-                        drop = matchesHashed(alloc, hf, &names);
-                    } else {
-                        var hs = std.mem.splitScalar(u8, hf, ',');
-                        while (hs.next()) |pattern| {
-                            for (names) |n| {
-                                if (hostMatches(pattern, n)) drop = true;
-                            }
-                        }
-                    }
-                }
+                if (fields.next()) |hf| drop = hostFieldMatches(alloc, hf, &names);
             }
         }
         if (drop) continue;
@@ -302,12 +269,6 @@ fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const
 
 pub fn replace(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const u8, port: u16, blob: []const u8) !void {
     return replaceLine(io, alloc, path, host, port, blob);
-}
-
-test "wildcard host matching" {
-    try std.testing.expect(hostMatches("*.example.com", "a.example.com"));
-    try std.testing.expect(!hostMatches("*.example.com", "example.com"));
-    try std.testing.expect(hostMatches("host?", "host1"));
 }
 
 test "hashed known_hosts entry matches" {

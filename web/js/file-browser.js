@@ -589,6 +589,22 @@ export function renderWindow(force) {
   if (end < total) fragment.append(spacerNode((total - end) * rowHeight));
   fileList.replaceChildren(fragment);
   fileList.scrollTop = scrollTop;
+  pruneRowCache();
+}
+
+// 复用节点是为了减少滚动时的 DOM 分配，但滚动浏览一个万项目录不能把所有
+// 见过的行节点都留在 Map 里。超过上限后裁掉一半，旧节点交给 GC。
+const MAX_CACHED_ROWS = 512;
+const ROW_CACHE_KEEP = 256;
+function pruneRowCache() {
+  if (rowCache.size <= MAX_CACHED_ROWS) return;
+  const excess = rowCache.size - ROW_CACHE_KEEP;
+  let removed = 0;
+  for (const key of rowCache.keys()) {
+    rowCache.delete(key);
+    removed += 1;
+    if (removed >= excess) break;
+  }
 }
 
 function spacerNode(height) {

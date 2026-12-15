@@ -210,31 +210,32 @@ pub const Chacha = struct {
         const plain_len: u32 = @intCast(1 + payload.len + pad_len);
         const n = nonce(self.send_seq);
         const start = out.items.len;
+        const body_len: usize = 1 + payload.len + pad_len;
+        const total = 4 + body_len + tag_len;
 
-        // 预留长度字段，然后写明文包：padding_length | payload | padding。
-        try out.resize(alloc, start + 4);
-        try out.append(alloc, pad_len);
-        try out.appendSlice(alloc, payload);
-        // 填充内容对端不解释。用序列号派生，避免为了几个字节再拉随机源。
+        // 一次扩容到最终大小，直接在目标切片上写明文、加密并追加标签。
+        try out.resize(alloc, start + total);
+        const buf = out.items[start..];
+        buf[4] = pad_len;
+        @memcpy(buf[5..][0..payload.len], payload);
         var filler: [4]u8 = undefined;
         std.mem.writeInt(u32, &filler, self.send_seq, .big);
-        var i: usize = 0;
-        while (i < pad_len) : (i += 1) try out.append(alloc, filler[i % filler.len]);
+        for (buf[5 + payload.len ..][0..pad_len], 0..) |*b, i| b.* = filler[i % filler.len];
 
-        const body = out.items[start + 4 ..];
+        const body = buf[4..][0..body_len];
         ChaCha20.xor(body, body, 1, self.send_main, n);
 
         var len_buf: [4]u8 = undefined;
         std.mem.writeInt(u32, &len_buf, plain_len, .big);
         const mask = lengthMask(self.send_header, self.send_seq);
         for (&len_buf, mask) |*b, m| b.* ^= m;
-        @memcpy(out.items[start..][0..4], &len_buf);
+        @memcpy(buf[0..4], &len_buf);
 
         // 标签覆盖“加密后的长度 + 密文”。
         const tag = polyKey(self.send_main, self.send_seq);
         var mac: [tag_len]u8 = undefined;
-        Poly1305.create(&mac, out.items[start..][0 .. 4 + body.len], &tag);
-        try out.appendSlice(alloc, &mac);
+        Poly1305.create(&mac, buf[0..][0 .. 4 + body_len], &tag);
+        @memcpy(buf[4 + body_len ..][0..tag_len], &mac);
 
         self.send_seq +%= 1;
     }

@@ -531,13 +531,17 @@ pub const Manager = struct {
         return false;
     }
 
-    /// 取一个会话并持有引用，供跨线程的文件操作使用。
-    pub fn acquireSession(self: *Manager, id: [16]u8) ?*Session {
+    /// 取一个会话并持有引用，供跨线程的文件操作使用。只能访问同一个登录
+    /// 会话创建的资源，避免另一个已登录会话拿着日志里的 session id 操作它。
+    pub fn acquireSession(self: *Manager, id: [16]u8, owner: [16]u8) ?*Session {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const s = self.findLocked(id) orelse return null;
+        s.mutex.lockUncancelable(self.io);
+        defer s.mutex.unlock(self.io);
         if (s.lifecycle != .active) return null;
         if (s.remote == null) return null;
+        if (!std.mem.eql(u8, &s.auth_session, &owner)) return null;
         self.retain(s);
         return s;
     }

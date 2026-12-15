@@ -5,7 +5,6 @@ const http = std.http;
 const net = std.Io.net;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const posix = std.posix;
 const auth = @import("../auth.zig");
 const config = @import("../config.zig");
 const session = @import("../session_manager.zig");
@@ -25,7 +24,7 @@ pub fn handle(
     auth_state: *auth.Auth,
     manager: *session.Manager,
     peer: net.IpAddress,
-    fd: posix.fd_t,
+    conn_token: *conn.Token,
     request: *http.Server.Request,
 ) !void {
     const path = http_request.pathOnly(request.head.target);
@@ -56,14 +55,14 @@ pub fn handle(
     if (std.mem.eql(u8, path, "/api/auth/login")) {
         // 这是唯一会读取未登录请求 body 的地方，而且 body 只有 4 KiB；
         // 给整个请求 10 秒上限，挡住慢 body 占住连接线程。
-        conn.connSetDeadline(io, fd, 10);
-        defer conn.connClearDeadline(io, fd);
+        conn.connSetDeadline(io, conn_token, 10);
+        defer conn.connClearDeadline(conn_token);
         return auth_routes.handleLogin(gpa, cfg, auth_state, peer, trust_forwarded, request);
     }
 
     // 其余所有 API（含注销、状态、票据）都必须先通过会话认证。
     if (std.mem.startsWith(u8, path, "/api/")) {
-        if (!auth_routes.authorized(auth_state, request)) {
+        const auth_session = auth_routes.authorized(auth_state, request) orelse {
             // 登录过期和“网络没恢复”在浏览器里看起来一样；这条日志用来区分：
             // 真的 401 会打 cookie=yes/no，纯网络失败则什么都不会打。
             if (peer_mod.shouldLogAuthFailure(io, peer)) {
@@ -76,7 +75,7 @@ pub fn handle(
                 });
             }
             return respond.deny(request);
-        }
+        };
         if (std.mem.eql(u8, path, "/api/auth/logout")) {
             var pb: [64]u8 = undefined;
             std.debug.print("注销 peer={s}\n", .{peer_mod.peerText(&pb, peer)});
@@ -85,36 +84,23 @@ pub fn handle(
         if (std.mem.eql(u8, path, "/api/auth/status")) return auth_routes.handleStatus(request);
         if (std.mem.eql(u8, path, "/api/auth/ticket")) return auth_routes.handleTicket(auth_state, request);
         if (std.mem.startsWith(u8, path, "/api/ssh/fs/")) {
-            conn.connSetDeadline(io, fd, 600);
-            defer conn.connClearDeadline(io, fd);
-            if (request.head.method == .PUT and http_request.requestHasBody(request)) {
-                const bytes: i96 = if (request.head.content_length) |n| @intCast(n) else 64 * 1024 * 1024;
-                const seconds = @min(@as(i96, 3600), 120 + @divTrunc(bytes, 32 * 1024));
-                conn.connSetDeadline(io, fd, seconds);
-            }
-            return ssh_fs_routes.handle(gpa, manager, request);
+            conn.connSetDeadline(io, conn_token, uploadDeadline(request, 600));
+            defer conn.connClearDeadline(conn_token);
+            return ssh_fs_routes.handle(gpa, manager, auth_session, request);
         }
         if (std.mem.eql(u8, path, "/api/ssh/hosts")) {
-            conn.connSetDeadline(io, fd, 15);
-            defer conn.connClearDeadline(io, fd);
+            conn.connSetDeadline(io, conn_token, 15);
+            defer conn.connClearDeadline(conn_token);
             return ssh_routes.handleHosts(io, gpa, cfg, request);
         }
         if (std.mem.eql(u8, path, "/api/ssh/test")) {
-            conn.connSetDeadline(io, fd, 20);
-            defer conn.connClearDeadline(io, fd);
+            conn.connSetDeadline(io, conn_token, 20);
+            defer conn.connClearDeadline(conn_token);
             return ssh_routes.handleTest(io, gpa, cfg, request);
         }
         if (std.mem.startsWith(u8, path, "/api/fs/")) {
-            // 所有已认证 API 都有总上限；下载/归档没有 body 长度，没有它慢客户端
-            // 可以永久占住连接槽。上传/写入再按体积收紧。
-            conn.connSetDeadline(io, fd, 600);
-            defer conn.connClearDeadline(io, fd);
-            if (request.head.method == .PUT and http_request.requestHasBody(request)) {
-                // chunked 上传没有 Content-Length；按 64 MiB 上限给时间，不能按 0 算。
-                const bytes: i96 = if (request.head.content_length) |n| @intCast(n) else 64 * 1024 * 1024;
-                const seconds = @min(@as(i96, 3600), 120 + @divTrunc(bytes, 32 * 1024));
-                conn.connSetDeadline(io, fd, seconds);
-            }
+            conn.connSetDeadline(io, conn_token, uploadDeadline(request, 600));
+            defer conn.connClearDeadline(conn_token);
             return fsapi.handle(io, gpa, request);
         }
         return respond.respond(request, "{\"error\":\"not_found\"}\n", .not_found);
@@ -128,11 +114,18 @@ pub fn handle(
     // 静态资源是公开入口，而且体积可能很大；客户端只收响应头、不读 body 时
     // 会永久占住连接线程（接收窗口为 0 时 TCP keepalive 也救不了）。给整个
     // 响应一个总时限，超时由维护线程 shutdown 唤醒阻塞的写操作。
-    conn.connSetDeadline(io, fd, 60);
-    defer conn.connClearDeadline(io, fd);
+    conn.connSetDeadline(io, conn_token, 60);
+    defer conn.connClearDeadline(conn_token);
 
     return static.serve(request);
 }
+/// 已认证文件 API 的总时限；上传/写入按体积放宽，chunked 按 64 MiB 上限估算。
+fn uploadDeadline(request: *const http.Server.Request, base_seconds: i96) i96 {
+    if (request.head.method != .PUT or !http_request.requestHasBody(request)) return base_seconds;
+    const bytes: i96 = if (request.head.content_length) |n| @intCast(n) else 64 * 1024 * 1024;
+    return @min(@as(i96, 3600), 120 + @divTrunc(bytes, 32 * 1024));
+}
+
 /// 只允许这些端点自己读取 body；其余请求体一律拒绝。
 pub fn acceptsRequestBody(path: []const u8, method: http.Method) bool {
     if (std.mem.eql(u8, path, "/api/auth/login")) return method == .POST;

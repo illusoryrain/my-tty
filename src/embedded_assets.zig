@@ -6,13 +6,11 @@
 //! 启动时把可压缩的资源预压成 gzip（WOFF2 字体已压缩，按原样内嵌），并生成一个本进程
 //! 唯一的 ETag：浏览器用 `no-cache` 每次校验，重启后 ETag 变化，不会拿旧文件。
 //!
-//! 子资源（入口脚本、样式、字体）还会按内容算一个版本号，并把 HTML/CSS 里对它们
-//! 的引用改写成 `/app.js?v=<hash>`。带着当前版本号的请求可以长期强缓存
-//! （immutable），打开页面时不再为每个文件发一次 304 校验；内容变了 URL 就变。
-//!
-//! `js/` 下的模块用原生 ES module 互相引用，浏览器按裸路径请求，统一走
-//! `no-cache` + ETag 校验：模块之间的循环引用让“每条 import 都带内容哈希”
-//! 无法静态成立，304 校验是同一次往返里最省事的正确做法。
+//! 子资源（入口脚本、样式、字体）按内容算版本号，并把 HTML/CSS 里对它们的引用
+//! 改写成 `/app.js?v=<hash>`；`js/` 下的 ES module 共享整组模块的内容版本号，
+//! JS 里的相对 import 也会改写成 `./foo.js?v=<version>`。带着当前版本号的请求
+//! 可以长期强缓存（immutable），页面刷新不再逐文件发 304 校验；内容变了版本号
+//! 就变，URL 随之变化。
 
 const std = @import("std");
 const compression = @import("compression.zig");
@@ -28,6 +26,7 @@ pub const Asset = struct {
     /// 启动时预压缩的 gzip 副本；null 表示按明文发送（太小或压缩失败）。
     gzip: ?[]const u8 = null,
     /// 内容版本号（16 位十六进制）；null 表示不参与版本化 URL（HTML 页面本身）。
+    /// ES module 使用整组模块共享的版本号，保证循环依赖下 import 版本一致。
     version: ?[16]u8 = null,
     /// 启动时改写引用后新分配的 body；deinit 时释放。
     owned_body: ?[]u8 = null,
@@ -250,13 +249,42 @@ fn isCss(asset: *const Asset) bool {
     return std.mem.eql(u8, asset.mime, css);
 }
 
-/// 依赖顺序：先给不引用别人的资源（JS、字体）算版本；CSS 可能引用字体，
-/// 改写后再算自己的版本；最后改写 HTML。任何一步内存不足都保留原文，
-/// 对应引用退化成不带版本号的 no-cache URL，功能不受影响。
+fn isModule(asset: *const Asset) bool {
+    if (!std.mem.eql(u8, asset.mime, js)) return false;
+    return std.mem.eql(u8, asset.path, "/app.js") or std.mem.startsWith(u8, asset.path, "/js/");
+}
+
+/// 所有 ES module 共享同一个版本号：循环依赖下无法给每条 import 独立算内容
+/// 哈希，但整组模块内容一变版本号就变，所有 import 的 ?v= 一起更新，可以长期
+/// 强缓存而不串版本。
+fn moduleVersion() [16]u8 {
+    var h = std.hash.Wyhash.init(0);
+    for (&all) |*asset| {
+        if (!isModule(asset)) continue;
+        h.update(asset.path);
+        h.update(asset.body);
+    }
+    var be: [8]u8 = undefined;
+    std.mem.writeInt(u64, &be, h.final(), .big);
+    return std.fmt.bytesToHex(be, .lower);
+}
+
+/// 依赖顺序：先给资源算版本；ES module 改写相对 import 并共用版本号；
+/// CSS 可能引用字体，改写后再算自己的版本；最后改写 HTML。任何一步内存不足
+/// 都保留原文，对应引用退化成不带版本号的 no-cache URL，功能不受影响。
 fn versionAssets(allocator: std.mem.Allocator) void {
     for (&all) |*asset| {
-        if (isHtml(asset) or isCss(asset)) continue;
+        if (isHtml(asset) or isCss(asset) or isModule(asset)) continue;
         asset.version = content_hash.contentVersion(asset.body);
+    }
+    const js_version = moduleVersion();
+    for (&all) |*asset| {
+        if (!isModule(asset)) continue;
+        asset.version = js_version;
+        if (rewriteJsImports(allocator, asset, js_version)) |body| {
+            asset.owned_body = body;
+            asset.body = body;
+        }
     }
     for (&all) |*asset| {
         if (!isCss(asset)) continue;
@@ -274,6 +302,32 @@ fn versionAssets(allocator: std.mem.Allocator) void {
             asset.body = body;
         }
     }
+}
+
+/// 把 ES module 里的 `"./xxx.js"` / `"./js/xxx.js"` 改成带统一版本号的 URL。
+fn rewriteJsImports(allocator: std.mem.Allocator, asset: *Asset, version: [16]u8) ?[]u8 {
+    var current: []const u8 = asset.body;
+    var owned: ?[]u8 = null;
+    const from_root = std.mem.eql(u8, asset.path, "/app.js");
+    for (&all) |*mod| {
+        if (!std.mem.startsWith(u8, mod.path, "/js/")) continue;
+        const base = mod.path["/js/".len..];
+        var rel_buf: [160]u8 = undefined;
+        const rel = std.fmt.bufPrint(&rel_buf, "./{s}{s}", .{ if (from_root) "js/" else "", base }) catch continue;
+        var quoted_buf: [164]u8 = undefined;
+        const needle = std.fmt.bufPrint(&quoted_buf, "\"{s}\"", .{rel}) catch continue;
+        var repl_buf: [192]u8 = undefined;
+        const repl = std.fmt.bufPrint(&repl_buf, "\"{s}?v={s}\"", .{ rel, &version }) catch continue;
+        if (std.mem.indexOf(u8, current, needle) == null) continue;
+        const next = std.mem.replaceOwned(u8, allocator, current, needle, repl) catch {
+            if (owned) |buf| allocator.free(buf);
+            return null;
+        };
+        if (owned) |buf| allocator.free(buf);
+        owned = next;
+        current = next;
+    }
+    return owned;
 }
 
 /// 把 body 里所有 `"<path>"` 换成 `"<path>?v=<version>"`；没有任何引用时返回 null。

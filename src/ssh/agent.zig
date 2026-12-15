@@ -89,8 +89,7 @@ pub const Agent = struct {
                 .comment = try arena.dupe(u8, comment),
             });
         }
-        const result = try arena.dupe(Identity, out.items);
-        return result;
+        return out.items;
     }
 
     /// 返回完整 SSH 签名 blob（string algo + string sig）。

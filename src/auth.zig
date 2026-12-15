@@ -192,8 +192,13 @@ pub const Auth = struct {
 
     /// 校验 Cookie 值是否对应一个未过期会话。
     pub fn validate(self: *Auth, cookie_value: []const u8) bool {
-        const raw = rawSessionFromCookie(cookie_value) orelse return false;
-        return self.validateRaw(&raw);
+        return self.validateId(cookie_value) != null;
+    }
+
+    /// 校验 Cookie 并返回它绑定的原始会话 id，供需要做资源归属检查的接口使用。
+    pub fn validateId(self: *Auth, cookie_value: []const u8) ?[16]u8 {
+        const raw = rawSessionFromCookie(cookie_value) orelse return null;
+        return if (self.validateRaw(&raw)) raw else null;
     }
 
     /// 校验 16 字节原始会话 id，并刷新活跃时间。WebSocket 升级时也走这里。
@@ -205,7 +210,7 @@ pub const Auth = struct {
         const idle_limit = self.idleNs();
 
         const slot = self.indexFindLocked(raw) orelse return false;
-        return self.checkSession(slot, raw, now, idle_limit);
+        return self.checkSession(slot, now, idle_limit);
     }
 
     /// 只检查会话是否仍然有效，不刷新 last_seen。用于已经建立的 WebSocket：
@@ -224,8 +229,8 @@ pub const Auth = struct {
         return config.constantTimeEql(&s.id, raw);
     }
 
-    /// 校验单个槽位；顺带清理过期/空闲会话，命中时刷新 last_seen。
-    fn checkSession(self: *Auth, i: usize, raw: *const [16]u8, now: i96, idle_limit: i96) bool {
+    /// 校验索引命中的槽位；顺带清理过期/空闲会话，有效时刷新 last_seen。
+    fn checkSession(self: *Auth, i: usize, now: i96, idle_limit: i96) bool {
         const s = &self.sessions[i];
         if (!s.used) return false;
         if (s.expires_ns <= now) {
@@ -238,7 +243,6 @@ pub const Auth = struct {
             self.indexRemoveLocked(&s.id);
             return false;
         }
-        if (!config.constantTimeEql(&s.id, raw)) return false;
         s.last_seen_ns = now;
         return true;
     }
@@ -425,6 +429,8 @@ test "login validate logout" {
     const session = auth.login("correct horse").?;
     const raw = rawSessionFromCookie(&session.cookie).?;
     try std.testing.expect(auth.validate(&session.cookie));
+    try std.testing.expectEqualSlices(u8, &raw, &auth.validateId(&session.cookie).?);
+    try std.testing.expect(auth.validateId("bad") == null);
     try std.testing.expect(auth.sessionValid(&raw));
     try std.testing.expect(!auth.validate("00000000000000000000000000000000"));
 
