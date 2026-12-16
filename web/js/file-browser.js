@@ -328,8 +328,28 @@ export function applyDir(path, force = false, alignTop = false) {
   renderCrumbs();
   renderTree();
   scrollTreeToSelected(alignTop);
-  const pending = pathPrefixes(path).map((prefix) => ensureTreeLoaded(prefix, force));
-  Promise.all(pending).then(() => {
+  const prefixes = pathPrefixes(path);
+  const ancestors = prefixes.slice(0, -1);
+  const target = prefixes[prefixes.length - 1];
+  const targetLoad = ensureTreeLoaded(target, force);
+  // 强制刷新只重读目标目录：祖先是新路径时按需加载，已有缓存则直接复用。
+  // 若终端里新建了中间目录、祖先缓存缺少对应条目，再补刷那个祖先。
+  const ancestorLoad = Promise.all(ancestors.map((prefix) => ensureTreeLoaded(prefix, false))).then(async () => {
+    if (!force) return;
+    const fixes = [];
+    for (let i = 0; i < prefixes.length - 1; i += 1) {
+      const parent = prefixes[i];
+      const child = prefixes[i + 1];
+      const data = treeChildren.get(parent);
+      if (!data) continue;
+      const name = parent ? child.slice(parent.length + 1) : child;
+      if (!data.entries.some((entry) => entry.name === name)) {
+        fixes.push(ensureTreeLoaded(parent, true));
+      }
+    }
+    if (fixes.length) await Promise.all(fixes);
+  });
+  Promise.all([ancestorLoad, targetLoad]).then(() => {
     if (currentDir !== path || filesEl.hidden) return;
     if (!treeChildren.has(path)) {
       // 目标目录没加载成功；ensureTreeLoaded 已经提示过了，这里只负责
@@ -418,6 +438,100 @@ export function rebaseTree(oldPath, newPath) {
   if (currentDir === oldPath || currentDir.startsWith(`${oldPath}/`)) {
     currentDir = mapped(currentDir);
   }
+}
+
+function sortCachedEntries(entries) {
+  entries.sort((a, b) => {
+    const aDir = a.kind === "directory";
+    const bDir = b.kind === "directory";
+    if (aDir !== bDir) return aDir ? -1 : 1;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+}
+
+function cachedParentInfo(path) {
+  const parent = parentOf(path);
+  const data = treeChildren.get(parent);
+  if (!data) return null;
+  const name = baseName(path);
+  return { parent, data, name, index: data.entries.findIndex((entry) => entry.name === name) };
+}
+
+function upsertCachedEntry(path, kind, size) {
+  const info = cachedParentInfo(path);
+  if (!info) return false;
+  const entries = info.data.entries.slice();
+  const entry = { name: info.name, kind, size };
+  if (info.index >= 0) entries[info.index] = entry;
+  else entries.push(entry);
+  sortCachedEntries(entries);
+  cacheSet(info.parent, { entries, truncated: info.data.truncated });
+  treeDirty = true;
+  scheduleRender();
+  return true;
+}
+
+/// 保存成功后只更新对应行的大小，不再为一次保存重新拉取根目录和当前目录。
+export function noteFileSaved(path, size) {
+  const info = cachedParentInfo(path);
+  if (!info || info.index < 0) return false;
+  if (info.data.entries[info.index].kind === "directory") return false;
+  if (info.data.entries[info.index].size === size) return true;
+  const entries = info.data.entries.slice();
+  entries[info.index] = { ...entries[info.index], size };
+  cacheSet(info.parent, { entries, truncated: info.data.truncated });
+  treeDirty = true;
+  scheduleRender();
+  return true;
+}
+
+export function noteCreatedFile(path, size = 0) {
+  return upsertCachedEntry(path, "file", size);
+}
+
+export function noteCreatedDir(path) {
+  if (!upsertCachedEntry(path, "directory", 0)) return false;
+  cacheSet(path, { entries: [], truncated: false });
+  treeDirty = true;
+  scheduleRender();
+  return true;
+}
+
+export function noteDeletedEntry(path) {
+  const info = cachedParentInfo(path);
+  if (!info || info.index < 0) return false;
+  const entries = info.data.entries.slice();
+  entries.splice(info.index, 1);
+  cacheSet(info.parent, { entries, truncated: info.data.truncated });
+  treeDirty = true;
+  scheduleRender();
+  return true;
+}
+
+export function noteRenamedEntry(oldPath, newPath, isDir) {
+  const oldInfo = cachedParentInfo(oldPath);
+  const newInfo = cachedParentInfo(newPath);
+  if (!oldInfo || !newInfo || oldInfo.index < 0) return false;
+  const moved = { ...oldInfo.data.entries[oldInfo.index], name: newInfo.name };
+  if (!isDir && moved.kind === "directory") return false;
+  if (oldInfo.parent === newInfo.parent) {
+    const entries = oldInfo.data.entries.filter(
+      (entry, i) => i !== oldInfo.index && entry.name !== newInfo.name
+    );
+    entries.push(moved);
+    sortCachedEntries(entries);
+    cacheSet(oldInfo.parent, { entries, truncated: oldInfo.data.truncated });
+  } else {
+    const oldEntries = oldInfo.data.entries.filter((_, i) => i !== oldInfo.index);
+    cacheSet(oldInfo.parent, { entries: oldEntries, truncated: oldInfo.data.truncated });
+    const newEntries = newInfo.data.entries.filter((entry) => entry.name !== newInfo.name);
+    newEntries.push(moved);
+    sortCachedEntries(newEntries);
+    cacheSet(newInfo.parent, { entries: newEntries, truncated: newInfo.data.truncated });
+  }
+  treeDirty = true;
+  scheduleRender();
+  return true;
 }
 
 function renderCrumbs() {

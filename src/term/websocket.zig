@@ -293,6 +293,7 @@ pub fn serve(
                 }
                 if (std.mem.eql(u8, control.t, "cwd")) {
                     const s = att.session orelse return;
+                    if (s.remote) |r| r.refresh_cwd(r.ctx);
                     session.refreshCwd(s, true);
                     continue;
                 }

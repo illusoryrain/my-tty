@@ -1151,6 +1151,9 @@ pub const Conn = struct {
                 }
             }
             try self.pumpOnce(200);
+            // SFTP 等待远端响应时 owner 线程仍会收终端输出；及时推给 pump，
+            // 不要等整个文件操作完成才 flush，否则远程传输会卡住终端画面。
+            self.flushOutput();
         }
     }
 
@@ -1176,6 +1179,7 @@ pub const Conn = struct {
         while (sent < total) {
             while (self.sftp_window == 0) {
                 try self.pumpOnce(-1);
+                self.flushOutput();
             }
             const n = @min(@min(@as(usize, self.sftp_window), @as(usize, max_packet)), total - sent);
             if (sent < 4) {
@@ -1215,6 +1219,56 @@ pub const Conn = struct {
         const count = try c.u32be();
         if (count == 0) return error.ProtocolError;
         return self.alloc.dupe(u8, try c.string());
+    }
+
+    /// 批量解析目录里的符号链接目标类型：把 STAT 请求按窗口流水线发出去，
+    /// 避免每个符号链接各走一次 submit/SFTP 往返。解析失败的条目保持原样。
+    fn resolveSymlinks(self: *Conn, path: []const u8, entries: []sftp.Name) !void {
+        var pending_ids: [sftp_window]u32 = undefined;
+        var pending_entries: [sftp_window]usize = undefined;
+        var pending: usize = 0;
+        var next_index: usize = 0;
+        const w = self.commandWriter();
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+        while (true) {
+            while (pending < sftp_window and next_index < entries.len) : (next_index += 1) {
+                const entry = entries[next_index];
+                if ((entry.attrs.perms & 0o170000) != 0o120000) continue;
+                const full = if (std.mem.endsWith(u8, path, "/"))
+                    std.fmt.bufPrint(&path_buf, "{s}{s}", .{ path, entry.filename }) catch continue
+                else if (path.len == 0)
+                    std.fmt.bufPrint(&path_buf, "/{s}", .{entry.filename}) catch continue
+                else
+                    std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ path, entry.filename }) catch continue;
+                w.clearRetainingCapacity();
+                try w.byte(sftp.FXP.STAT);
+                const id = self.nextSftpId();
+                try w.u32be(id);
+                try w.string(full);
+                try self.sftpSend(w.items());
+                pending_ids[pending] = id;
+                pending_entries[pending] = next_index;
+                pending += 1;
+            }
+            if (pending == 0) break;
+
+            const view = try self.sftpReadView();
+            defer self.sftpConsume(view.consumed);
+            const r = view.payload;
+            if (r.len == 0) return error.ProtocolError;
+            var c = wire.Cursor.init(r[1..]);
+            const id = try c.u32be();
+            const pos = pendingIndex(pending_ids[0..pending], id) orelse return error.ProtocolError;
+            const entry_index = pending_entries[pos];
+            removeAt(u32, pending_ids[0..pending], pos);
+            removeAt(usize, pending_entries[0..pending], pos);
+            pending -= 1;
+            if (r[0] == sftp.FXP.ATTRS) {
+                const attrs = sftp.getAttrs(&c) catch continue;
+                entries[entry_index].attrs = attrs;
+            }
+        }
     }
 
     /// 列出目录内容。max_entries 非 0 时最多收集这么多条原始 NAME 记录，
@@ -1284,6 +1338,7 @@ pub const Conn = struct {
         const close_reply = self.sftpExchange(w.items()) catch null;
         if (close_reply) |r| self.alloc.free(r);
 
+        try self.resolveSymlinks(path, out.items);
         return out.items;
     }
 

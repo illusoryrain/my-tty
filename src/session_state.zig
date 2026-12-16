@@ -354,6 +354,8 @@ pub const Session = struct {
 pub const Remote = struct {
     ctx: *anyopaque,
     cwd: *const fn (ctx: *anyopaque, buf: []u8) ?usize,
+    /// 立刻向远端查询一次 cwd（而不是只读 owner 线程的缓存）。
+    refresh_cwd: *const fn (ctx: *anyopaque) void,
     resize: *const fn (ctx: *anyopaque, cols: u16, rows: u16) void,
     stop: *const fn (ctx: *anyopaque) void,
     destroy: *const fn (ctx: *anyopaque) void,

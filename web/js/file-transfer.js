@@ -1,7 +1,7 @@
 import { fileList, uploadProgress, uprogFill, uprogText } from "./app-state.js";
 import { authEpoch, showLogin } from "./authentication.js";
 import { api, joinPath, notice } from "./file-api.js";
-import { currentDir, refreshFiles, revealTreeDir } from "./file-browser.js";
+import { currentDir, noteCreatedFile, refreshFiles, revealTreeDir } from "./file-browser.js";
 import { fileSource } from "./file-source.js";
 
 // 下载、归档与上传进度。
@@ -103,6 +103,7 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
   uploader = batch;
   let done = 0;
   let failed = 0;
+  let cachedAll = true;
   showUploadProgress(true, 0, "准备上传…");
 
   try {
@@ -116,6 +117,7 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
       try {
         await uploadOne(file, targetDir, batch);
         done++;
+        if (!noteCreatedFile(joinPath(targetDir, file.name), file.size)) cachedAll = false;
       } catch (err) {
         failed++;
         if (err.message !== "cancelled") notice(`上传 ${file.name} 失败: ${err.message}`, true);
@@ -129,6 +131,6 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
     else if (failed === 0) notice(`已上传 ${done} 个文件`);
     else if (done > 0) notice(`上传完成 ${done} 个，失败 ${failed} 个`, true);
     revealTreeDir(targetDir);
-    refreshFiles([targetDir]);
+    if (!cachedAll) refreshFiles([targetDir]);
   }
 }

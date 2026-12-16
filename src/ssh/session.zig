@@ -9,6 +9,7 @@ pub fn remote(c: *conn_mod.Conn) state.Remote {
     return .{
         .ctx = c,
         .cwd = cwd,
+        .refresh_cwd = refreshCwd,
         .resize = resize,
         .stop = stop,
         .destroy = destroy,
@@ -18,6 +19,21 @@ pub fn remote(c: *conn_mod.Conn) state.Remote {
 fn cwd(ctx: *anyopaque, buf: []u8) ?usize {
     const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
     return c.cwdCopy(buf);
+}
+
+const RefreshCwdCmd = struct {
+    cmd: conn_mod.Command,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        _ = cmd;
+        c.refreshCwd();
+    }
+};
+
+fn refreshCwd(ctx: *anyopaque) void {
+    const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
+    var cmd = RefreshCwdCmd{ .cmd = .{ .run = RefreshCwdCmd.run } };
+    c.submit(&cmd.cmd) catch {};
 }
 
 const ResizeCmd = struct {

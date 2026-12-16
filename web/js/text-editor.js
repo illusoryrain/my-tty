@@ -1,9 +1,9 @@
 import { filesEl, filesResizeEl, workspace } from "./app-state.js";
 import { scheduleEditorGutter, updateEditorGutter } from "./editor-line-numbers.js";
 import { askConfirm } from "./file-actions.js";
-import { api, notice, parentOf } from "./file-api.js";
+import { api, notice } from "./file-api.js";
 import { fileSource, setFileSource } from "./file-source.js";
-import { refreshFiles } from "./file-browser.js";
+import { noteFileSaved } from "./file-browser.js";
 import { activateTab, activeTab, addTab, closeTab, tabs } from "./tab-bar.js";
 import { updateSummary } from "./terminal-pane.js";
 
@@ -100,7 +100,7 @@ function setEditorState(tab, text) {
   if (tab === activeTab) updateSummary();
 }
 
-export async function openEditor(path) {
+export async function openEditor(path, preloaded = null) {
   const source = fileSource();
   const existing = tabs.find((t) => t.kind === "editor" && t.editor && t.editor.path === path);
   if (existing) {
@@ -123,13 +123,17 @@ export async function openEditor(path) {
   }
 
   let data;
-  try {
-    data = await api("GET", "read", { path }, undefined, source);
-  } catch (err) {
-    if (!tabs.includes(tab)) return;
-    notice(`打开失败: ${err.message}`, true);
-    await closeTab(tab);
-    return;
+  if (preloaded) {
+    data = preloaded;
+  } else {
+    try {
+      data = await api("GET", "read", { path }, undefined, source);
+    } catch (err) {
+      if (!tabs.includes(tab)) return;
+      notice(`打开失败: ${err.message}`, true);
+      await closeTab(tab);
+      return;
+    }
   }
   if (!tabs.includes(tab) || tab.editor !== ed) return;
 
@@ -175,7 +179,10 @@ async function saveEditor(tab, force = false) {
     ed.dirty = ed.textarea.value !== normalized;
     setEditorState(tab, ed.dirty ? "未保存的修改" : `${res.size} 字节 · 已保存`);
     notice(`已保存 ${ed.path}`);
-    refreshFiles([parentOf(ed.path)]);
+    const current = fileSource();
+    if (ed.source && ed.source.kind === current.kind && ed.source.conn === current.conn) {
+      noteFileSaved(ed.path, res.size);
+    }
   } catch (err) {
     if (tab.editor !== ed || !tabs.includes(tab)) return;
     if (err.code === "metadata_unsafe") {

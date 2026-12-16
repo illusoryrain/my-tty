@@ -153,22 +153,11 @@ fn list(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8, r
             truncated = true;
             break;
         }
-        var kind = kindOf(item.attrs.perms);
-        var size = item.attrs.size;
-        // 符号链接按指向的类型展示：指向文件的可以编辑，指向目录的可以展开。
-        if (std.mem.eql(u8, kind, "sym_link")) {
-            if (joinAbs(arena, abs, item.filename) catch null) |target| {
-                var st = ssh_session.StatCmd{ .cmd = .{ .run = ssh_session.StatCmd.run }, .path = target };
-                if (ctx.conn.submit(&st.cmd)) |_| {
-                    kind = kindOf(st.attrs.perms);
-                    size = st.attrs.size;
-                } else |_| {}
-            }
-        }
+        const kind = kindOf(item.attrs.perms);
         try entries.append(arena, .{
             .name = item.filename,
             .kind = kind,
-            .size = if (std.mem.eql(u8, kind, "file")) size else 0,
+            .size = if (std.mem.eql(u8, kind, "file")) item.attrs.size else 0,
         });
     }
     std.mem.sort(Entry, entries.items, {}, entryLessThan);
@@ -180,11 +169,6 @@ fn list(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8, r
         .entries = entries.items,
         .truncated = truncated,
     });
-}
-
-fn joinAbs(arena: Allocator, dir: []const u8, name: []const u8) ![]u8 {
-    if (std.mem.eql(u8, dir, "/")) return std.fmt.allocPrint(arena, "/{s}", .{name});
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
 }
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
