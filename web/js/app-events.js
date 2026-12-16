@@ -163,9 +163,11 @@ uploadBtn.addEventListener("click", () => uploadInput.click());
 uprogCancel.addEventListener("click", () => {
   if (!uploader) return;
   uploader.cancelled = true;
-  try {
-    uploader.xhr?.abort();
-  } catch (_) {}
+  for (const xhr of uploader.xhrs) {
+    try {
+      xhr.abort();
+    } catch (_) {}
+  }
 });
 uploadInput.addEventListener("change", () => {
   uploadFiles(uploadInput.files);

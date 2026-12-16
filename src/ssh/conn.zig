@@ -56,8 +56,9 @@ const max_packet: u32 = 32 * 1024;
 /// 一次 SFTP READ/WRITE 的数据量。留出协议与通道头的余量，让整个 SFTP 包
 /// 正好落在一个 SSH CHANNEL_DATA 包里，避免每个 32 KiB 请求都被拆成两包。
 const sftp_chunk_size: usize = max_packet - 256;
-/// 流水线中同时挂起的 SFTP 请求数。
-const sftp_window = 16;
+/// 单次 SFTP 响应/通道窗口等待超过这个时间就判定远端异常，避免一个
+/// 卡死的 SFTP 子系统永久占住 owner 线程和所有后续文件操作。
+const sftp_timeout_ns: i96 = 60 * std.time.ns_per_s;
 /// 收到这么多终端/SFTP 数据后再批量发一次 CHANNEL_WINDOW_ADJUST；初始窗口
 /// 2 MiB，远大于阈值，不会因为延迟补充而把对端卡住。
 const window_adjust_threshold: u32 = 512 * 1024;
@@ -137,6 +138,11 @@ pub const Conn = struct {
     sftp_in_start: usize = 0,
     cmd_writer: wire.Writer,
     sftp_next_id: u32 = 1,
+    /// 协商后的 SFTP 读写块大小；没有 limits@openssh.com 时用保守默认值。
+    sftp_read_chunk: usize = sftp_chunk_size,
+    sftp_write_chunk: usize = sftp_chunk_size,
+    /// 服务端声明支持 posix-rename@openssh.com 时才使用原子替换式改名。
+    sftp_posix_rename: bool = false,
     /// 远程 shell 写下的 pid 文件；用于通过 SFTP 读 /proc/<pid>/cwd。
     pid_file: ?[]u8 = null,
     /// 从 pid_file 读出的 pid；会话期间 shell 进程不变，不必每秒重读。
@@ -864,8 +870,8 @@ pub const Conn = struct {
 
     /// 打开 SFTP 子系统。第一次文件操作时调用。
     pub fn ensureSftp(self: *Conn) !void {
-        if (self.sftp_open) return;
         if (self.sftp_failed) return error.ChannelFailed;
+        if (self.sftp_open) return;
         try self.openChannel(&self.sftp_local, &self.sftp_remote, &self.sftp_window);
         var w = wire.Writer.init(self.alloc);
         defer w.deinit();
@@ -898,6 +904,30 @@ pub const Conn = struct {
         if (reply.len < 5 or reply[0] != sftp.FXP.VERSION) return error.ProtocolError;
         const v = std.mem.readInt(u32, reply[1..5], .big);
         if (v < sftp.version) return error.ProtocolError;
+        self.sftp_read_chunk = sftp_chunk_size;
+        self.sftp_write_chunk = sftp_chunk_size;
+        self.sftp_posix_rename = false;
+        // VERSION 之后是若干个 name/data 扩展对；兼容较旧的服务器，解析失败
+        // 只忽略剩余扩展，不影响基本 SFTP v3 操作。
+        var c = wire.Cursor.init(reply[5..]);
+        while (c.remaining() > 0) {
+            const ext_name = c.string() catch break;
+            const ext_data = c.string() catch break;
+            self.applySftpExtension(ext_name, ext_data);
+        }
+    }
+
+    fn applySftpExtension(self: *Conn, name: []const u8, data: []const u8) void {
+        if (std.mem.eql(u8, name, "posix-rename@openssh.com")) {
+            self.sftp_posix_rename = true;
+            return;
+        }
+        if (!std.mem.eql(u8, name, "limits@openssh.com") or data.len < 32) return;
+        const max_packet_len = std.mem.readInt(u64, data[0..8], .big);
+        const max_read_len = std.mem.readInt(u64, data[8..16], .big);
+        const max_write_len = std.mem.readInt(u64, data[16..24], .big);
+        self.sftp_read_chunk = negotiatedSftpChunk(max_read_len, max_packet_len);
+        self.sftp_write_chunk = negotiatedSftpChunk(max_write_len, max_packet_len);
     }
 
     // ---- 通道数据 ----
@@ -1114,6 +1144,13 @@ pub const Conn = struct {
     /// 从 SFTP 字节流里取一个完整包（u32 长度 + 负载），返回 sftp_in 的视图。
     const SftpView = struct { payload: []const u8, consumed: usize };
 
+    /// 按 SSH 通道窗口和当前协商块大小推导 SFTP 同时挂起请求数，
+    /// 不再用固定的小窗口限制高延迟链路吞吐。
+    fn sftpPipelineDepth(chunk: usize) usize {
+        if (chunk == 0) return 1;
+        return @max(1, @as(usize, window_size) / chunk);
+    }
+
     fn pendingIndex(ids: []const u32, id: u32) ?usize {
         for (ids, 0..) |pending_id, i| {
             if (pending_id == id) return i;
@@ -1140,15 +1177,23 @@ pub const Conn = struct {
     }
 
     fn sftpReadView(self: *Conn) !SftpView {
+        const started_ns = Io.Clock.awake.now(self.io).nanoseconds;
         while (true) {
             const pending = self.sftp_in.items[self.sftp_in_start..];
-            if (self.sftp_failed and pending.len < 4) return error.ChannelFailed;
             if (pending.len >= 4) {
                 const len = std.mem.readInt(u32, pending[0..4], .big);
-                if (len > 256 * 1024) return error.PacketTooLarge;
+                if (len > 256 * 1024) {
+                    self.sftp_failed = true;
+                    return error.PacketTooLarge;
+                }
                 if (pending.len >= 4 + len) {
                     return .{ .payload = pending[4..][0..len], .consumed = 4 + len };
                 }
+            }
+            if (self.sftp_failed) return error.ChannelFailed;
+            if (Io.Clock.awake.now(self.io).nanoseconds - started_ns > sftp_timeout_ns) {
+                self.sftp_failed = true;
+                return error.Timeout;
             }
             try self.pumpOnce(200);
             // SFTP 等待远端响应时 owner 线程仍会收终端输出；及时推给 pump，
@@ -1177,8 +1222,13 @@ pub const Conn = struct {
         const total = 4 + payload.len;
         var sent: usize = 0;
         while (sent < total) {
+            const wait_started = Io.Clock.awake.now(self.io).nanoseconds;
             while (self.sftp_window == 0) {
-                try self.pumpOnce(-1);
+                if (Io.Clock.awake.now(self.io).nanoseconds - wait_started > sftp_timeout_ns) {
+                    self.sftp_failed = true;
+                    return error.Timeout;
+                }
+                try self.pumpOnce(200);
                 self.flushOutput();
             }
             const n = @min(@min(@as(usize, self.sftp_window), @as(usize, max_packet)), total - sent);
@@ -1221,19 +1271,26 @@ pub const Conn = struct {
         return self.alloc.dupe(u8, try c.string());
     }
 
-    /// 批量解析目录里的符号链接目标类型：把 STAT 请求按窗口流水线发出去，
+    /// 批量解析目录里的符号链接目标类型：把 STAT 请求按通道窗口流水线发出去，
     /// 避免每个符号链接各走一次 submit/SFTP 往返。解析失败的条目保持原样。
     fn resolveSymlinks(self: *Conn, path: []const u8, entries: []sftp.Name) !void {
-        var pending_ids: [sftp_window]u32 = undefined;
-        var pending_entries: [sftp_window]usize = undefined;
+        var symlink_count: usize = 0;
+        for (entries) |entry| {
+            if ((entry.attrs.perms & 0o170000) == 0o120000) symlink_count += 1;
+        }
+        if (symlink_count == 0) return;
+        const depth = sftpPipelineDepth(self.sftp_read_chunk);
+        const pending_ids = try self.alloc.alloc(u32, depth);
+        defer self.alloc.free(pending_ids);
+        const pending_entries = try self.alloc.alloc(usize, depth);
+        defer self.alloc.free(pending_entries);
         var pending: usize = 0;
-        var next_index: usize = 0;
+        var scan: usize = 0;
         const w = self.commandWriter();
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-
         while (true) {
-            while (pending < sftp_window and next_index < entries.len) : (next_index += 1) {
-                const entry = entries[next_index];
+            while (pending < depth and scan < entries.len) : (scan += 1) {
+                const entry = entries[scan];
                 if ((entry.attrs.perms & 0o170000) != 0o120000) continue;
                 const full = if (std.mem.endsWith(u8, path, "/"))
                     std.fmt.bufPrint(&path_buf, "{s}{s}", .{ path, entry.filename }) catch continue
@@ -1248,18 +1305,30 @@ pub const Conn = struct {
                 try w.string(full);
                 try self.sftpSend(w.items());
                 pending_ids[pending] = id;
-                pending_entries[pending] = next_index;
+                pending_entries[pending] = scan;
                 pending += 1;
             }
             if (pending == 0) break;
 
-            const view = try self.sftpReadView();
+            const view = self.sftpReadView() catch |err| {
+                self.sftp_failed = true;
+                return err;
+            };
             defer self.sftpConsume(view.consumed);
             const r = view.payload;
-            if (r.len == 0) return error.ProtocolError;
+            if (r.len == 0) {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            }
             var c = wire.Cursor.init(r[1..]);
-            const id = try c.u32be();
-            const pos = pendingIndex(pending_ids[0..pending], id) orelse return error.ProtocolError;
+            const id = c.u32be() catch {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
+            const pos = pendingIndex(pending_ids[0..pending], id) orelse {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
             const entry_index = pending_entries[pos];
             removeAt(u32, pending_ids[0..pending], pos);
             removeAt(usize, pending_entries[0..pending], pos);
@@ -1290,37 +1359,89 @@ pub const Conn = struct {
         defer self.alloc.free(handle_copy);
 
         var out: std.ArrayList(sftp.Name) = .empty;
+        const depth = sftpPipelineDepth(self.sftp_read_chunk);
+        const pending_ids = try self.alloc.alloc(u32, depth);
+        defer self.alloc.free(pending_ids);
+        var pending: usize = 0;
+        var eof = false;
+        var full = false;
+        var failed: ?anyerror = null;
 
-        outer: while (true) {
-            const rid = self.nextSftpId();
-            w.clearRetainingCapacity();
-            try w.byte(sftp.FXP.READDIR);
-            try w.u32be(rid);
-            try w.string(handle_copy);
-            // 直接解析 sftp_in 里的响应视图，只把文件名复制到 arena，
-            // 不再为每个 READDIR 批次复制整包和构造临时 NAME 列表。
-            try self.sftpSend(w.items());
-            const view = try self.sftpReadView();
+        while (true) {
+            while (!eof and !full and failed == null and pending < depth) {
+                const rid = self.nextSftpId();
+                w.clearRetainingCapacity();
+                try w.byte(sftp.FXP.READDIR);
+                try w.u32be(rid);
+                try w.string(handle_copy);
+                try self.sftpSend(w.items());
+                pending_ids[pending] = rid;
+                pending += 1;
+            }
+            if (pending == 0) break;
+
+            const view = self.sftpReadView() catch |err| {
+                self.sftp_failed = true;
+                return err;
+            };
             defer self.sftpConsume(view.consumed);
             const r = view.payload;
-            if (r.len == 0) return error.ProtocolError;
-            if (r[0] == sftp.FXP.STATUS) {
-                var sc = wire.Cursor.init(r[1..]);
-                _ = try sc.u32be();
-                const code = try sc.u32be();
-                if (code == sftp.StatusCode.EOF) break;
-                return sftpError(r);
+            if (r.len == 0) {
+                self.sftp_failed = true;
+                return error.ProtocolError;
             }
-            if (r[0] != sftp.FXP.NAME) return error.ProtocolError;
-            var nc = wire.Cursor.init(r[1..]);
-            _ = try nc.u32be();
-            const count = try nc.u32be();
+            var c = wire.Cursor.init(r[1..]);
+            const rid = c.u32be() catch {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
+            const pos = pendingIndex(pending_ids[0..pending], rid) orelse {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
+            removeAt(u32, pending_ids[0..pending], pos);
+            pending -= 1;
+            if (failed != null) continue;
+            if (r[0] == sftp.FXP.STATUS) {
+                const code = c.u32be() catch {
+                    self.sftp_failed = true;
+                    return error.ProtocolError;
+                };
+                if (code == sftp.StatusCode.EOF) {
+                    eof = true;
+                } else {
+                    failed = sftpError(r);
+                    eof = true;
+                }
+                continue;
+            }
+            if (r[0] != sftp.FXP.NAME) {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            }
+            if (full) continue;
+            const count = c.u32be() catch {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
             var i: u32 = 0;
             while (i < count) : (i += 1) {
-                const filename = try nc.string();
-                if (max_entries != 0 and out.items.len >= max_entries) break :outer;
-                _ = try nc.string(); // longname 对界面无用
-                const attrs = try sftp.getAttrs(&nc);
+                const filename = c.string() catch |err| {
+                    self.sftp_failed = true;
+                    return err;
+                };
+                if (max_entries != 0 and out.items.len >= max_entries) {
+                    full = true;
+                    break;
+                }
+                _ = c.string() catch |err| {
+                    self.sftp_failed = true;
+                    return err;
+                };
+                const attrs = sftp.getAttrs(&c) catch |err| {
+                    self.sftp_failed = true;
+                    return err;
+                };
                 const copy = try arena.dupe(u8, filename);
                 try out.append(arena, .{
                     .filename = copy,
@@ -1330,13 +1451,13 @@ pub const Conn = struct {
             }
         }
 
-        // 关闭目录句柄（失败不影响已经拿到的列表）。
         w.clearRetainingCapacity();
         try w.byte(sftp.FXP.CLOSE);
         try w.u32be(self.nextSftpId());
         try w.string(handle_copy);
         const close_reply = self.sftpExchange(w.items()) catch null;
         if (close_reply) |r| self.alloc.free(r);
+        if (failed) |err| return err;
 
         try self.resolveSymlinks(path, out.items);
         return out.items;
@@ -1378,10 +1499,15 @@ pub const Conn = struct {
     }
 
     pub fn sftpOpenWrite(self: *Conn, path: []const u8, pflags: u32, alloc: std.mem.Allocator) ![]u8 {
-        return self.sftpOpenHandle(path, pflags, 0o644, alloc);
+        return self.sftpOpenWriteMode(path, pflags, 0o644, alloc);
+    }
+
+    pub fn sftpOpenWriteMode(self: *Conn, path: []const u8, pflags: u32, mode: u32, alloc: std.mem.Allocator) ![]u8 {
+        return self.sftpOpenHandle(path, pflags, mode, alloc);
     }
 
     pub fn sftpCloseHandle(self: *Conn, handle: []const u8) !void {
+        if (self.sftp_failed) return error.ChannelFailed;
         const w = self.commandWriter();
         try w.byte(sftp.FXP.CLOSE);
         try w.u32be(self.nextSftpId());
@@ -1418,20 +1544,24 @@ pub const Conn = struct {
     fn sftpReadInto(self: *Conn, handle: []const u8, start_offset: u64, out: []u8) ![]u8 {
         if (out.len == 0) return &.{};
         const w = self.commandWriter();
-
-        var pending_ids: [sftp_window]u32 = undefined;
-        var pending_offsets: [sftp_window]u64 = undefined;
-        var pending_lens: [sftp_window]u32 = undefined;
+        const depth = sftpPipelineDepth(self.sftp_read_chunk);
+        const pending_ids = try self.alloc.alloc(u32, depth);
+        defer self.alloc.free(pending_ids);
+        const pending_offsets = try self.alloc.alloc(u64, depth);
+        defer self.alloc.free(pending_offsets);
+        const pending_lens = try self.alloc.alloc(u32, depth);
+        defer self.alloc.free(pending_lens);
         var pending: usize = 0;
         var next: u64 = start_offset;
         const end_limit: u64 = start_offset + out.len;
         var max_end: usize = 0;
         var eof = false;
+        var pending_err: ?anyerror = null;
 
         while ((!eof and next < end_limit) or pending > 0) {
-            while (!eof and next < end_limit and pending < sftp_window) {
+            while (!eof and next < end_limit and pending < depth) {
                 const remaining: usize = @intCast(end_limit - next);
-                const n: u32 = @intCast(@min(remaining, sftp_chunk_size));
+                const n: u32 = @intCast(@min(remaining, self.sftp_read_chunk));
                 w.clearRetainingCapacity();
                 try w.byte(sftp.FXP.READ);
                 const id = self.nextSftpId();
@@ -1448,13 +1578,25 @@ pub const Conn = struct {
             }
             if (pending == 0) break;
 
-            const view = try self.sftpReadView();
+            const view = self.sftpReadView() catch |err| {
+                self.sftp_failed = true;
+                return err;
+            };
             defer self.sftpConsume(view.consumed);
             const r = view.payload;
-            if (r.len == 0) return error.ProtocolError;
+            if (r.len == 0) {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            }
             var c = wire.Cursor.init(r[1..]);
-            const id = try c.u32be();
-            const pos = pendingIndex(pending_ids[0..pending], id) orelse return error.ProtocolError;
+            const id = c.u32be() catch {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
+            const pos = pendingIndex(pending_ids[0..pending], id) orelse {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
             const offset = pending_offsets[pos];
             const want = pending_lens[pos];
             removeAt(u32, pending_ids[0..pending], pos);
@@ -1462,8 +1604,16 @@ pub const Conn = struct {
             removeAt(u32, pending_lens[0..pending], pos);
             pending -= 1;
 
+            // 已经出错时继续读完其余已发出的响应，避免旧响应留在流里破坏
+            // 后续请求的 request-id 配对。
+            if (pending_err != null) continue;
+
             if (r[0] == sftp.FXP.DATA) {
-                const chunk = try c.string();
+                const chunk = c.string() catch |err| {
+                    pending_err = err;
+                    eof = true;
+                    continue;
+                };
                 if (offset >= start_offset) {
                     const rel = offset - start_offset;
                     if (rel < out.len) {
@@ -1475,29 +1625,44 @@ pub const Conn = struct {
                 }
                 if (chunk.len < want) eof = true;
             } else if (r[0] == sftp.FXP.STATUS) {
-                const code = try c.u32be();
+                const code = c.u32be() catch |err| {
+                    pending_err = err;
+                    eof = true;
+                    continue;
+                };
                 if (code == sftp.StatusCode.EOF) {
                     eof = true;
                 } else {
-                    return sftpError(r);
+                    pending_err = sftpError(r);
+                    eof = true;
                 }
             } else {
-                return error.ProtocolError;
+                pending_err = error.ProtocolError;
+                eof = true;
             }
         }
+        if (pending_err) |err| return err;
         return out[0..max_end];
     }
 
     pub fn sftpWrite(self: *Conn, path: []const u8, data: []const u8) !void {
-        return self.sftpWriteFlags(path, data, sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.TRUNC);
+        return self.sftpWriteMode(path, data, 0o644);
+    }
+
+    pub fn sftpWriteMode(self: *Conn, path: []const u8, data: []const u8, mode: u32) !void {
+        return self.sftpWriteFlags(path, data, sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.TRUNC, mode);
     }
 
     pub fn sftpWriteExclusive(self: *Conn, path: []const u8, data: []const u8) !void {
-        return self.sftpWriteFlags(path, data, sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.EXCL);
+        return self.sftpWriteExclusiveMode(path, data, 0o644);
     }
 
-    fn sftpWriteFlags(self: *Conn, path: []const u8, data: []const u8, pflags: u32) !void {
-        const handle = try self.sftpOpenWrite(path, pflags, self.alloc);
+    pub fn sftpWriteExclusiveMode(self: *Conn, path: []const u8, data: []const u8, mode: u32) !void {
+        return self.sftpWriteFlags(path, data, sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.EXCL, mode);
+    }
+
+    fn sftpWriteFlags(self: *Conn, path: []const u8, data: []const u8, pflags: u32, mode: u32) !void {
+        const handle = try self.sftpOpenWriteMode(path, pflags, mode, self.alloc);
         defer self.alloc.free(handle);
         self.sftpWriteAt(handle, 0, data) catch |err| {
             self.sftpCloseHandle(handle) catch {};
@@ -1513,13 +1678,15 @@ pub const Conn = struct {
 
     fn sftpWriteWindow(self: *Conn, handle: []const u8, start_offset: u64, data: []const u8) !void {
         const w = self.commandWriter();
-
-        var pending_ids: [sftp_window]u32 = undefined;
+        const depth = sftpPipelineDepth(self.sftp_write_chunk);
+        const pending_ids = try self.alloc.alloc(u32, depth);
+        defer self.alloc.free(pending_ids);
         var pending: usize = 0;
         var sent: usize = 0;
-        while (sent < data.len or pending > 0) {
-            while (sent < data.len and pending < sftp_window) {
-                const n = @min(data.len - sent, sftp_chunk_size);
+        var pending_err: ?anyerror = null;
+        while ((sent < data.len and pending_err == null) or pending > 0) {
+            while (sent < data.len and pending < depth and pending_err == null) {
+                const n = @min(data.len - sent, self.sftp_write_chunk);
                 w.clearRetainingCapacity();
                 try w.byte(sftp.FXP.WRITE);
                 const id = self.nextSftpId();
@@ -1534,18 +1701,39 @@ pub const Conn = struct {
             }
             if (pending == 0) break;
 
-            const view = try self.sftpReadView();
+            const view = self.sftpReadView() catch |err| {
+                self.sftp_failed = true;
+                return err;
+            };
             defer self.sftpConsume(view.consumed);
             const r = view.payload;
-            if (r.len == 0) return error.ProtocolError;
+            if (r.len == 0) {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            }
             var c = wire.Cursor.init(r[1..]);
-            const id = try c.u32be();
-            const pos = pendingIndex(pending_ids[0..pending], id) orelse return error.ProtocolError;
+            const id = c.u32be() catch {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
+            const pos = pendingIndex(pending_ids[0..pending], id) orelse {
+                self.sftp_failed = true;
+                return error.ProtocolError;
+            };
             removeAt(u32, pending_ids[0..pending], pos);
             pending -= 1;
-            if (r[0] != sftp.FXP.STATUS) return error.ProtocolError;
-            try checkStatus(r);
+            if (pending_err != null) continue;
+            if (r[0] != sftp.FXP.STATUS) {
+                pending_err = error.ProtocolError;
+                continue;
+            }
+            const code = c.u32be() catch |err| {
+                pending_err = err;
+                continue;
+            };
+            if (statusError(code)) |err| pending_err = err;
         }
+        if (pending_err) |err| return err;
     }
 
     pub fn sftpOp(self: *Conn, typ: u8, path: []const u8) !void {
@@ -1572,12 +1760,43 @@ pub const Conn = struct {
         try checkStatus(r);
     }
 
+    /// 递归创建目录（等价 mkdir -p）；已存在的目录通过 stat 校验后跳过。
+    pub fn sftpMkdirAll(self: *Conn, path: []const u8) !void {
+        try self.ensureSftp();
+        if (path.len == 0 or std.mem.eql(u8, path, "/")) return;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (path.len > buf.len) return error.NameTooLong;
+        @memcpy(buf[0..path.len], path);
+        var end = path.len;
+        while (end > 1 and buf[end - 1] == '/') end -= 1;
+        var i: usize = if (buf[0] == '/') 1 else 0;
+        while (i < end) {
+            var j = i;
+            while (j < end and buf[j] != '/') j += 1;
+            if (j == i) {
+                i += 1;
+                continue;
+            }
+            const prefix = buf[0..j];
+            self.sftpMkdir(prefix) catch |err| {
+                const st = self.sftpStat(prefix) catch return err;
+                if ((st.perms & 0o170000) != 0o040000) return error.NotDir;
+            };
+            i = j + 1;
+        }
+    }
+
     pub fn sftpRename(self: *Conn, from: []const u8, to: []const u8) !void {
         try self.ensureSftp();
         const w = self.commandWriter();
-        try w.byte(sftp.FXP.EXTENDED);
-        try w.u32be(self.nextSftpId());
-        try w.string("posix-rename@openssh.com");
+        if (self.sftp_posix_rename) {
+            try w.byte(sftp.FXP.EXTENDED);
+            try w.u32be(self.nextSftpId());
+            try w.string("posix-rename@openssh.com");
+        } else {
+            try w.byte(sftp.FXP.RENAME);
+            try w.u32be(self.nextSftpId());
+        }
         try w.string(from);
         try w.string(to);
         const r = try self.sftpExchange(w.items());
@@ -1822,6 +2041,16 @@ pub const Command = struct {
     cond: Io.Condition = .init,
 };
 
+fn negotiatedSftpChunk(limit: u64, packet_limit: u64) usize {
+    if (limit == 0) return sftp_chunk_size;
+    // 256 KiB 上限保证 DATA 帧（含协议头）不超过 sftpReadView 的帧长限制。
+    const hard_cap: u64 = 256 * 1024 - 64;
+    var cap = @min(limit, hard_cap);
+    if (packet_limit > 512) cap = @min(cap, packet_limit - 512);
+    if (cap == 0) return sftp_chunk_size;
+    return @intCast(cap);
+}
+
 fn isCertAlgo(algo: []const u8) bool {
     return std.mem.endsWith(u8, algo, "-cert-v01@openssh.com");
 }
@@ -1903,6 +2132,13 @@ fn checkStatus(reply: []const u8) !void {
     if (reply.len < 9 or reply[0] != sftp.FXP.STATUS) return error.ProtocolError;
     const code = std.mem.readInt(u32, reply[5..9], .big);
     if (statusError(code)) |e| return e;
+}
+
+test "sftp chunk negotiation respects packet and server limits" {
+    try std.testing.expectEqual(sftp_chunk_size, negotiatedSftpChunk(0, 34000));
+    try std.testing.expectEqual(@as(usize, 34000 - 512), negotiatedSftpChunk(261120, 34000));
+    try std.testing.expectEqual(@as(usize, 261120), negotiatedSftpChunk(261120, 262144));
+    try std.testing.expectEqual(@as(usize, 256 * 1024 - 64), negotiatedSftpChunk(1024 * 1024, 1024 * 1024));
 }
 
 test "algorithm negotiation picks client preference" {

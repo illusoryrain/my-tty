@@ -237,6 +237,65 @@ fn readBody(gpa: Allocator, arena: Allocator, request: *http.Server.Request, cap
     return body;
 }
 
+const PrepareWriteCmd = struct {
+    cmd: ssh_conn.Command,
+    path: []const u8,
+    base: []const u8,
+    max_read: usize,
+    arena: Allocator,
+    exclusive: bool,
+    resolved: []const u8 = &.{},
+    mode: u32 = 0o644,
+
+    pub fn run(cmd: *ssh_conn.Command, c: *ssh_conn.Conn) anyerror!void {
+        const self: *PrepareWriteCmd = @fieldParentPtr("cmd", cmd);
+        const st = c.sftpLstat(self.path) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (self.exclusive) {
+                    self.resolved = self.path;
+                    return;
+                }
+                if (self.base.len > 0) return error.ModifiedOnDisk;
+                self.resolved = self.path;
+                return;
+            },
+            else => return err,
+        };
+        if (self.exclusive) return error.RemoteFileExists;
+        const kind = st.perms & 0o170000;
+        if (kind == 0o040000) return error.IsDir;
+        if (kind == 0o120000) {
+            const real = try c.sftpRealpath(self.path);
+            defer c.alloc.free(real);
+            const target = try c.sftpStat(real);
+            const target_kind = target.perms & 0o170000;
+            if (target_kind == 0o040000) return error.IsDir;
+            if (target_kind != 0o100000) return error.NotRegular;
+            self.resolved = try self.arena.dupe(u8, real);
+            if (target.flags & sftp.AttrFlags.PERMISSIONS != 0) self.mode = target.perms & 0o7777;
+        } else if (kind == 0o100000) {
+            self.resolved = self.path;
+            if (st.flags & sftp.AttrFlags.PERMISSIONS != 0) self.mode = st.perms & 0o7777;
+        } else {
+            return error.NotRegular;
+        }
+        if (self.base.len > 0) {
+            const current = c.sftpRead(self.resolved, self.max_read, self.arena) catch return error.ModifiedOnDisk;
+            const version = content_hash.contentVersion(current);
+            if (!std.mem.eql(u8, &version, self.base)) return error.ModifiedOnDisk;
+        }
+    }
+};
+
+fn writeTargetError(request: *http.Server.Request, arena: Allocator, err: anyerror) !void {
+    return switch (err) {
+        error.RemoteFileExists => respond.fail(request, arena, .conflict, "already_exists"),
+        error.ModifiedOnDisk => respond.fail(request, arena, .conflict, "modified_on_disk"),
+        error.IsDir, error.NotRegular => respond.fail(request, arena, .bad_request, "not_a_file"),
+        else => failMapped(request, arena, err),
+    };
+}
+
 fn write(
     gpa: Allocator,
     arena: Allocator,
@@ -257,28 +316,17 @@ fn write(
     const body = (try readBody(gpa, arena, request, limits.max_write)) orelse return;
     defer gpa.free(body);
 
-    if (exclusive) {
-        // 先探测目标：sftp 的 EXCL 失败不区分“已存在”和其他错误，界面需要明确冲突码。
-        var st = ssh_session.StatCmd{ .cmd = .{ .run = ssh_session.StatCmd.run }, .path = abs };
-        if (ctx.conn.submit(&st.cmd)) |_| {
-            return respond.fail(request, arena, .conflict, "already_exists");
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-    }
+    var prep = PrepareWriteCmd{
+        .cmd = .{ .run = PrepareWriteCmd.run },
+        .path = abs,
+        .base = if (exclusive) "" else base,
+        .max_read = limits.max_read,
+        .arena = arena,
+        .exclusive = exclusive,
+    };
+    ctx.conn.submit(&prep.cmd) catch |err| return writeTargetError(request, arena, err);
 
-    if (base.len > 0 and !exclusive) {
-        var cur = ssh_session.ReadCmd{ .cmd = .{ .run = ssh_session.ReadCmd.run }, .path = abs, .max = limits.max_read, .arena = arena };
-        ctx.conn.submit(&cur.cmd) catch {
-            return respond.fail(request, arena, .conflict, "modified_on_disk");
-        };
-        const version = content_hash.contentVersion(cur.data);
-        if (!std.mem.eql(u8, &version, base))
-            return respond.fail(request, arena, .conflict, "modified_on_disk");
-    }
-
-    try writeViaTemp(arena, ctx.conn, abs, body, exclusive);
+    try writeViaTemp(arena, ctx.conn, prep.resolved, prep.mode, body, exclusive);
 
     const version = content_hash.contentVersion(body);
     const Payload = struct { ok: bool, path: []const u8, size: usize, version: []const u8 };
@@ -303,16 +351,16 @@ fn deleteQuietly(conn: *ssh_conn.Conn, path: []const u8) void {
     conn.submit(&rm.cmd) catch {};
 }
 
-fn writeViaTemp(arena: Allocator, conn: *ssh_conn.Conn, abs: []const u8, body: []const u8, exclusive: bool) !void {
+fn writeViaTemp(arena: Allocator, conn: *ssh_conn.Conn, abs: []const u8, mode: u32, body: []const u8, exclusive: bool) !void {
     if (exclusive) {
         // 新建文件：直接 O_EXCL 写，避免覆盖。
-        var cmd = ssh_session.WriteExclusiveCmd{ .cmd = .{ .run = ssh_session.WriteExclusiveCmd.run }, .path = abs, .data = body };
+        var cmd = ssh_session.WriteExclusiveCmd{ .cmd = .{ .run = ssh_session.WriteExclusiveCmd.run }, .path = abs, .data = body, .mode = mode };
         return conn.submit(&cmd.cmd);
     }
     const tmp = try tempPath(arena, conn, abs);
     var cleanup = true;
     defer if (cleanup) deleteQuietly(conn, tmp);
-    var w = ssh_session.WriteCmd{ .cmd = .{ .run = ssh_session.WriteCmd.run }, .path = tmp, .data = body };
+    var w = ssh_session.WriteCmd{ .cmd = .{ .run = ssh_session.WriteCmd.run }, .path = tmp, .data = body, .mode = mode };
     try conn.submit(&w.cmd);
     var r = ssh_session.RenameCmd{ .cmd = .{ .run = ssh_session.RenameCmd.run }, .from = tmp, .to = abs };
     try conn.submit(&r.cmd);
@@ -338,7 +386,7 @@ fn simpleOp(
 
     switch (kind) {
         .mkdir => {
-            var cmd = ssh_session.MkdirCmd{ .cmd = .{ .run = ssh_session.MkdirCmd.run }, .path = abs };
+            var cmd = ssh_session.MkdirAllCmd{ .cmd = .{ .run = ssh_session.MkdirAllCmd.run }, .path = abs };
             try ctx.conn.submit(&cmd.cmd);
         },
         .delete => {
@@ -378,15 +426,26 @@ fn rename(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u8,
     const to_rel = try fs_paths.normalized(arena, try query.param(arena, request, "to"));
     if (from_rel.len == 0 or to_rel.len == 0)
         return respond.fail(request, arena, .bad_request, "invalid_path");
+    const overwrite = std.mem.eql(u8, try query.param(arena, request, "overwrite"), "1");
     const from = try absolutize(arena, from_rel);
     const to = try absolutize(arena, to_rel);
 
+    // 和本地 rename 一致：默认不覆盖已有目标，由界面确认后再显式 overwrite=1。
+    if (!overwrite) {
+        var st = ssh_session.LstatCmd{ .cmd = .{ .run = ssh_session.LstatCmd.run }, .path = to };
+        if (ctx.conn.submit(&st.cmd)) |_| {
+            return respond.fail(request, arena, .conflict, "already_exists");
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+    }
     var cmd = ssh_session.RenameCmd{ .cmd = .{ .run = ssh_session.RenameCmd.run }, .from = from, .to = to };
     try ctx.conn.submit(&cmd.cmd);
     return respond.respondJson(request, arena, .ok, .{ .ok = true, .path = to_rel });
 }
 
-const stream_chunk_bytes = 512 * 1024;
+const stream_chunk_bytes = 2 * 1024 * 1024;
 
 fn upload(
     arena: Allocator,
@@ -406,12 +465,24 @@ fn upload(
         if (len > limits.max_upload)
             return respond.failClose(request, arena, .payload_too_large, "upload_too_large");
     }
+    var prep = PrepareWriteCmd{
+        .cmd = .{ .run = PrepareWriteCmd.run },
+        .path = abs,
+        .base = "",
+        .max_read = 0,
+        .arena = arena,
+        .exclusive = false,
+    };
+    ctx.conn.submit(&prep.cmd) catch |err| return switch (err) {
+        error.IsDir, error.NotRegular => respond.failClose(request, arena, .bad_request, "not_a_file"),
+        else => failMapped(request, arena, err),
+    };
     var head_buf: [16 * 1024]u8 = undefined;
     const body_reader = request.readerExpectContinue(&head_buf) catch
         return respond.fail(request, arena, .bad_request, "bad_body");
 
     var total: u64 = 0;
-    streamWriteViaTemp(arena, ctx.conn, abs, body_reader, request, &total) catch |err| switch (err) {
+    streamWriteViaTemp(arena, ctx.conn, prep.resolved, prep.mode, body_reader, request, &total) catch |err| switch (err) {
         error.BadBody => return respond.failClose(request, arena, .bad_request, "bad_body"),
         error.BodyTooLarge => return respond.failClose(request, arena, .payload_too_large, "upload_too_large"),
         else => return err,
@@ -425,6 +496,7 @@ fn streamWriteViaTemp(
     arena: Allocator,
     conn: *ssh_conn.Conn,
     abs: []const u8,
+    mode: u32,
     body_reader: *std.Io.Reader,
     request: *http.Server.Request,
     total_out: *u64,
@@ -438,6 +510,7 @@ fn streamWriteViaTemp(
         .path = tmp,
         .pflags = sftp.FXF.WRITE | sftp.FXF.CREAT | sftp.FXF.TRUNC,
         .arena = arena,
+        .mode = mode,
     };
     try conn.submit(&open.cmd);
 
@@ -447,7 +520,7 @@ fn streamWriteViaTemp(
         conn.submit(&close.cmd) catch {};
     };
 
-    var chunk: [stream_chunk_bytes]u8 = undefined;
+    const chunk = try arena.alloc(u8, stream_chunk_bytes);
     var total: u64 = 0;
     while (true) {
         var filled: usize = 0;
@@ -521,14 +594,15 @@ fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u
 
     var stream_buf: [64 * 1024]u8 = undefined;
     var body = try request.respondStreaming(&stream_buf, .{
+        .content_length = stat.attrs.size,
         .respond_options = .{
             .extra_headers = &headers,
             .keep_alive = respond.keepAliveForRequest(request),
         },
     });
 
-    // 流式读取：每块只占 256 KiB，不再把最多 64 MiB 的文件读进 arena。
-    var chunk: [stream_chunk_bytes]u8 = undefined;
+    // 流式读取：每块走完整 SSH 通道窗口，不再把最多 64 MiB 的文件读进 arena。
+    const chunk = try arena.alloc(u8, stream_chunk_bytes);
     var offset: u64 = 0;
     while (offset < stat.attrs.size) {
         const want: usize = @intCast(@min(stat.attrs.size - offset, chunk.len));
@@ -540,7 +614,7 @@ fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u
         };
         ctx.conn.submit(&rc.cmd) catch return error.StreamFailed;
         const data = rc.data;
-        if (data.len == 0) break;
+        if (data.len == 0) return error.StreamFailed;
         body.writer.writeAll(data) catch return error.StreamFailed;
         offset += data.len;
     }

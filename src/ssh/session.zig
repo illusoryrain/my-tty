@@ -96,10 +96,11 @@ pub const WriteCmd = struct {
     cmd: conn_mod.Command,
     path: []const u8,
     data: []const u8,
+    mode: u32 = 0o644,
 
     pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
         const self: *WriteCmd = @fieldParentPtr("cmd", cmd);
-        try c.sftpWrite(self.path, self.data);
+        try c.sftpWriteMode(self.path, self.data, self.mode);
     }
 };
 
@@ -107,10 +108,11 @@ pub const WriteExclusiveCmd = struct {
     cmd: conn_mod.Command,
     path: []const u8,
     data: []const u8,
+    mode: u32 = 0o644,
 
     pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
         const self: *WriteExclusiveCmd = @fieldParentPtr("cmd", cmd);
-        try c.sftpWriteExclusive(self.path, self.data);
+        try c.sftpWriteExclusiveMode(self.path, self.data, self.mode);
     }
 };
 
@@ -133,6 +135,16 @@ pub const LstatCmd = struct {
     pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
         const self: *LstatCmd = @fieldParentPtr("cmd", cmd);
         self.attrs = try c.sftpLstat(self.path);
+    }
+};
+
+pub const MkdirAllCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *MkdirAllCmd = @fieldParentPtr("cmd", cmd);
+        try c.sftpMkdirAll(self.path);
     }
 };
 
@@ -184,11 +196,12 @@ pub const OpenWriteCmd = struct {
     path: []const u8,
     pflags: u32,
     arena: std.mem.Allocator,
+    mode: u32 = 0o644,
     handle: []u8 = &.{},
 
     pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
         const self: *OpenWriteCmd = @fieldParentPtr("cmd", cmd);
-        self.handle = try c.sftpOpenWrite(self.path, self.pflags, self.arena);
+        self.handle = try c.sftpOpenWriteMode(self.path, self.pflags, self.mode, self.arena);
     }
 };
 

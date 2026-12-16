@@ -5,7 +5,7 @@ import { currentDir, noteCreatedFile, refreshFiles, revealTreeDir } from "./file
 import { fileSource } from "./file-source.js";
 
 // 下载、归档与上传进度。
-export let uploader = null; // { xhr, url, cancelled }
+export let uploader = null; // { xhrs:Set, cancelled, loaded:Map, total, names }
 
 function download(url, name) {
   const a = document.createElement("a");
@@ -51,8 +51,17 @@ function showUploadProgress(show, fraction, text) {
   uprogText.textContent = text;
 }
 
-// 整文件一次 PUT：服务端写临时文件后原子替换，断线不会留下半截目标文件。
-function uploadOne(file, targetDir, batch) {
+function reportUploadProgress(batch) {
+  let loaded = 0;
+  for (const value of batch.loaded.values()) loaded += value;
+  const total = batch.total || 1;
+  const pct = Math.round(Math.min(1, loaded / total) * 100);
+  const label = batch.names.length === 1 ? batch.names[0] : `${batch.loaded.size}/${batch.names.length}`;
+  showUploadProgress(true, loaded / total, `${label} ${pct}%`);
+}
+
+// 每个文件独立 PUT，服务端写临时文件后原子替换，断线不会留下半截目标文件。
+function uploadOne(file, targetDir, batch, index) {
   return new Promise((resolve, reject) => {
     const epoch = authEpoch;
     const xhr = new XMLHttpRequest();
@@ -62,31 +71,37 @@ function uploadOne(file, targetDir, batch) {
       src.kind === "ssh"
         ? `/api/ssh/fs/upload?conn=${encodeURIComponent(src.conn)}&path=${encodeURIComponent(rel)}`
         : `/api/fs/upload?path=${encodeURIComponent(rel)}`;
-    batch.xhr = xhr;
+    batch.xhrs.add(xhr);
     xhr.open("PUT", url);
     xhr.responseType = "text";
     xhr.timeout = uploadTimeoutMs(file);
-    const total = file.size || 1; // 0 字节文件也不能让进度变成 NaN%
+    const total = Math.max(file.size, 1); // 0 字节文件也不能让进度变成 NaN%
     xhr.upload.onprogress = (ev) => {
       if (!ev.lengthComputable) return;
-      const pct = Math.round((ev.loaded / total) * 100);
-      showUploadProgress(true, ev.loaded / total, `${file.name} ${pct}%`);
+      batch.loaded.set(index, Math.min(ev.loaded, file.size));
+      reportUploadProgress(batch);
     };
+    const done = () => batch.xhrs.delete(xhr);
     xhr.onload = () => {
+      done();
       let data = {};
       try {
         data = JSON.parse(xhr.responseText || "{}");
       } catch (_) {}
-      if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        batch.loaded.set(index, total);
+        reportUploadProgress(batch);
+        return resolve(data);
+      }
       if (xhr.status === 401) {
         if (epoch === authEpoch) showLogin("登录已失效，请重新登录");
         return reject(new Error("unauthorized"));
       }
       reject(new Error(data.error || `HTTP ${xhr.status}`));
     };
-    xhr.onerror = () => reject(new Error("network"));
-    xhr.ontimeout = () => reject(new Error("timeout"));
-    xhr.onabort = () => reject(new Error("cancelled"));
+    xhr.onerror = () => { done(); reject(new Error("network")); };
+    xhr.ontimeout = () => { done(); reject(new Error("timeout")); };
+    xhr.onabort = () => { done(); reject(new Error("cancelled")); };
     xhr.send(file);
   });
 }
@@ -99,7 +114,13 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
     return;
   }
 
-  const batch = { xhr: null, cancelled: false };
+  const batch = {
+    xhrs: new Set(),
+    loaded: new Map(),
+    names: files.map((file) => file.name),
+    total: files.reduce((sum, file) => sum + Math.max(file.size, 1), 0),
+    cancelled: false,
+  };
   uploader = batch;
   let done = 0;
   let failed = 0;
@@ -107,23 +128,24 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
   showUploadProgress(true, 0, "准备上传…");
 
   try {
-    for (const file of files) {
-      if (batch.cancelled) break;
-      if (file.size > upload_limit) {
-        failed++;
-        notice(`${file.name} 超过 64 MiB 上限`, true);
-        continue;
-      }
-      try {
-        await uploadOne(file, targetDir, batch);
-        done++;
-        if (!noteCreatedFile(joinPath(targetDir, file.name), file.size)) cachedAll = false;
-      } catch (err) {
-        failed++;
-        if (err.message !== "cancelled") notice(`上传 ${file.name} 失败: ${err.message}`, true);
-        if (batch.cancelled) break;
-      }
-    }
+    await Promise.all(
+      files.map(async (file, index) => {
+        if (batch.cancelled) return;
+        if (file.size > upload_limit) {
+          failed++;
+          notice(`${file.name} 超过 64 MiB 上限`, true);
+          return;
+        }
+        try {
+          await uploadOne(file, targetDir, batch, index);
+          done++;
+          if (!noteCreatedFile(joinPath(targetDir, file.name), file.size)) cachedAll = false;
+        } catch (err) {
+          failed++;
+          if (err.message !== "cancelled") notice(`上传 ${file.name} 失败: ${err.message}`, true);
+        }
+      })
+    );
   } finally {
     uploader = null;
     showUploadProgress(false, 0, "");
