@@ -12,8 +12,9 @@ const cookie = login.headers.get('set-cookie').split(';')[0];
 const { ticket } = await (await fetch(BASE + '/api/auth/ticket', { method: 'POST', headers: { cookie } })).json();
 const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws?ticket=${ticket}&ssh=${encodeURIComponent(SSH_ALIAS)}&offset=0`);
 ws.binaryType = 'arraybuffer';
-let bytes = 0, frames = 0;
+let bytes = 0, frames = 0, closed = false, readyReject = null;
 const ready = new Promise((resolve, reject) => {
+  readyReject = reject;
   const timer = setTimeout(() => reject(new Error('ready timeout')), 20000);
   ws.onopen = () => ws.send(JSON.stringify({ t: 'password', password: SSH_PW }));
   ws.onmessage = (ev) => {
@@ -26,15 +27,23 @@ const ready = new Promise((resolve, reject) => {
   };
   ws.onerror = () => reject(new Error('ws error'));
 });
+ws.addEventListener('close', (ev) => {
+  closed = true;
+  if (readyReject) readyReject(new Error(`ws closed ${ev.code}`));
+});
 const s = await ready;
+readyReject = null;
 ws.send(JSON.stringify({ t: 'resize', cols: 120, rows: 40 }));
 await new Promise(r => setTimeout(r, 300));
 bytes = 0; frames = 0;
 const start = Date.now();
 ws.send(new TextEncoder().encode('base64 /dev/zero | head -c ' + MB + '\n'));
 const limit = Date.now() + 60000;
-while (bytes < MB && Date.now() < limit) await new Promise(r => setTimeout(r, 20));
+while (bytes < MB && Date.now() < limit && !closed) await new Promise(r => setTimeout(r, 20));
 const sec = (Date.now() - start) / 1000;
-console.log(JSON.stringify({ session: s.session, bytes, frames, seconds: +sec.toFixed(3), mbps: +(bytes / 1048576 / sec).toFixed(2) }));
+console.log(JSON.stringify({ session: s.session, bytes, frames, seconds: +sec.toFixed(3), mbps: +(bytes / 1048576 / sec).toFixed(2), closed }));
 ws.close();
-if (bytes < MB) process.exit(1);
+if (bytes < MB) {
+  console.error(closed ? 'websocket closed before benchmark completed' : 'benchmark timed out');
+  process.exit(1);
+}
