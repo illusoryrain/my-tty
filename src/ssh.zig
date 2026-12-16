@@ -248,13 +248,21 @@ pub fn listHosts(
 ) !void {
     const path = try configPath(io, gpa, environ);
     defer gpa.free(path);
+    return listHostsFromPath(io, gpa, path, out);
+}
 
+/// 已解析出配置文件路径时直接读取，避免 HTTP 列表接口解析两次 home。
+pub fn listHostsFromPath(
+    io: Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    out: *std.ArrayList([]const u8),
+) !void {
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     defer gpa.free(data);
-
     try parseHosts(gpa, data, out);
 }
 

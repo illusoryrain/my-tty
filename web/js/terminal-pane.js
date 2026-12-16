@@ -323,6 +323,7 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     lastRx: 0,
     hbTimer: null,
     retryTimer: null,
+    cwdTimer: null,
     retryAttempt: 0,
     retryable: true,
     authStopped: false,
@@ -410,6 +411,10 @@ export function removePane(pane, respawn = true) {
   if (pane.retryTimer) {
     clearTimeout(pane.retryTimer);
     pane.retryTimer = null;
+  }
+  if (pane.cwdTimer) {
+    clearTimeout(pane.cwdTimer);
+    pane.cwdTimer = null;
   }
   if (pane.ws) {
     // 显式关闭分屏 = 结束这个会话；页面刷新/断网不会发这条消息。

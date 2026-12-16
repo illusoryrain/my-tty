@@ -13,13 +13,13 @@ pub fn download(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     if (rel.len == 0) return respond.fail(request, arena, .bad_request, "invalid_path");
 
     const abs = paths.resolveExisting(io, arena, rel) catch |err| return respond.failMapped(request, arena, err);
-    const st = Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |err|
-        return respond.failMapped(request, arena, err);
-    if (st.kind != .file) return respond.fail(request, arena, .bad_request, "not_a_file");
-
-    var file = Dir.cwd().openFile(io, abs, .{ .mode = .read_only, .follow_symlinks = false }) catch |err|
-        return respond.failMapped(request, arena, err);
+    var file = Dir.cwd().openFile(io, abs, .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
+        error.IsDir => return respond.fail(request, arena, .bad_request, "not_a_file"),
+        else => return respond.failMapped(request, arena, err),
+    };
     defer file.close(io);
+    const st = file.stat(io) catch |err| return respond.failMapped(request, arena, err);
+    if (st.kind != .file) return respond.fail(request, arena, .bad_request, "not_a_file");
 
     const name = paths.basename(rel);
     var disposition_buf: [paths.max_disposition_bytes]u8 = undefined;

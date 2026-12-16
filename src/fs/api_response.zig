@@ -64,6 +64,7 @@ fn respondJsonKeepAlive(
     // 约 131 KiB -> 20 KiB。压缩失败或反而更大时回退明文。
     var body: []const u8 = out.written();
     var gzipped: ?[]u8 = null;
+    defer if (gzipped) |buf| alloc.free(buf);
     if (body.len >= min_json_gzip_bytes and http_request.acceptsGzip(request)) {
         if (compression.gzipAlloc(alloc, body) catch null) |buf| {
             if (buf.len < body.len) {

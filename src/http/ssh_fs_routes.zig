@@ -246,6 +246,7 @@ const PrepareWriteCmd = struct {
     exclusive: bool,
     resolved: []const u8 = &.{},
     mode: u32 = 0o644,
+    existing_size: ?u64 = null,
 
     pub fn run(cmd: *ssh_conn.Command, c: *ssh_conn.Conn) anyerror!void {
         const self: *PrepareWriteCmd = @fieldParentPtr("cmd", cmd);
@@ -272,15 +273,19 @@ const PrepareWriteCmd = struct {
             if (target_kind == 0o040000) return error.IsDir;
             if (target_kind != 0o100000) return error.NotRegular;
             self.resolved = try self.arena.dupe(u8, real);
+            self.existing_size = target.size;
             if (target.flags & sftp.AttrFlags.PERMISSIONS != 0) self.mode = target.perms & 0o7777;
         } else if (kind == 0o100000) {
             self.resolved = self.path;
+            self.existing_size = st.size;
             if (st.flags & sftp.AttrFlags.PERMISSIONS != 0) self.mode = st.perms & 0o7777;
         } else {
             return error.NotRegular;
         }
         if (self.base.len > 0) {
-            const current = c.sftpRead(self.resolved, self.max_read, self.arena) catch return error.ModifiedOnDisk;
+            const size = self.existing_size orelse 0;
+            if (size > self.max_read) return error.ModifiedOnDisk;
+            const current = c.sftpRead(self.resolved, @intCast(size), self.arena) catch return error.ModifiedOnDisk;
             const version = content_hash.contentVersion(current);
             if (!std.mem.eql(u8, &version, self.base)) return error.ModifiedOnDisk;
         }
@@ -564,15 +569,8 @@ fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u
     if (rel.len == 0) return respond.fail(request, arena, .bad_request, "invalid_path");
     const abs = try absolutize(arena, rel);
 
-    var stat = ssh_session.StatCmd{ .cmd = .{ .run = ssh_session.StatCmd.run }, .path = abs };
-    try ctx.conn.submit(&stat.cmd);
-    if (!std.mem.eql(u8, kindOf(stat.attrs.perms), "file"))
-        return respond.fail(request, arena, .bad_request, "not_a_file");
-    if (stat.attrs.size > limits.max_upload)
-        return respond.fail(request, arena, .payload_too_large, "file_too_large");
-
-    var open = ssh_session.OpenReadCmd{
-        .cmd = .{ .run = ssh_session.OpenReadCmd.run },
+    var open = ssh_session.OpenReadStatCmd{
+        .cmd = .{ .run = ssh_session.OpenReadStatCmd.run },
         .path = abs,
         .arena = arena,
     };
@@ -582,6 +580,10 @@ fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u
         var close = ssh_session.CloseHandleCmd{ .cmd = .{ .run = ssh_session.CloseHandleCmd.run }, .handle = open.handle };
         ctx.conn.submit(&close.cmd) catch {};
     };
+    if (!std.mem.eql(u8, kindOf(open.attrs.perms), "file"))
+        return respond.fail(request, arena, .bad_request, "not_a_file");
+    if (open.attrs.size > limits.max_upload)
+        return respond.fail(request, arena, .payload_too_large, "file_too_large");
 
     var disposition_buf: [fs_paths.max_disposition_bytes]u8 = undefined;
     const disposition = fs_paths.contentDisposition(&disposition_buf, fs_paths.basename(rel));
@@ -594,7 +596,7 @@ fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u
 
     var stream_buf: [64 * 1024]u8 = undefined;
     var body = try request.respondStreaming(&stream_buf, .{
-        .content_length = stat.attrs.size,
+        .content_length = open.attrs.size,
         .respond_options = .{
             .extra_headers = &headers,
             .keep_alive = respond.keepAliveForRequest(request),
@@ -604,8 +606,8 @@ fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u
     // 流式读取：每块走完整 SSH 通道窗口，不再把最多 64 MiB 的文件读进 arena。
     const chunk = try arena.alloc(u8, stream_chunk_bytes);
     var offset: u64 = 0;
-    while (offset < stat.attrs.size) {
-        const want: usize = @intCast(@min(stat.attrs.size - offset, chunk.len));
+    while (offset < open.attrs.size) {
+        const want: usize = @intCast(@min(open.attrs.size - offset, chunk.len));
         var rc = ssh_session.ReadAtCmd{
             .cmd = .{ .run = ssh_session.ReadAtCmd.run },
             .handle = open.handle,

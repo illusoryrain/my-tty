@@ -18,8 +18,8 @@ pub fn uploadSingle(io: Io, arena: Allocator, rel: []const u8, request: *http.Se
     }
 
     const abs = paths.resolveWriteTarget(io, arena, rel) catch |err| return respond.failMapped(request, arena, err);
-    try metadata.ensureRegularOrMissing(io, arena, request, abs);
     const meta = metadata.existingMeta(io, arena, abs) catch |err| switch (err) {
+        error.NotRegular => return respond.fail(request, arena, .bad_request, "not_a_file"),
         error.MetadataUnsafe => return respond.fail(request, arena, .conflict, "metadata_unsafe"),
         else => return respond.failMapped(request, arena, err),
     };

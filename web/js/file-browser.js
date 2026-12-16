@@ -49,15 +49,16 @@ function cacheDelete(path) {
   const prev = treeChildren.get(path);
   if (!prev) return;
   cachedEntries -= prev.entries.length;
-  cachedBytes -= dataCost(prev);
+  cachedBytes -= prev.cost;
   treeChildren.delete(path);
 }
 
 function cacheSet(path, data) {
   cacheDelete(path);
+  data.cost = dataCost(data);
   treeChildren.set(path, data);
   cachedEntries += data.entries.length;
-  cachedBytes += dataCost(data);
+  cachedBytes += data.cost;
 }
 
 function evictTreePath(path) {
@@ -440,13 +441,23 @@ export function rebaseTree(oldPath, newPath) {
   }
 }
 
-function sortCachedEntries(entries) {
-  entries.sort((a, b) => {
-    const aDir = a.kind === "directory";
-    const bDir = b.kind === "directory";
-    if (aDir !== bDir) return aDir ? -1 : 1;
-    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-  });
+function entryLess(a, b) {
+  const aDir = a.kind === "directory";
+  const bDir = b.kind === "directory";
+  if (aDir !== bDir) return aDir;
+  return a.name < b.name;
+}
+
+// 目录缓存始终有序；只插入一行时做二分定位，避免每次上传/新建/重命名都排序整目录。
+function insertSortedEntry(entries, entry) {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entryLess(entry, entries[mid])) hi = mid;
+    else lo = mid + 1;
+  }
+  entries.splice(lo, 0, entry);
 }
 
 function cachedParentInfo(path) {
@@ -461,10 +472,8 @@ function upsertCachedEntry(path, kind, size) {
   const info = cachedParentInfo(path);
   if (!info) return false;
   const entries = info.data.entries.slice();
-  const entry = { name: info.name, kind, size };
-  if (info.index >= 0) entries[info.index] = entry;
-  else entries.push(entry);
-  sortCachedEntries(entries);
+  if (info.index >= 0) entries.splice(info.index, 1);
+  insertSortedEntry(entries, { name: info.name, kind, size });
   cacheSet(info.parent, { entries, truncated: info.data.truncated });
   treeDirty = true;
   scheduleRender();
@@ -518,15 +527,13 @@ export function noteRenamedEntry(oldPath, newPath, isDir) {
     const entries = oldInfo.data.entries.filter(
       (entry, i) => i !== oldInfo.index && entry.name !== newInfo.name
     );
-    entries.push(moved);
-    sortCachedEntries(entries);
+    insertSortedEntry(entries, moved);
     cacheSet(oldInfo.parent, { entries, truncated: oldInfo.data.truncated });
   } else {
     const oldEntries = oldInfo.data.entries.filter((_, i) => i !== oldInfo.index);
     cacheSet(oldInfo.parent, { entries: oldEntries, truncated: oldInfo.data.truncated });
     const newEntries = newInfo.data.entries.filter((entry) => entry.name !== newInfo.name);
-    newEntries.push(moved);
-    sortCachedEntries(newEntries);
+    insertSortedEntry(newEntries, moved);
     cacheSet(newInfo.parent, { entries: newEntries, truncated: newInfo.data.truncated });
   }
   treeDirty = true;
@@ -672,36 +679,39 @@ function renderTree() {
   const offset = oldIndex >= 0 ? oldIndex * rowHeight - fileList.scrollTop : 0;
   const visible = oldIndex >= 0 && offset >= -rowHeight && offset <= fileList.clientHeight;
   ensureFlat();
+  let scrollTop = fileList.scrollTop;
   if (visible) {
     const newIndex = selectedIndex();
-    if (newIndex >= 0) fileList.scrollTop = Math.max(0, newIndex * rowHeight - offset);
+    if (newIndex >= 0) scrollTop = Math.max(0, newIndex * rowHeight - offset);
   }
-  renderWindow(true);
+  renderWindow(true, scrollTop);
 }
 
 /// 渲染 [start, end) 这一段行；上下用等高占位行补齐总高度。
-export function renderWindow(force) {
+/// 目标滚动位置可能是虚拟列表新高度尚未写入 DOM 时算出来的，所以先换行，
+/// 再把目标位置写进 scrollTop，避免浏览器按旧高度把它夹回 0。
+export function renderWindow(force, targetScrollTop) {
   ensureFlat();
   const rowHeight = treeRowHeight();
   const total = flatRows.length;
   const viewport = fileList.clientHeight;
   const overscan = 20;
-  const start = Math.max(0, Math.min(total, Math.floor(fileList.scrollTop / rowHeight) - overscan));
+  const want = targetScrollTop === undefined ? fileList.scrollTop : targetScrollTop;
+  const start = Math.max(0, Math.min(total, Math.floor(want / rowHeight) - overscan));
   const end = Math.max(
     start,
-    Math.min(total, Math.ceil((fileList.scrollTop + viewport) / rowHeight) + overscan)
+    Math.min(total, Math.ceil((want + viewport) / rowHeight) + overscan)
   );
   if (!force && start === windowStart && end === windowEnd) return;
   windowStart = start;
   windowEnd = end;
 
-  const scrollTop = fileList.scrollTop;
   const fragment = document.createDocumentFragment();
   if (start > 0) fragment.append(spacerNode(start * rowHeight));
   for (let i = start; i < end; i += 1) fragment.append(rowNode(flatRows[i]));
   if (end < total) fragment.append(spacerNode((total - end) * rowHeight));
   fileList.replaceChildren(fragment);
-  fileList.scrollTop = scrollTop;
+  fileList.scrollTop = want;
   pruneRowCache();
 }
 
@@ -834,18 +844,17 @@ export function scrollTreeToSelected(alignTop = false) {
   if (index < 0) return;
   const padTop = parseFloat(getComputedStyle(fileList).paddingTop) || 0;
   const top = padTop + index * rowHeight;
+  let targetTop = fileList.scrollTop;
   if (alignTop) {
     // cwd 同步时把目标放到列表最顶部，下面直接露出目录内容。
-    fileList.scrollTop = top;
+    targetTop = top;
   } else {
     const viewTop = fileList.scrollTop;
     const viewBottom = viewTop + fileList.clientHeight;
-    if (top < viewTop) fileList.scrollTop = top;
-    else if (top + rowHeight > viewBottom) {
-      fileList.scrollTop = top + rowHeight - fileList.clientHeight;
-    }
+    if (top < viewTop) targetTop = top;
+    else if (top + rowHeight > viewBottom) targetTop = top + rowHeight - fileList.clientHeight;
   }
-  renderWindow(true);
+  renderWindow(true, targetTop);
 }
 
 // 滚动只换窗口；同一个动画帧里的多次滚动事件只处理一次。

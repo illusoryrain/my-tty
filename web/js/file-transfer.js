@@ -52,8 +52,7 @@ function showUploadProgress(show, fraction, text) {
 }
 
 function reportUploadProgress(batch) {
-  let loaded = 0;
-  for (const value of batch.loaded.values()) loaded += value;
+  const loaded = batch.loadedTotal;
   const total = batch.total || 1;
   const pct = Math.round(Math.min(1, loaded / total) * 100);
   const label = batch.names.length === 1 ? batch.names[0] : `${batch.loaded.size}/${batch.names.length}`;
@@ -78,7 +77,11 @@ function uploadOne(file, targetDir, batch, index) {
     const total = Math.max(file.size, 1); // 0 字节文件也不能让进度变成 NaN%
     xhr.upload.onprogress = (ev) => {
       if (!ev.lengthComputable) return;
-      batch.loaded.set(index, Math.min(ev.loaded, file.size));
+      const prev = batch.loaded.get(index) || 0;
+      const next = Math.min(ev.loaded, file.size);
+      if (next === prev) return;
+      batch.loaded.set(index, next);
+      batch.loadedTotal += next - prev;
       reportUploadProgress(batch);
     };
     const done = () => batch.xhrs.delete(xhr);
@@ -89,7 +92,9 @@ function uploadOne(file, targetDir, batch, index) {
         data = JSON.parse(xhr.responseText || "{}");
       } catch (_) {}
       if (xhr.status >= 200 && xhr.status < 300) {
+        const prev = batch.loaded.get(index) || 0;
         batch.loaded.set(index, total);
+        batch.loadedTotal += Math.max(0, total - prev);
         reportUploadProgress(batch);
         return resolve(data);
       }
@@ -117,6 +122,7 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
   const batch = {
     xhrs: new Set(),
     loaded: new Map(),
+    loadedTotal: 0,
     names: files.map((file) => file.name),
     total: files.reduce((sum, file) => sum + Math.max(file.size, 1), 0),
     cancelled: false,

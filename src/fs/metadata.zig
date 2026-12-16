@@ -82,7 +82,7 @@ pub fn existingMeta(io: Io, alloc: Allocator, abs: []const u8) !?FileMeta {
         .NOFOLLOW = true,
     }, 0) catch |err| switch (err) {
         error.FileNotFound => return null,
-        error.SymLinkLoop => return error.MetadataUnsafe,
+        error.SymLinkLoop, error.IsDir => return error.NotRegular,
         else => return err,
     };
     var file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
@@ -96,7 +96,7 @@ pub fn existingMeta(io: Io, alloc: Allocator, abs: []const u8) !?FileMeta {
         .GID = true,
     }, &stx);
     if (posix.errno(rc) != .SUCCESS) return error.MetadataUnsafe;
-    if (!linux.S.ISREG(stx.mode)) return error.MetadataUnsafe;
+    if (!linux.S.ISREG(stx.mode)) return error.NotRegular;
     if (stx.nlink > 1 or stx.uid != linux.geteuid()) return error.MetadataUnsafe;
 
     return .{

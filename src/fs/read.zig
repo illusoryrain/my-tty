@@ -15,15 +15,19 @@ pub fn read(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     if (rel.len == 0) return respond.fail(request, arena, .bad_request, "invalid_path");
     const abs = paths.resolveExisting(io, arena, rel) catch |err| return respond.failMapped(request, arena, err);
 
-    const st = Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |err|
+    const file = Dir.cwd().openFile(io, abs, .{ .mode = .read_only, .follow_symlinks = false }) catch |err|
         return respond.failMapped(request, arena, err);
+    defer file.close(io);
+    const st = file.stat(io) catch |err| return respond.failMapped(request, arena, err);
     if (st.kind != .file) return respond.fail(request, arena, .bad_request, "not_a_file");
     if (st.size > limits.max_read) return respond.fail(request, arena, .payload_too_large, "file_too_large");
 
-    // .limited(N) 在恰好 N 字节时也会报 StreamTooLong，所以留 1 字节余量；
-    // 超过 limits.max_read 的真实文件仍然拒绝。
-    const bytes = Dir.cwd().readFileAlloc(io, abs, arena, .limited(limits.max_read + 1)) catch |err| switch (err) {
+    // 直接读已打开的 fd，不再 stat 后再按路径 open 一次。
+    var file_buf: [64 * 1024]u8 = undefined;
+    var file_reader = file.reader(io, &file_buf);
+    const bytes = file_reader.interface.allocRemaining(arena, .limited(limits.max_read + 1)) catch |err| switch (err) {
         error.StreamTooLong => return respond.fail(request, arena, .payload_too_large, "file_too_large"),
+        error.OutOfMemory => return respond.fail(request, arena, .internal_server_error, "out_of_memory"),
         else => return respond.failMapped(request, arena, err),
     };
     if (std.mem.indexOfScalar(u8, bytes, 0) != null or !std.unicode.utf8ValidateSlice(bytes))

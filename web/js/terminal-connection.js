@@ -498,9 +498,13 @@ export function sendInput(pane, data) {
     }
   }
   // 用户执行完一条命令（回车）后主动对一次 cwd：pwd/cd 都能立刻同步文件树，
-  // 不需要等服务端 500ms 的轮询。
+  // 不需要等服务端 500ms 的轮询。粘贴多行脚本时只合并发一次。
   if (data.includes("\r") || data.includes("\n")) {
-    setTimeout(() => requestCwd(pane), 100);
+    if (pane.cwdTimer) clearTimeout(pane.cwdTimer);
+    pane.cwdTimer = setTimeout(() => {
+      pane.cwdTimer = null;
+      requestCwd(pane);
+    }, 100);
   }
 }
 

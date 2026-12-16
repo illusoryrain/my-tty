@@ -34,7 +34,7 @@ pub fn handleHosts(
             for (hosts.items) |host| gpa.free(host);
             hosts.deinit(gpa);
         }
-        ssh.listHosts(io, gpa, cfg.environ, &hosts) catch
+        ssh.listHostsFromPath(io, gpa, config_path, &hosts) catch
             return api_response.respondStatic(request, .internal_server_error, "{\"error\":\"ssh_config\"}\n");
         return api_response.respondJson(request, gpa, .ok, .{ .path = rel, .hosts = hosts.items });
     }

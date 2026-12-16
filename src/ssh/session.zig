@@ -229,6 +229,21 @@ pub const OpenReadCmd = struct {
     }
 };
 
+pub const OpenReadStatCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    arena: std.mem.Allocator,
+    handle: []u8 = &.{},
+    attrs: sftp.Attrs = .{},
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *OpenReadStatCmd = @fieldParentPtr("cmd", cmd);
+        const info = try c.sftpOpenReadWithStat(self.path, self.arena);
+        self.handle = info.handle;
+        self.attrs = info.attrs;
+    }
+};
+
 pub const ReadAtCmd = struct {
     cmd: conn_mod.Command,
     handle: []const u8,

@@ -291,6 +291,27 @@ fn keyboardOnce(c: *conn_mod.Conn, user: []const u8, password: ?[]const u8, prom
     return .success;
 }
 
+fn collectKnownHostsPaths(
+    io: Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    cfg: *const config.Resolved,
+    files: *std.ArrayList([]const u8),
+) !void {
+    if (cfg.user_known_hosts.items.len > 0) {
+        for (cfg.user_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
+    } else if (!cfg.user_known_hosts_none) {
+        const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
+        defer alloc.free(home);
+        try files.append(alloc, try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home}));
+    }
+    if (cfg.global_known_hosts.items.len > 0) {
+        for (cfg.global_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
+    } else if (!cfg.global_known_hosts_none) {
+        try files.append(alloc, try alloc.dupe(u8, "/etc/ssh/ssh_known_hosts"));
+    }
+}
+
 fn verifyHostKey(
     io: Io,
     alloc: std.mem.Allocator,
@@ -306,19 +327,7 @@ fn verifyHostKey(
         for (files.items) |p| alloc.free(p);
         files.deinit(alloc);
     }
-
-    if (cfg.user_known_hosts.items.len > 0) {
-        for (cfg.user_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
-    } else if (!cfg.user_known_hosts_none) {
-        const home = pty.resolveHome(io, alloc, environ) catch return error.ConfigUnreadable;
-        defer alloc.free(home);
-        try files.append(alloc, try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home}));
-    }
-    if (cfg.global_known_hosts.items.len > 0) {
-        for (cfg.global_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
-    } else if (!cfg.global_known_hosts_none) {
-        try files.append(alloc, try alloc.dupe(u8, "/etc/ssh/ssh_known_hosts"));
-    }
+    try collectKnownHostsPaths(io, alloc, environ, cfg, &files);
 
     const verdict = known_hosts.check(io, alloc, files.items, name, port, c.host_key) catch .unknown;
 
@@ -714,18 +723,10 @@ pub fn probe(
         for (files.items) |p| alloc.free(p);
         files.deinit(alloc);
     }
-    if (cfg.user_known_hosts.items.len > 0) {
-        for (cfg.user_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
-    } else if (!cfg.user_known_hosts_none) {
-        const home = pty.resolveHome(io, alloc, environ) catch return .{ .failed = "无法读取 ~/.ssh" };
-        defer alloc.free(home);
-        try files.append(alloc, try std.fmt.allocPrint(alloc, "{s}/.ssh/known_hosts", .{home}));
-    }
-    if (cfg.global_known_hosts.items.len > 0) {
-        for (cfg.global_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
-    } else if (!cfg.global_known_hosts_none) {
-        try files.append(alloc, try alloc.dupe(u8, "/etc/ssh/ssh_known_hosts"));
-    }
+    collectKnownHostsPaths(io, alloc, environ, &cfg, &files) catch |err| switch (err) {
+        error.ConfigUnreadable => return .{ .failed = "无法读取 ~/.ssh" },
+        else => return err,
+    };
 
     const name = cfg.host_key_alias orelse cfg.host_name;
     if (c.host_ca.len > 0) {
