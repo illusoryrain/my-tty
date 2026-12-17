@@ -439,10 +439,23 @@ pub fn pump(s: *Session) void {
             if (session.attachment != null) session.last_activity_ns = session.now();
             if (session.attachment) |att| {
                 if (att.alive.load(.acquire)) {
-                    att.sendRaw(data, .binary) catch {
-                        att.alive.store(false, .release);
-                        att.stream.shutdown(io, .both) catch {};
-                    };
+                    while (true) {
+                        att.sendRaw(data, .binary) catch |err| switch (err) {
+                            error.QueueFull => {
+                                session.mutex.unlock(io);
+                                Io.sleep(io, Io.Duration.fromMilliseconds(1), .real) catch {};
+                                session.mutex.lockUncancelable(io);
+                                if (session.attachment != att) break;
+                                continue;
+                            },
+                            else => {
+                                att.alive.store(false, .release);
+                                att.stream.shutdown(io, .both) catch {};
+                                break;
+                            },
+                        };
+                        break;
+                    }
                 }
             }
             session.mutex.unlock(io);

@@ -1276,7 +1276,7 @@ pub const Conn = struct {
 
     /// 批量解析目录里的符号链接目标类型：把 STAT 请求按通道窗口流水线发出去，
     /// 避免每个符号链接各走一次 submit/SFTP 往返。解析失败的条目保持原样。
-    fn resolveSymlinks(self: *Conn, path: []const u8, entries: []sftp.Name) !void {
+    pub fn resolveSymlinks(self: *Conn, path: []const u8, entries: []sftp.Name) !void {
         var symlink_count: usize = 0;
         for (entries) |entry| {
             if ((entry.attrs.perms & 0o170000) == 0o120000) symlink_count += 1;
@@ -1414,7 +1414,6 @@ pub const Conn = struct {
         self.sftpCloseHandle(handle_copy) catch {};
         if (failed) |err| return err;
 
-        try self.resolveSymlinks(path, out.items);
         return out.items;
     }
 

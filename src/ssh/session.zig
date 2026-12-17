@@ -76,6 +76,7 @@ pub const ListCmd = struct {
     pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
         const self: *ListCmd = @fieldParentPtr("cmd", cmd);
         self.names = try c.sftpList(self.path, self.arena, self.max_entries);
+        try c.resolveSymlinks(self.path, self.names);
     }
 };
 
@@ -168,6 +169,33 @@ pub const DeleteCmd = struct {
         try c.sftpOp(if (self.is_dir) sftp.FXP.RMDIR else sftp.FXP.REMOVE, self.path);
     }
 };
+
+pub const DeleteTreeCmd = struct {
+    cmd: conn_mod.Command,
+    path: []const u8,
+    arena: std.mem.Allocator,
+
+    pub fn run(cmd: *conn_mod.Command, c: *conn_mod.Conn) anyerror!void {
+        const self: *DeleteTreeCmd = @fieldParentPtr("cmd", cmd);
+        try deleteTree(c, self.path, self.arena);
+    }
+};
+
+fn deleteTree(c: *conn_mod.Conn, path: []const u8, arena: std.mem.Allocator) anyerror!void {
+    const st = try c.sftpLstat(path);
+    if ((st.perms & 0o170000) != 0o040000) return c.sftpOp(sftp.FXP.REMOVE, path);
+    const entries = try c.sftpList(path, arena, 0);
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.filename, ".") or std.mem.eql(u8, entry.filename, "..")) continue;
+        const child = try std.fmt.allocPrint(arena, "{s}/{s}", .{ path, entry.filename });
+        if ((entry.attrs.perms & 0o170000) == 0o040000) {
+            try deleteTree(c, child, arena);
+        } else {
+            try c.sftpOp(sftp.FXP.REMOVE, child);
+        }
+    }
+    return c.sftpOp(sftp.FXP.RMDIR, path);
+}
 
 pub const RenameCmd = struct {
     cmd: conn_mod.Command,

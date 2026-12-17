@@ -92,11 +92,7 @@ jobs:
         working-directory: tests/browser
         run: |
           npm ci
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
-            npx playwright install-deps chromium
-          else
-            npx playwright install --with-deps chromium
-          fi
+          npx playwright install chromium
       - name: browser tests
         run: ./scripts/browser-test.sh
   ssh-matrix:
@@ -114,8 +110,6 @@ jobs:
           node-version-file: .nvmrc
       - name: start local sshd
         run: |
-          sudo apt-get update
-          sudo apt-get install -y openssh-server
           sudo useradd -m -s /bin/bash sshtest || true
           echo 'sshtest:TestPass123!' | sudo chpasswd
           sudo mkdir -p /run/sshd
@@ -167,9 +161,5 @@ jobs:
           APP=$!
           for i in $(seq 1 50); do curl -fsS http://127.0.0.1:8099/ >/dev/null && break; sleep 0.1; done
           BASE=http://127.0.0.1:8099 MYTTY_PASSWORD=matrix-pass SSH_ALIAS=matrix SSH_PASSWORD='TestPass123!' SSH_USER=sshtest SSH_JUMP_ALIAS=matrix-jump node tests/ssh/matrix.mjs
-          # 基准受 runner 瞬时调度抖动影响，只在每日定时/手动触发时跑；
-          # 普通 push/PR 只跑功能矩阵，避免发布提交被性能波动卡住。
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            BASE=http://127.0.0.1:8099 MYTTY_PASSWORD=matrix-pass SSH_ALIAS=matrix SSH_PASSWORD='TestPass123!' ./scripts/bench.sh
-          fi
+          BASE=http://127.0.0.1:8099 MYTTY_PASSWORD=matrix-pass SSH_ALIAS=matrix SSH_PASSWORD='TestPass123!' ./scripts/bench.sh
           kill "$APP"

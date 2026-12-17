@@ -44,7 +44,7 @@ jobs:
         working-directory: tests/browser
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          npx playwright install chromium
       - name: browser
         run: ./scripts/browser-test.sh
 

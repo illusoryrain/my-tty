@@ -395,10 +395,7 @@ fn simpleOp(
             try ctx.conn.submit(&cmd.cmd);
         },
         .delete => {
-            var stat = ssh_session.LstatCmd{ .cmd = .{ .run = ssh_session.LstatCmd.run }, .path = abs };
-            try ctx.conn.submit(&stat.cmd);
-            const is_dir = std.mem.eql(u8, kindOf(stat.attrs.perms), "directory");
-            var cmd = ssh_session.DeleteCmd{ .cmd = .{ .run = ssh_session.DeleteCmd.run }, .path = abs, .is_dir = is_dir };
+            var cmd = ssh_session.DeleteTreeCmd{ .cmd = .{ .run = ssh_session.DeleteTreeCmd.run }, .path = abs, .arena = arena };
             try ctx.conn.submit(&cmd.cmd);
         },
     }
