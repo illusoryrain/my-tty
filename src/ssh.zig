@@ -322,6 +322,7 @@ pub fn appendHost(
         .fromMode(0o600);
     const file = std.Io.Dir.cwd().createFile(io, path, .{
         .truncate = false,
+        .read = true,
         .permissions = file_perms,
     }) catch return error.ConfigWriteFailed;
     defer file.close(io);

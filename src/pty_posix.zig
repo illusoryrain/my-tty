@@ -517,6 +517,10 @@ pub fn read(handle: Handle, buf: []u8) !usize {
     return posix.read(handle, buf);
 }
 
+pub fn closePseudoConsole(hpc: *anyopaque) void {
+    _ = hpc;
+}
+
 pub fn closeHandle(handle: Handle) void {
     if (handle >= 0) _ = linux.close(handle);
 }

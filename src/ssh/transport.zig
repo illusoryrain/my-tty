@@ -181,19 +181,19 @@ pub const Transport = struct {
             if (n == 0) {
                 rx.mutex.lockUncancelable(rx.io);
                 rx.eof = true;
-                rx.mutex.unlock(rx.io);
                 if (rx.event) |ev| _ = win.SetEvent(ev);
+                rx.mutex.unlock(rx.io);
                 return;
             }
             rx.mutex.lockUncancelable(rx.io);
             rx.buf.appendSlice(rx.gpa, buf[0..n]) catch {
                 rx.eof = true;
-                rx.mutex.unlock(rx.io);
                 if (rx.event) |ev| _ = win.SetEvent(ev);
+                rx.mutex.unlock(rx.io);
                 return;
             };
-            rx.mutex.unlock(rx.io);
             if (rx.event) |ev| _ = win.SetEvent(ev);
+            rx.mutex.unlock(rx.io);
         }
     }
 

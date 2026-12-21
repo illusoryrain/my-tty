@@ -461,11 +461,28 @@ pub fn pump(s: *Session) void {
     }.run;
 
     const is_windows = builtin.os.tag == .windows;
-    outer: while (!s.stopping.load(.acquire)) {
-        const ready = if (is_windows) switch (s.reader.wait(s.io, &s.wake, 500) catch break) {
-            .data => pty.WaitResult.handle,
-            .wake => pty.WaitResult.wake,
-            .timeout => pty.WaitResult.timeout,
+    var close_thread: ?std.Thread = null;
+    outer: while (!s.stopping.load(.acquire) or close_thread != null) {
+        const ready = if (is_windows) blk: {
+            // 本地 ConPTY 的 conhost 不会因 shell 退出自行关闭输出管道；同时等
+            // shell 进程句柄，退出后关闭伪控制台让 conhost 刷出收尾输出并关闭管道。
+            const proc = if (s.remote == null and close_thread == null) s.master.process else null;
+            switch (s.reader.wait(s.io, &s.wake, proc, 500) catch break) {
+                .data => break :blk pty.WaitResult.handle,
+                .wake => break :blk pty.WaitResult.wake,
+                .timeout => break :blk pty.WaitResult.timeout,
+                .process => {
+                    if (s.master.hpc) |h| {
+                        s.master.hpc = null;
+                        if (std.Thread.spawn(.{}, pty.closePseudoConsole, .{h})) |t| {
+                            close_thread = t;
+                        } else |_| {
+                            pty.closePseudoConsole(h);
+                        }
+                    }
+                    break :blk pty.WaitResult.handle;
+                },
+            }
         } else pty.waitHandleEvent(s.io, s.master, &s.wake, 500) catch break;
         switch (ready) {
             .timeout => {
@@ -473,7 +490,13 @@ pub fn pump(s: *Session) void {
                 if (idle_ticks % 2 == 1) refreshCwd(s, false);
                 continue;
             },
-            .wake => break,
+            .wake => {
+                if (close_thread != null) {
+                    s.wake.drain();
+                    continue;
+                }
+                break;
+            },
             .handle => {},
         }
         idle_ticks = 0;
@@ -511,6 +534,7 @@ pub fn pump(s: *Session) void {
             refreshCwd(s, false);
         }
     }
+    if (close_thread) |t| t.join();
 
     const io = s.io;
     s.mutex.lockUncancelable(io);

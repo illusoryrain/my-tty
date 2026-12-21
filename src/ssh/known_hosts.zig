@@ -209,7 +209,7 @@ fn appendLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const 
     defer alloc.free(line);
 
     _ = std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path) orelse ".") catch {};
-    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true });
     defer f.close(io);
     const end = try f.stat(io);
     try f.writePositionalAll(io, line, end.size);

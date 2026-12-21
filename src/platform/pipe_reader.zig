@@ -11,7 +11,7 @@ const Waker = @import("waker.zig").Waker;
 const is_windows = builtin.os.tag == .windows;
 const ring_bytes = 64 * 1024;
 
-pub const WaitResult = enum { data, wake, timeout };
+pub const WaitResult = enum { data, wake, timeout, process };
 
 pub const PipeReader = if (is_windows) struct {
     state: ?*State = null,
@@ -106,12 +106,13 @@ pub const PipeReader = if (is_windows) struct {
         return st.data_event;
     }
 
-    pub fn wait(self: *PipeReader, io: Io, waker: *Waker, timeout_ms: i32) !WaitResult {
+    pub fn wait(self: *PipeReader, io: Io, waker: *Waker, process: ?win.HANDLE, timeout_ms: i32) !WaitResult {
         _ = io;
         const st = self.state orelse return .timeout;
-        var handles: [2]win.HANDLE = undefined;
+        var handles: [3]win.HANDLE = undefined;
         var count: win.DWORD = 0;
         var wake_index: ?win.DWORD = null;
+        var process_index: ?win.DWORD = null;
         if (waker.event) |ev| {
             wake_index = count;
             handles[count] = ev;
@@ -120,6 +121,11 @@ pub const PipeReader = if (is_windows) struct {
         const data_index = count;
         handles[count] = st.data_event;
         count += 1;
+        if (process) |ph| {
+            process_index = count;
+            handles[count] = ph;
+            count += 1;
+        }
         const wait_ms: win.DWORD = if (timeout_ms < 0) win.INFINITE else @intCast(timeout_ms);
         const rc = win.WaitForMultipleObjects(count, &handles, .FALSE, wait_ms);
         if (rc == win.WAIT_TIMEOUT) return .timeout;
@@ -127,6 +133,9 @@ pub const PipeReader = if (is_windows) struct {
             if (rc == win.WAIT_OBJECT_0 + wi) return .wake;
         }
         if (rc == win.WAIT_OBJECT_0 + data_index) return .data;
+        if (process_index) |pi| {
+            if (rc == win.WAIT_OBJECT_0 + pi) return .process;
+        }
         return error.WaitFailed;
     }
 

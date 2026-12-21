@@ -219,7 +219,7 @@ fn buildEnvironmentBlock(alloc: std.mem.Allocator, shell: []const u8, home: []co
         defer alloc.free(item);
         const w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, item);
         defer alloc.free(w);
-        try out.appendSlice(alloc, w[0 .. w.len - 1]);
+        try out.appendSlice(alloc, w);
         try out.append(alloc, 0);
     }
     try out.append(alloc, 0);
@@ -273,6 +273,12 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
 
     var si = std.mem.zeroes(win.STARTUPINFOEXW);
     si.StartupInfo.cb = @sizeOf(win.STARTUPINFOEXW);
+    // 显式清空标准句柄：否则父进程被重定向的 stdin/stdout 会被复制给子进程，
+    // 子进程输出不经过 ConPTY，终端里只能看到 conhost 的输入回显。
+    si.StartupInfo.dwFlags = win.STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = win.INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdOutput = win.INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdError = win.INVALID_HANDLE_VALUE;
     si.lpAttributeList = attr_ptr;
     var pi: win.PROCESS_INFORMATION = undefined;
     const ok = win.CreateProcessW(
@@ -447,6 +453,10 @@ pub fn releaseHandle(handle: Handle, child: ProcessId) void {
     if (handle.job) |j| win.CloseHandle(j);
 }
 
+pub fn closePseudoConsole(hpc: win.HPCON) void {
+    win.ClosePseudoConsole(hpc);
+}
+
 pub fn closeHandle(handle: Handle) void {
     switch (handle.kind) {
         .invalid => {},
@@ -513,7 +523,7 @@ pub fn readCwd(io: Io, handle: Handle, child: ProcessId, buf: []u8) ?usize {
         return null;
     var len: u16 = 0;
     @memcpy(std.mem.asBytes(&len), &raw_len);
-    if (len == 0 or len > std.fs.max_path_bytes * 2) return null;
+    if (len == 0 or len > std.fs.max_path_bytes * 2 or (len & 1) != 0) return null;
 
     var path_ptr: usize = 0;
     if (!win.ReadProcessMemory(process, @ptrFromInt(params + buffer_off), &path_ptr, @sizeOf(usize), null).toBool())
@@ -521,9 +531,8 @@ pub fn readCwd(io: Io, handle: Handle, child: ProcessId, buf: []u8) ?usize {
     if (path_ptr == 0) return null;
 
     var wide: [std.fs.max_path_bytes]u16 = undefined;
-    const byte_len: usize = @as(usize, len) * 2;
-    if (byte_len > wide.len * 2) return null;
-    const nbytes = byte_len;
+    // UNICODE_STRING.Length 是字节数，不是 UTF-16 码元数。
+    const nbytes: usize = len;
     if (!win.ReadProcessMemory(process, @ptrFromInt(path_ptr), &wide, nbytes, null).toBool())
         return null;
     const utf8 = std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, wide[0 .. nbytes / 2]) catch return null;

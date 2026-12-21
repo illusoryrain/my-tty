@@ -494,7 +494,7 @@ fn authenticateIdentities(
                             return s.a.sign(s.arena, s.key_blob, data, s.rsa);
                         }
                     };
-                    var sctx = S{ .a = a, .arena = arena, .key_blob = id.blob, .rsa = std.mem.eql(u8, algo, "rsa-sha2-256") };
+                    var sctx = S{ .a = a, .arena = c.alloc, .key_blob = id.blob, .rsa = std.mem.eql(u8, algo, "rsa-sha2-256") };
                     c.authPublicKeyBlob(user, id.blob, algo, algo, &sctx, S.sign) catch |err| switch (err) {
                         error.AuthRejected => {
                             if (c.authPartial()) return .partial;

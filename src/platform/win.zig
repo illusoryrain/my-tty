@@ -10,6 +10,7 @@ pub const LPCWSTR = windows.LPCWSTR;
 pub const LPVOID = windows.LPVOID;
 pub const SECURITY_ATTRIBUTES = windows.SECURITY_ATTRIBUTES;
 pub const STARTUPINFOW = windows.STARTUPINFOW;
+pub const STARTF_USESTDHANDLES = windows.STARTF_USESTDHANDLES;
 pub const INVALID_HANDLE_VALUE = windows.INVALID_HANDLE_VALUE;
 pub const CloseHandle = windows.CloseHandle;
 pub const GetCurrentProcess = windows.GetCurrentProcess;

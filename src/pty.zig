@@ -20,6 +20,7 @@ pub const reap = impl.reap;
 pub const resolveHome = impl.resolveHome;
 pub const createDuplex = impl.createDuplex;
 pub const closeHandle = impl.closeHandle;
+pub const closePseudoConsole = impl.closePseudoConsole;
 pub const terminateHandle = impl.terminateHandle;
 pub const releaseHandle = impl.releaseHandle;
 pub const isValid = impl.isValid;
