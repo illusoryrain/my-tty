@@ -2,11 +2,13 @@
 //! Manager 只负责生命周期；这些状态由本文件持有，避免把连接队列和会话回收混在一起。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const http = std.http;
 const net = std.Io.net;
 const Io = std.Io;
-const posix = std.posix;
 const Allocator = std.mem.Allocator;
+const pty = @import("pty.zig");
+const platform = @import("platform.zig");
 const ids = @import("term/protocol_ids.zig");
 const parseSessionId = ids.parseSessionId;
 const parseOffset = ids.parseOffset;
@@ -243,8 +245,8 @@ pub const Session = struct {
     id: [16]u8,
     /// 创建这个 shell 的登录会话；注销/过期后整个 shell 一起结束。
     auth_session: [16]u8 = @splat(0),
-    master: posix.fd_t,
-    child: posix.pid_t,
+    master: pty.Handle,
+    child: pty.ProcessId,
     pump_thread: ?std.Thread = null,
     mutex: Io.Mutex = .init,
     buf: []u8,
@@ -266,8 +268,10 @@ pub const Session = struct {
     /// destroy 时置位，让 pump 的 poll 循环尽快退出。
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop_mutex: Io.Mutex = .init,
-    /// 唤醒 pump 的 eventfd；-1 表示创建失败，退回 poll 超时。
-    wake_fd: posix.fd_t = -1,
+    /// 唤醒 pump 的事件；初始化失败时退回等待超时。
+    wake: platform.Waker = .{},
+    /// Windows 下管道异步读取线程；POSIX 不使用。
+    reader: platform.PipeReader = .{},
     lifecycle: Lifecycle = .active,
     closed_ns: i96 = 0,
     last_activity_ns: i96 = 0,
@@ -361,10 +365,8 @@ pub const Remote = struct {
     destroy: *const fn (ctx: *anyopaque) void,
 };
 
-fn readProcCwd(io: Io, child: posix.pid_t, buf: []u8) ?usize {
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/cwd", .{child}) catch return null;
-    return std.Io.Dir.readLinkAbsolute(io, path, buf) catch null;
+fn readProcCwd(io: Io, master: pty.Handle, child: pty.ProcessId, buf: []u8) ?usize {
+    return pty.readCwd(io, master, child, buf);
 }
 
 /// 把 shell 的绝对 cwd 转成相对 `/` 的路径；文件面板固定以 `/` 为根。
@@ -397,7 +399,7 @@ pub fn refreshCwd(s: *Session, force: bool) void {
     const n = if (s.remote) |r|
         r.cwd(r.ctx, &buf) orelse return
     else
-        readProcCwd(s.io, s.child, &buf) orelse return;
+        readProcCwd(s.io, s.master, s.child, &buf) orelse return;
     const abs = buf[0..n];
     if (!std.unicode.utf8ValidateSlice(abs)) return;
 
@@ -423,11 +425,7 @@ pub fn refreshCwd(s: *Session, force: bool) void {
 
 pub fn pump(s: *Session) void {
     var batch: [pump_read_bytes]u8 = undefined;
-    var fds = [_]posix.pollfd{
-        .{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = s.wake_fd, .events = posix.POLL.IN, .revents = 0 },
-    };
-    // 500ms 一跳保证 cwd 轮询；stop 会写 wake_fd，不必等超时。
+    // 500ms 一跳保证 cwd 轮询；stop 会写 wake，不必等超时。
     var idle_ticks: u8 = 0;
     var last_cwd_ns: i96 = 0;
 
@@ -462,43 +460,51 @@ pub fn pump(s: *Session) void {
         }
     }.run;
 
+    const is_windows = builtin.os.tag == .windows;
     outer: while (!s.stopping.load(.acquire)) {
-        fds[0].revents = 0;
-        fds[1].revents = 0;
-        const ready = posix.poll(&fds, 500) catch break;
-        if (ready == 0) {
-            idle_ticks +%= 1;
-            if (idle_ticks % 2 == 1) refreshCwd(s, false);
-            continue;
+        const ready = if (is_windows) switch (s.reader.wait(s.io, &s.wake, 500) catch break) {
+            .data => pty.WaitResult.handle,
+            .wake => pty.WaitResult.wake,
+            .timeout => pty.WaitResult.timeout,
+        } else pty.waitHandleEvent(s.io, s.master, &s.wake, 500) catch break;
+        switch (ready) {
+            .timeout => {
+                idle_ticks +%= 1;
+                if (idle_ticks % 2 == 1) refreshCwd(s, false);
+                continue;
+            },
+            .wake => break,
+            .handle => {},
         }
-        if (fds[1].revents != 0) break;
         idle_ticks = 0;
-        if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) == 0) continue;
 
         var batch_len: usize = 0;
         while (true) {
             // 直接读进聚合缓冲的剩余空间，省掉一次 64 KiB 的临时拷贝。
-            const n = posix.read(s.master, batch[batch_len..]) catch |err| switch (err) {
-                error.WouldBlock => break,
-                else => break :outer,
-            };
+            var n: usize = 0;
+            if (is_windows) {
+                n = s.reader.read(s.io, batch[batch_len..]) catch break;
+            } else {
+                n = pty.read(s.master, batch[batch_len..]) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => break :outer,
+                };
+            }
             if (n == 0) break :outer;
             batch_len += n;
             if (batch_len == batch.len) {
                 emit(s, batch[0..batch_len]);
                 batch_len = 0;
             }
-
-            // 同一次 poll 之后通常还有后续小包；用 0 超时继续读，凑满
+            // 同一次等待之后通常还有后续小包；继续非阻塞读，凑满
             // 64 KiB 再交给 WebSocket，避免一个 PTY 小包一个 frame。
-            var more = [_]posix.pollfd{.{ .fd = s.master, .events = posix.POLL.IN, .revents = 0 }};
-            const r = posix.poll(&more, 0) catch break;
-            if (r == 0 or more[0].revents & posix.POLL.IN == 0) break;
+            const more = if (is_windows) s.reader.hasMore(s.io) else pty.hasMoreReadable(s.master);
+            if (!more) break;
         }
         if (batch_len > 0) emit(s, batch[0..batch_len]);
 
         // `cd` 的提示符就是最后一块输出，没必要等下一次 500ms 空闲心跳才发现 cwd
-        // 变了。输出后最多每 100ms 查一次，持续刷屏时每秒也只多读 10 次 /proc。
+        // 变了。输出后最多每 100ms 查一次，持续刷屏时每秒也只多读 10 次。
         const now_ns = Io.Clock.awake.now(s.io).nanoseconds;
         if (now_ns - last_cwd_ns >= 100 * std.time.ns_per_ms) {
             last_cwd_ns = now_ns;
@@ -537,7 +543,7 @@ test "ring buffer replay offsets" {
         .io = std.testing.io,
         .gpa = std.testing.allocator,
         .id = @splat(0),
-        .master = -1,
+        .master = pty.invalid_handle,
         .child = -1,
         .buf = &buf,
     };
@@ -557,7 +563,7 @@ test "ring buffer keeps the newest bytes for arbitrary appends" {
         .io = std.testing.io,
         .gpa = std.testing.allocator,
         .id = @splat(0),
-        .master = -1,
+        .master = pty.invalid_handle,
         .child = -1,
         .buf = &storage,
     };
@@ -599,7 +605,7 @@ test "ring buffer grows on demand up to its cap" {
         .io = std.testing.io,
         .gpa = std.testing.allocator,
         .id = @splat(0),
-        .master = -1,
+        .master = pty.invalid_handle,
         .child = -1,
         .buf = try std.testing.allocator.alloc(u8, 4),
         .buf_max = 16,

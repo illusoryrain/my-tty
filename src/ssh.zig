@@ -4,8 +4,7 @@
 //! 以及 `ssh user@host -p 22` 这种一行命令的解析。
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const builtin = @import("builtin");
 const Io = std.Io;
 const pty = @import("pty.zig");
 
@@ -295,7 +294,11 @@ pub fn appendHost(
     if (contains(hosts.items, spec.host)) return error.HostExists;
 
     const dir = std.fs.path.dirname(path) orelse return error.ConfigWriteFailed;
-    _ = std.Io.Dir.cwd().createDirPathStatus(io, dir, std.Io.File.Permissions.fromMode(0o700)) catch
+    const dir_perms: std.Io.File.Permissions = if (builtin.os.tag == .windows)
+        .default_dir
+    else
+        .fromMode(0o700);
+    _ = std.Io.Dir.cwd().createDirPathStatus(io, dir, dir_perms) catch
         return error.ConfigWriteFailed;
 
     const prefix: []const u8 = if (data.len > 0 and data[data.len - 1] != '\n') "\n" else "";
@@ -313,26 +316,17 @@ pub fn appendHost(
         );
     defer gpa.free(block);
 
-    const fd = posix.openat(posix.AT.FDCWD, path, .{
-        .ACCMODE = .WRONLY,
-        .APPEND = true,
-        .CREAT = true,
-        .CLOEXEC = true,
-    }, 0o600) catch return error.ConfigWriteFailed;
-    defer _ = linux.close(fd);
-
-    if (!writeAll(fd, block)) return error.ConfigWriteFailed;
-}
-
-fn writeAll(fd: posix.fd_t, data: []const u8) bool {
-    var offset: usize = 0;
-    while (offset < data.len) {
-        const rc = linux.write(fd, data.ptr + offset, data.len - offset);
-        const signed: isize = @bitCast(rc);
-        if (signed <= 0) return false;
-        offset += @intCast(signed);
-    }
-    return true;
+    const file_perms: std.Io.File.Permissions = if (builtin.os.tag == .windows)
+        .default_file
+    else
+        .fromMode(0o600);
+    const file = std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .permissions = file_perms,
+    }) catch return error.ConfigWriteFailed;
+    defer file.close(io);
+    const end = file.stat(io) catch return error.ConfigWriteFailed;
+    file.writePositionalAll(io, block, end.size) catch return error.ConfigWriteFailed;
 }
 
 test "ssh add command parsing" {

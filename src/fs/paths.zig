@@ -1,7 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
+const win = @import("../platform/win.zig");
+const is_windows = builtin.os.tag == .windows;
 
 pub fn basename(path: []const u8) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return path;
@@ -63,15 +66,84 @@ pub fn normalized(alloc: Allocator, raw: []const u8) ![]const u8 {
     return try alloc.dupe(u8, out.items);
 }
 
+fn systemDrive(alloc: Allocator) ![]u8 {
+    if (!is_windows) unreachable;
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("SystemDrive");
+    var buf: [16]u16 = undefined;
+    const n = win.GetEnvironmentVariableW(name, &buf, buf.len);
+    if (n >= 2 and n < buf.len) {
+        const utf8 = try std.unicode.wtf16LeToWtf8Alloc(alloc, buf[0..n]);
+        if (utf8.len >= 2 and utf8[1] == ':') {
+            return std.fmt.allocPrint(alloc, "{c}:\\", .{std.ascii.toUpper(utf8[0])});
+        }
+        alloc.free(utf8);
+    }
+    return alloc.dupe(u8, "C:\\");
+}
+
+/// 虚拟路径 `/C:/Users/...` 映射成 Windows 宿主机路径 `C:\Users\...`。
+pub fn hostPath(alloc: Allocator, rel: []const u8) ![]u8 {
+    if (!is_windows) {
+        return joinAbs(alloc, "/", rel);
+    }
+    if (rel.len == 0) return systemDrive(alloc);
+    const slash = std.mem.indexOfScalar(u8, rel, '/') orelse rel.len;
+    const first = rel[0..slash];
+    var drive: u8 = 0;
+    if (first.len == 1 and std.ascii.isAlphabetic(first[0])) {
+        drive = std.ascii.toUpper(first[0]);
+    } else if (first.len == 2 and first[1] == ':' and std.ascii.isAlphabetic(first[0])) {
+        drive = std.ascii.toUpper(first[0]);
+    } else {
+        return error.InvalidPath;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, drive);
+    try out.appendSlice(alloc, ":\\");
+    if (slash < rel.len) {
+        for (rel[slash + 1 ..]) |c| try out.append(alloc, if (c == '/') '\\' else c);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+pub fn isRootPath(abs: []const u8) bool {
+    if (is_windows) {
+        return abs.len == 3 and std.ascii.isAlphabetic(abs[0]) and abs[1] == ':' and (abs[2] == '\\' or abs[2] == '/');
+    }
+    return std.mem.eql(u8, abs, "/");
+}
+
 pub fn joinAbs(alloc: Allocator, root: []const u8, rel: []const u8) ![]const u8 {
+    if (is_windows) {
+        if (rel.len == 0) return alloc.dupe(u8, root);
+        if (std.mem.eql(u8, root, "/")) return hostPath(alloc, rel);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, root);
+        if (root.len > 0 and root[root.len - 1] != '\\' and root[root.len - 1] != '/')
+            try out.append(alloc, '\\');
+        for (rel) |c| try out.append(alloc, if (c == '/') '\\' else c);
+        return out.toOwnedSlice(alloc);
+    }
     if (rel.len == 0) return alloc.dupe(u8, root);
     if (std.mem.eql(u8, root, "/")) return std.fmt.allocPrint(alloc, "/{s}", .{rel});
     return std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, rel });
 }
 
+fn resolveHostPath(alloc: Allocator, rel: []const u8) PathError![]const u8 {
+    if (is_windows) {
+        return hostPath(alloc, rel) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidPath,
+        };
+    }
+    return joinAbs(alloc, "/", rel) catch return error.OutOfMemory;
+}
+
 /// 解析已存在的目标；realpath 用于消除符号链接，便于后续按文件/目录处理。
 pub fn resolveExisting(io: Io, alloc: Allocator, rel: []const u8) PathError![:0]u8 {
-    const joined = joinAbs(alloc, "/", rel) catch return error.OutOfMemory;
+    const joined = try resolveHostPath(alloc, rel);
     return Dir.cwd().realPathFileAlloc(io, joined, alloc) catch |err| switch (err) {
         error.FileNotFound => error.FileNotFound,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
@@ -85,6 +157,7 @@ pub fn resolveExisting(io: Io, alloc: Allocator, rel: []const u8) PathError![:0]
 /// 目标可以不存在，但父目录必须存在。
 pub fn resolveNew(io: Io, alloc: Allocator, rel: []const u8) PathError![]const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, rel, '/') orelse {
+        if (is_windows) return error.InvalidPath;
         const parent = try resolveExisting(io, alloc, "");
         return joinAbs(alloc, parent, rel);
     };

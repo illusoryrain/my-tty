@@ -33,7 +33,7 @@ pub fn rename(io: Io, arena: Allocator, request: *http.Server.Request) !void {
 
     const from_abs = paths.resolveLeaf(io, arena, from_rel) catch |err| return respond.failMapped(request, arena, err);
     const to_abs = paths.resolveNew(io, arena, to_rel) catch |err| return respond.failMapped(request, arena, err);
-    if (std.mem.eql(u8, from_abs, "/")) return respond.fail(request, arena, .forbidden, "cannot_move_root");
+    if (paths.isRootPath(from_abs)) return respond.fail(request, arena, .forbidden, "cannot_move_root");
 
     if (overwrite) {
         Dir.rename(.cwd(), from_abs, .cwd(), to_abs, io) catch |err| return respond.failMapped(request, arena, err);
@@ -57,7 +57,7 @@ pub fn delete(io: Io, arena: Allocator, request: *http.Server.Request) !void {
         return respond.fail(request, arena, .bad_request, "invalid_path");
     if (rel.len == 0) return respond.fail(request, arena, .bad_request, "invalid_path");
     const abs = paths.resolveLeaf(io, arena, rel) catch |err| return respond.failMapped(request, arena, err);
-    if (std.mem.eql(u8, abs, "/")) return respond.fail(request, arena, .forbidden, "cannot_delete_root");
+    if (paths.isRootPath(abs)) return respond.fail(request, arena, .forbidden, "cannot_delete_root");
 
     const st = Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |err|
         return respond.failMapped(request, arena, err);

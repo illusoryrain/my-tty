@@ -2,8 +2,10 @@
 //! 打开 PTY 通道。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const pty = @import("../pty.zig");
+const platform = @import("../platform.zig");
 const conn_mod = @import("conn.zig");
 const config = @import("config.zig");
 const known_hosts = @import("known_hosts.zig");
@@ -120,7 +122,7 @@ fn openAuthed(
         _ = j.openDirectTcpip(cfg.host_name, port) catch return error.ConnectFailed;
         const fd = try j.start();
         const th = std.Thread.spawn(.{}, conn_mod.Conn.loop, .{j}) catch |err| {
-            _ = std.os.linux.close(fd);
+            pty.closeHandle(fd);
             return err;
         };
         jump_thread = th;
@@ -308,7 +310,13 @@ fn collectKnownHostsPaths(
     if (cfg.global_known_hosts.items.len > 0) {
         for (cfg.global_known_hosts.items) |p| try files.append(alloc, try alloc.dupe(u8, p));
     } else if (!cfg.global_known_hosts_none) {
-        try files.append(alloc, try alloc.dupe(u8, "/etc/ssh/ssh_known_hosts"));
+        if (builtin.os.tag == .windows) {
+            const program_data = try platform.environGetAlloc(alloc, environ, "ProgramData") orelse try alloc.dupe(u8, "C:\\ProgramData");
+            defer alloc.free(program_data);
+            try files.append(alloc, try std.fmt.allocPrint(alloc, "{s}\\ssh\\ssh_known_hosts", .{program_data}));
+        } else {
+            try files.append(alloc, try alloc.dupe(u8, "/etc/ssh/ssh_known_hosts"));
+        }
     }
 }
 
@@ -462,7 +470,14 @@ fn authenticateIdentities(
     // IdentitiesOnly=yes 时只允许配置文件明确列出的身份，不能用 agent 里
     // 其它现成的 key。
     if (!cfg.identities_only) {
-        if (environ.getPosix("SSH_AUTH_SOCK")) |sock| {
+        const sock_opt = try platform.environGetAlloc(alloc, environ, "SSH_AUTH_SOCK");
+        defer if (sock_opt) |s| alloc.free(s);
+        const default_pipe: ?[]u8 = if (builtin.os.tag == .windows and sock_opt == null)
+            try alloc.dupe(u8, "\\\\.\\pipe\\openssh-ssh-agent")
+        else
+            null;
+        defer if (default_pipe) |p| alloc.free(p);
+        if (sock_opt orelse default_pipe) |sock| {
             var ag = agent_mod.Agent.connect(io, alloc, sock) catch null;
             if (ag) |*a| {
                 defer a.deinit();

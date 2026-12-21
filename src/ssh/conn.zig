@@ -4,9 +4,13 @@
 //! WebSocket 线程）外，所有 socket I/O 都只发生在 owner 线程里。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
-const linux = std.os.linux;
+const platform = @import("../platform.zig");
+const pty = @import("../pty.zig");
+const win = platform.win;
+const is_windows = builtin.os.tag == .windows;
 const crypto = std.crypto;
 const Sha256 = crypto.hash.sha2.Sha256;
 const X25519 = crypto.dh.X25519;
@@ -122,12 +126,14 @@ pub const Conn = struct {
     /// 子系统打不开或中途关闭：后续文件操作直接失败，不再反复开通道。
     sftp_failed: bool = false,
 
-    /// 终端输出的写入端（pump 从另一端读）与输入的读取端（前端写另一端）。
-    out_fd: posix.fd_t = -1,
-    /// owner 线程一次 poll 批次里的终端输出；攒到一次 write 再交给 pump。
+    /// 终端输出与输入使用的本地连接端（POSIX socketpair / Windows 管道）；
+    /// 另一端（session 端）交给会话泵和前端。
+    out_handle: pty.Handle = pty.invalid_handle,
+    /// owner 线程一次批次里的终端输出；攒到一次 write 再交给 pump。
     term_out: std.ArrayList(u8) = .empty,
-    in_fd: posix.fd_t = -1,
-    wake_fd: posix.fd_t = -1,
+    in_handle: pty.Handle = pty.invalid_handle,
+    reader: platform.PipeReader = .{},
+    waker: platform.Waker = .{},
     closed: bool = false,
 
     // SFTP 字节流
@@ -198,6 +204,7 @@ pub const Conn = struct {
             self.jump = null;
             self.jump_thread = null;
         }
+        if (is_windows) self.reader.close(self.io);
         self.commands.deinit(self.alloc);
         self.send_writer.deinit();
         self.cmd_writer.deinit();
@@ -205,9 +212,10 @@ pub const Conn = struct {
         self.term_out.deinit(self.alloc);
         if (self.pid_file) |p| self.alloc.free(p);
         self.t.deinit();
-        if (self.out_fd >= 0) _ = linux.close(self.out_fd);
-        if (self.in_fd >= 0 and self.in_fd != self.out_fd) _ = linux.close(self.in_fd);
-        if (self.wake_fd >= 0) _ = linux.close(self.wake_fd);
+        if (pty.isValid(self.out_handle)) pty.closeHandle(self.out_handle);
+        self.out_handle = pty.invalid_handle;
+        self.in_handle = pty.invalid_handle;
+        self.waker.close();
         if (self.v_c.len > 0) self.alloc.free(self.v_c);
         if (self.v_s.len > 0) self.alloc.free(self.v_s);
         if (self.host_key.len > 0) self.alloc.free(self.host_key);
@@ -999,26 +1007,15 @@ pub const Conn = struct {
     }
 
     fn writeOutput(self: *Conn, data: []const u8) void {
-        if (self.out_fd < 0) return;
+        if (!pty.isValid(self.out_handle)) return;
         self.term_out.appendSlice(self.alloc, data) catch return;
     }
 
     fn flushOutput(self: *Conn) void {
         if (self.term_out.items.len == 0) return;
         defer self.term_out.clearRetainingCapacity();
-        if (self.out_fd < 0) return;
-        var off: usize = 0;
-        while (off < self.term_out.items.len) {
-            const rc = linux.write(self.out_fd, self.term_out.items[off..].ptr, self.term_out.items.len - off);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {
-                    if (rc == 0) return;
-                    off += @intCast(rc);
-                },
-                .INTR => continue,
-                else => return,
-            }
-        }
+        if (!pty.isValid(self.out_handle)) return;
+        pty.writeAll(self.out_handle, self.term_out.items) catch return;
     }
 
     /// 处理一个入站包。
@@ -1096,48 +1093,88 @@ pub const Conn = struct {
         if (self.closed) return;
         self.flushOutput();
         self.closed = true;
-        self.in_fd = -1;
-        if (self.out_fd >= 0) {
-            _ = linux.close(self.out_fd);
-            self.out_fd = -1;
+        self.in_handle = pty.invalid_handle;
+        if (is_windows) self.reader.close(self.io);
+        self.t.stopReader();
+        if (pty.isValid(self.out_handle)) {
+            pty.closeHandle(self.out_handle);
+            self.out_handle = pty.invalid_handle;
         }
         self.wake();
     }
 
     fn wake(self: *Conn) void {
-        if (self.wake_fd < 0) return;
-        const one: u64 = 1;
-        _ = linux.write(self.wake_fd, std.mem.asBytes(&one), @sizeOf(u64));
+        self.waker.wake();
     }
 
     /// 读一次 socket 并处理；timeout_ms < 0 表示不限时。
     pub fn pumpOnce(self: *Conn, timeout_ms: i32) anyerror!void {
         if (self.t.hasBuffered()) return self.handlePacket();
-        var fds = [_]posix.pollfd{
-            .{ .fd = self.t.fd, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = self.in_fd, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = self.wake_fd, .events = posix.POLL.IN, .revents = 0 },
-        };
-        const n = posix.poll(&fds, timeout_ms) catch return error.ProtocolError;
-        if (n == 0) return;
-        if (fds[2].revents != 0) self.drainWake();
+        if (is_windows) {
+            var handles: [3]win.HANDLE = undefined;
+            var count: win.DWORD = 0;
+            var rx_index: ?win.DWORD = null;
+            var in_index: ?win.DWORD = null;
+            var wake_index: ?win.DWORD = null;
+            if (self.waker.event) |ev| {
+                wake_index = count;
+                handles[count] = ev;
+                count += 1;
+            }
+            if (self.t.rxEventHandle()) |ev| {
+                rx_index = count;
+                handles[count] = ev;
+                count += 1;
+            }
+            if (self.reader.dataEvent()) |ev| {
+                in_index = count;
+                handles[count] = ev;
+                count += 1;
+            }
+            // start() 之前还没有 rx 线程/本地输入/唤醒事件：直接阻塞读一个包。
+            if (count == 0) return self.handlePacket();
+            const wait_ms: win.DWORD = if (timeout_ms < 0) win.INFINITE else @intCast(timeout_ms);
+            const rc = win.WaitForMultipleObjects(count, &handles, .FALSE, wait_ms);
+            if (rc == win.WAIT_TIMEOUT) return;
+            if (rc == win.WAIT_FAILED) return error.ProtocolError;
+            const ready_index: win.DWORD = rc - win.WAIT_OBJECT_0;
+            if (wake_index != null and ready_index == wake_index.?) {
+                self.drainWake();
+                return;
+            }
+            if (rx_index != null and ready_index == rx_index.?) {
+                try self.handlePacket();
+                return;
+            }
+            if (in_index != null and ready_index == in_index.?) {
+                var buf: [max_packet]u8 = undefined;
+                const len = self.reader.read(self.io, &buf) catch 0;
+                if (len > 0) try self.writeInput(buf[0..len]);
+                return;
+            }
+        } else {
+            var fds = [_]posix.pollfd{
+                .{ .fd = self.t.fd, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.in_handle, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.waker.fd, .events = posix.POLL.IN, .revents = 0 },
+            };
+            const n = posix.poll(&fds, timeout_ms) catch return error.ProtocolError;
+            if (n == 0) return;
+            if (fds[2].revents != 0) self.drainWake();
 
-        if (fds[1].revents & posix.POLL.IN != 0) {
-            var buf: [max_packet]u8 = undefined;
-            const len = posix.read(self.in_fd, &buf) catch 0;
-            if (len > 0) try self.writeInput(buf[0..len]);
-        }
-        if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) != 0) {
-            try self.handlePacket();
+            if (fds[1].revents & posix.POLL.IN != 0) {
+                var buf: [max_packet]u8 = undefined;
+                const len = posix.read(self.in_handle, &buf) catch 0;
+                if (len > 0) try self.writeInput(buf[0..len]);
+            }
+            if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) != 0) {
+                try self.handlePacket();
+            }
         }
     }
 
     fn drainWake(self: *Conn) void {
-        var buf: [64]u8 = undefined;
-        while (true) {
-            const n = posix.read(self.wake_fd, &buf) catch return;
-            if (n <= 0) return;
-        }
+        self.waker.drain();
     }
 
     /// 从 SFTP 字节流里取一个完整包（u32 长度 + 负载），返回 sftp_in 的视图。
@@ -1922,25 +1959,32 @@ pub const Conn = struct {
     }
 
     /// 建立终端管道，返回交给会话层（pump 读、前端写）的那一端。
-    pub fn start(self: *Conn) !posix.fd_t {
-        const wake_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        self.wake_fd = switch (linux.errno(wake_rc)) {
-            .SUCCESS => @intCast(wake_rc),
-            else => return error.SystemResources,
+    pub fn start(self: *Conn) !pty.Handle {
+        const pair = pty.createDuplex(self.io, self.alloc) catch return error.SystemResources;
+        var waker = platform.Waker.init(self.io) catch {
+            pty.closeHandle(pair.session);
+            pty.closeHandle(pair.conn);
+            return error.SystemResources;
         };
-        var pair: [2]posix.fd_t = undefined;
-        switch (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair))) {
-            .SUCCESS => {},
-            else => {
-                _ = linux.close(self.wake_fd);
-                self.wake_fd = -1;
+        if (is_windows) {
+            self.reader = platform.PipeReader.init(self.io, self.alloc, pair.conn.read) catch {
+                waker.close();
+                pty.closeHandle(pair.session);
+                pty.closeHandle(pair.conn);
                 return error.SystemResources;
-            },
+            };
         }
-        // conn 在 pair[1] 上读输入、写输出；会话层拿 pair[0]。
-        self.out_fd = pair[1];
-        self.in_fd = pair[1];
-        return pair[0];
+        self.t.startReader() catch {
+            if (is_windows) self.reader.close(self.io);
+            waker.close();
+            pty.closeHandle(pair.session);
+            pty.closeHandle(pair.conn);
+            return error.SystemResources;
+        };
+        self.waker = waker;
+        self.out_handle = pair.conn;
+        self.in_handle = pair.conn;
+        return pair.session;
     }
 
     fn drainCommands(self: *Conn) void {

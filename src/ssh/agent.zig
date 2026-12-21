@@ -1,10 +1,11 @@
 //! ssh-agent 协议（仅客户端需要的两种消息）。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = std.Io.net;
-const posix = std.posix;
-const linux = std.os.linux;
+const platform = @import("../platform.zig");
+const win = platform.win;
 const wire = @import("wire.zig");
 
 const REQUEST_IDENTITIES: u8 = 11;
@@ -19,39 +20,97 @@ pub const Identity = struct {
     comment: []const u8,
 };
 
+fn isPipePath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "\\\\.\\pipe\\") or std.mem.startsWith(u8, path, "//./pipe/");
+}
+
+const PipeHandle = if (builtin.os.tag == .windows) ?win.HANDLE else void;
+
 pub const Agent = struct {
     io: Io,
     alloc: std.mem.Allocator,
-    fd: posix.fd_t,
+    stream: ?net.Stream = null,
+    pipe: PipeHandle = if (builtin.os.tag == .windows) null else {},
 
     pub fn connect(io: Io, alloc: std.mem.Allocator, path: []const u8) !Agent {
-        const stream = try (net.UnixAddress{ .path = path }).connect(io);
-        return .{ .io = io, .alloc = alloc, .fd = stream.socket.handle };
+        if (builtin.os.tag == .windows) {
+            if (isPipePath(path)) {
+                const wpath = try std.unicode.utf8ToUtf16LeAllocZ(alloc, path);
+                defer alloc.free(wpath);
+                const h = win.CreateFileW(
+                    wpath.ptr,
+                    0x80000000 | 0x40000000,
+                    0x00000001 | 0x00000002,
+                    null,
+                    3,
+                    0,
+                    null,
+                ) orelse return error.AgentConnect;
+                if (h == win.INVALID_HANDLE_VALUE) return error.AgentConnect;
+                var read_mode: win.DWORD = 0; // PIPE_READMODE_BYTE
+                _ = win.SetNamedPipeHandleState(h, &read_mode, null, null);
+                return .{ .io = io, .alloc = alloc, .pipe = h };
+            }
+        }
+        const stream = (net.UnixAddress{ .path = path }).connect(io) catch return error.AgentConnect;
+        return .{ .io = io, .alloc = alloc, .stream = stream };
     }
 
     pub fn deinit(self: *Agent) void {
-        _ = linux.close(self.fd);
+        if (builtin.os.tag == .windows) {
+            if (self.pipe) |h| {
+                win.CloseHandle(h);
+                self.pipe = null;
+            }
+        }
+        if (self.stream) |s| {
+            s.close(self.io);
+            self.stream = null;
+        }
     }
 
     fn writeAll(self: *Agent, bytes: []const u8) !void {
-        var off: usize = 0;
-        while (off < bytes.len) {
-            const rc = linux.write(self.fd, bytes[off..].ptr, bytes.len - off);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {
-                    if (rc == 0) return error.AgentWrite;
-                    off += @intCast(rc);
-                },
-                .INTR => continue,
-                else => return error.AgentWrite,
+        if (builtin.os.tag == .windows) {
+            if (self.pipe) |h| {
+                var off: usize = 0;
+                while (off < bytes.len) {
+                    var written: win.DWORD = 0;
+                    const n: usize = @min(bytes.len - off, std.math.maxInt(win.DWORD));
+                    if (!win.WriteFile(h, bytes[off..].ptr, @intCast(n), &written, null).toBool())
+                        return error.AgentWrite;
+                    if (written == 0) return error.AgentWrite;
+                    off += written;
+                }
+                return;
             }
         }
+        const s = self.stream orelse return error.AgentWrite;
+        var buf: [4096]u8 = undefined;
+        var w = s.writer(self.io, &buf);
+        w.interface.writeAll(bytes) catch return error.AgentWrite;
+        w.interface.flush() catch return error.AgentWrite;
     }
 
     fn readExact(self: *Agent, buf: []u8) !void {
         var off: usize = 0;
         while (off < buf.len) {
-            const n = posix.read(self.fd, buf[off..]) catch return error.AgentRead;
+            var n: usize = 0;
+            if (builtin.os.tag == .windows) {
+                if (self.pipe) |h| {
+                    var got: win.DWORD = 0;
+                    if (!win.ReadFile(h, buf[off..].ptr, @intCast(buf.len - off), &got, null).toBool())
+                        return error.AgentRead;
+                    n = got;
+                } else {
+                    const s = self.stream orelse return error.AgentRead;
+                    var iov = [_][]u8{buf[off..]};
+                    n = s.read(self.io, &iov) catch return error.AgentRead;
+                }
+            } else {
+                const s = self.stream orelse return error.AgentRead;
+                var iov = [_][]u8{buf[off..]};
+                n = s.read(self.io, &iov) catch return error.AgentRead;
+            }
             if (n == 0) return error.AgentRead;
             off += n;
         }

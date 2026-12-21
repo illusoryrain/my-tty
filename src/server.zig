@@ -5,9 +5,12 @@
 //! 这里没有任何 TLS 代码。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const net = std.Io.net;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const platform = @import("platform.zig");
+const win = platform.win;
 const linux = std.os.linux;
 const posix = std.posix;
 
@@ -24,15 +27,36 @@ const connection_stack = 1024 * 1024;
 const maint_stack = 128 * 1024;
 
 var shutting_down = std.atomic.Value(bool).init(false);
-var listen_handle = std.atomic.Value(posix.fd_t).init(-1);
+var listen_handle = if (builtin.os.tag == .windows)
+    std.atomic.Value(usize).init(0)
+else
+    std.atomic.Value(posix.fd_t).init(-1);
+var win_shutdown_event = std.atomic.Value(usize).init(0);
 
 fn onSignal(_: posix.SIG) callconv(.c) void {
     shutting_down.store(true, .release);
-    const fd = listen_handle.load(.acquire);
-    if (fd >= 0) _ = linux.shutdown(fd, 2); // SHUT_RDWR
+    if (builtin.os.tag != .windows) {
+        const fd = listen_handle.load(.acquire);
+        if (fd >= 0) _ = linux.shutdown(fd, 2); // SHUT_RDWR
+    }
+}
+
+fn onConsoleCtrl(ctrl_type: win.DWORD) callconv(.winapi) win.BOOL {
+    switch (ctrl_type) {
+        0, 1, 2, 5, 6 => {},
+        else => return win.BOOL.FALSE,
+    }
+    shutting_down.store(true, .release);
+    const raw = win_shutdown_event.load(.acquire);
+    if (raw != 0) _ = win.SetEvent(@ptrFromInt(raw));
+    return win.BOOL.TRUE;
 }
 
 fn installSignalHandlers() void {
+    if (builtin.os.tag == .windows) {
+        _ = win.SetConsoleCtrlHandler(onConsoleCtrl, win.BOOL.TRUE);
+        return;
+    }
     const act: posix.Sigaction = .{
         .handler = .{ .handler = onSignal },
         .mask = posix.sigemptyset(),
@@ -41,6 +65,7 @@ fn installSignalHandlers() void {
     posix.sigaction(.TERM, &act, null);
     posix.sigaction(.INT, &act, null);
 }
+
 /// Zig 的 `reuse_address` 在 Linux 上同时设置 SO_REUSEADDR 和 SO_REUSEPORT。
 /// SO_REUSEPORT 允许两个 my-tty 绑定同一个端口，内核会把新连接分给任意一个；
 /// 登录会话只存在各自进程的内存里，刷新页面落到另一个进程时就会表现为“登录
@@ -69,6 +94,52 @@ fn listenReuseAddr(addr: net.IpAddress) !net.Server {
     return .{ .socket = .{ .handle = fd, .address = addr }, .options = {} };
 }
 
+const AcceptCtx = struct {
+    io: Io,
+    gpa: Allocator,
+    cfg: *const config.Config,
+    auth_state: *auth.Auth,
+    manager: *session.Manager,
+    listener: *net.Server,
+};
+
+fn acceptConnections(ctx: *AcceptCtx) void {
+    const io = ctx.io;
+    const gpa = ctx.gpa;
+    while (true) {
+        const stream = ctx.listener.accept(io) catch |err| {
+            if (shutting_down.load(.acquire)) break;
+            switch (err) {
+                error.Canceled => break,
+                else => {
+                    std.debug.print("accept 失败: {t}\n", .{err});
+                    Io.sleep(io, Io.Duration.fromMilliseconds(100), .real) catch {};
+                    continue;
+                },
+            }
+        };
+
+        if (shutting_down.load(.acquire)) {
+            stream.close(io);
+            break;
+        }
+        if (!conn.acquire(ctx.cfg.max_tcp_connections)) {
+            stream.close(io);
+            continue;
+        }
+
+        conn.tuneSocket(&stream);
+        const thread = std.Thread.spawn(.{ .stack_size = connection_stack }, connection.main, .{
+            io, gpa, stream, ctx.cfg, ctx.auth_state, ctx.manager,
+        }) catch {
+            conn.release();
+            stream.close(io);
+            continue;
+        };
+        thread.detach();
+    }
+}
+
 pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     var auth_state = auth.Auth.init(io, cfg.password orelse unreachable, cfg.session_ttl_days, cfg.session_idle_hours);
     var manager = session.Manager.init(io, gpa, cfg);
@@ -76,10 +147,17 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     defer manager.deinit();
 
     const addr = try net.IpAddress.parseIp4(cfg.host, cfg.port);
-    var listener = try listenReuseAddr(addr);
+    var listener = if (builtin.os.tag == .windows)
+        addr.listen(io, .{ .reuse_address = true }) catch return error.SocketFailed
+    else
+        try listenReuseAddr(addr);
     defer listener.deinit(io);
-    listen_handle.store(listener.socket.handle, .release);
-    defer listen_handle.store(-1, .release);
+    if (builtin.os.tag == .windows) {
+        listen_handle.store(@intFromPtr(listener.socket.handle), .release);
+    } else {
+        listen_handle.store(listener.socket.handle, .release);
+    }
+    defer listen_handle.store(if (builtin.os.tag == .windows) 0 else -1, .release);
 
     try conn.init(gpa);
     defer conn.deinit(gpa);
@@ -88,6 +166,10 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     assets.prepare(io, gpa);
     defer assets.deinit(gpa);
 
+    if (builtin.os.tag == .windows) {
+        const ev = win.CreateEventW(null, .TRUE, .FALSE, null) orelse return error.SystemResources;
+        win_shutdown_event.store(@intFromPtr(ev), .release);
+    }
     installSignalHandlers();
 
     const maint = std.Thread.spawn(.{ .stack_size = maint_stack }, maintenance, .{ io, &auth_state, &manager }) catch null;
@@ -103,33 +185,21 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
         cfg.pty_idle_minutes,
     });
 
-    while (true) {
-        const stream = listener.accept(io) catch |err| {
-            if (shutting_down.load(.acquire)) break;
-            switch (err) {
-                error.Canceled => break,
-                else => {
-                    std.debug.print("accept 失败: {t}\n", .{err});
-                    Io.sleep(io, Io.Duration.fromMilliseconds(100), .real) catch {};
-                    continue;
-                },
-            }
-        };
-
-        if (!conn.acquire(cfg.max_tcp_connections)) {
-            stream.close(io);
-            continue;
-        }
-
-        conn.tuneSocket(stream.socket.handle);
-        const thread = std.Thread.spawn(.{ .stack_size = connection_stack }, connection.main, .{
-            io, gpa, stream, cfg, &auth_state, &manager,
-        }) catch {
-            conn.release();
-            stream.close(io);
-            continue;
-        };
-        thread.detach();
+    var accept_ctx = AcceptCtx{
+        .io = io,
+        .gpa = gpa,
+        .cfg = cfg,
+        .auth_state = &auth_state,
+        .manager = &manager,
+        .listener = &listener,
+    };
+    if (builtin.os.tag == .windows) {
+        const ev: win.HANDLE = @ptrFromInt(win_shutdown_event.load(.acquire));
+        const accept_thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptConnections, .{&accept_ctx}) catch return error.SystemResources;
+        accept_thread.detach();
+        _ = win.WaitForSingleObject(ev, win.INFINITE);
+    } else {
+        acceptConnections(&accept_ctx);
     }
 
     shutting_down.store(true, .release);
@@ -154,6 +224,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
         std.process.exit(0);
     }
     std.debug.print("已退出\n", .{});
+    if (builtin.os.tag == .windows) std.process.exit(0);
 }
 
 fn maintenance(io: Io, auth_state: *auth.Auth, manager: *session.Manager) void {

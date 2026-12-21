@@ -1,8 +1,9 @@
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const builtin = @import("builtin");
+const net = std.Io.net;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const windows = std.os.windows;
 
 /// HTTP 阶段等待请求头的空闲上限（秒）。
 ///
@@ -37,7 +38,7 @@ var conn_mutex: Io.Mutex = .init;
 /// 热路径（等请求头、设置超时）只更新本线程的原子字段，不再每次请求抢全局锁；
 /// 注销和扫描共用 conn_mutex，保证 Token 出表后维护线程不会再访问它。
 pub const Token = struct {
-    fd: posix.fd_t = -1,
+    stream: ?*const net.Stream = null,
     waiting_head: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 单调时钟（纳秒）。只用来比较超时，不需要 i96 精度。
     last_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -45,9 +46,9 @@ pub const Token = struct {
     deadline_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
-/// 用 fd 直接索引连接表，连接数由部署层控制，应用不预先分配固定槽位。
+/// 用 socket handle 直接索引连接表，连接数由部署层控制，应用不预先分配固定槽位。
 var conn_gpa: Allocator = undefined;
-var conn_slots: std.AutoHashMapUnmanaged(posix.fd_t, *Token) = .empty;
+var conn_slots: std.AutoHashMapUnmanaged(net.Socket.Handle, *Token) = .empty;
 
 pub fn init(gpa: Allocator) !void {
     conn_gpa = gpa;
@@ -71,10 +72,10 @@ fn monotonicU64(io: Io) u64 {
 }
 
 /// 登记一条已接受的连接。失败时调用方应关闭连接。
-pub fn register(io: Io, fd: posix.fd_t, token: *Token) !void {
-    token.* = .{ .fd = fd, .last_ns = .init(monotonicU64(io)) };
+pub fn register(io: Io, stream: *const net.Stream, token: *Token) !void {
+    token.* = .{ .stream = stream, .last_ns = .init(monotonicU64(io)) };
     conn_mutex.lockUncancelable(io);
-    conn_slots.put(conn_gpa, fd, token) catch |err| {
+    conn_slots.put(conn_gpa, stream.socket.handle, token) catch |err| {
         conn_mutex.unlock(io);
         return err;
     };
@@ -111,7 +112,9 @@ pub fn connClearDeadline(token: *Token) void {
 pub fn unregister(io: Io, token: *Token) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    _ = conn_slots.remove(token.fd);
+    const stream = token.stream orelse return;
+    _ = conn_slots.remove(stream.socket.handle);
+    token.stream = null;
 }
 
 pub fn sweepIdleConnections(io: Io) void {
@@ -121,13 +124,12 @@ pub fn sweepIdleConnections(io: Io) void {
     const idle_limit: u64 = @intCast(idle_seconds * std.time.ns_per_s);
     var it = conn_slots.iterator();
     while (it.next()) |entry| {
-        const fd = entry.key_ptr.*;
         const token = entry.value_ptr.*;
         const last = token.last_ns.load(.acquire);
         const idle = token.waiting_head.load(.acquire) and ts > last and ts - last > idle_limit;
         const deadline = token.deadline_ns.load(.acquire);
         if (idle or (deadline != 0 and ts > deadline)) {
-            _ = linux.shutdown(fd, 2); // 唤醒阻塞在 receiveHead 或慢速读写的线程
+            if (token.stream) |stream| stream.shutdown(io, .both) catch {}; // 唤醒阻塞在 receiveHead 或慢速读写的线程
         }
     }
 }
@@ -135,26 +137,73 @@ pub fn sweepIdleConnections(io: Io) void {
 /// 让内核自己发现死连接：空闲 60 秒后每 15 秒探测一次，4 次失败后断开。
 /// 客户端掉电/掉 Wi-Fi/手机锁屏不会发 FIN，没有它服务端会永远挂着一个僵尸前端。
 /// 同时关掉 Nagle，终端按键不用等 40ms。
-pub fn tuneSocket(fd: posix.fd_t) void {
+fn afdSetOption(handle: net.Socket.Handle, level: i32, optname: u32, optval: *const anyopaque, optlen: usize) void {
+    const win = @import("../platform/win.zig");
+    const ev = win.CreateEventW(null, .TRUE, .FALSE, null) orelse return;
+    defer win.CloseHandle(ev);
+    var info = windows.AFD.SOCKOPT_INFO{
+        .mode = .set,
+        .level = level,
+        .optname = optname,
+        .optval = optval,
+        .optlen = optlen,
+    };
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    const status = windows.ntdll.NtDeviceIoControlFile(
+        handle,
+        ev,
+        null,
+        null,
+        &iosb,
+        windows.IOCTL.AFD.SOCKOPT,
+        &info,
+        @sizeOf(windows.AFD.SOCKOPT_INFO),
+        null,
+        0,
+    );
+    if (status == .PENDING) _ = win.WaitForSingleObject(ev, win.INFINITE);
+}
+
+fn tuneSocketWindows(handle: net.Socket.Handle) void {
+    const ws2 = windows.ws2_32;
     var one: c_int = 1;
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
+    afdSetOption(handle, ws2.SOL.SOCKET, ws2.SO.KEEPALIVE, &one, @sizeOf(c_int));
     var idle: c_int = 60;
-    posix.setsockopt(fd, posix.IPPROTO.TCP, linux.TCP.KEEPIDLE, std.mem.asBytes(&idle)) catch {};
+    afdSetOption(handle, ws2.IPPROTO.TCP, ws2.TCP.KEEPALIVE, &idle, @sizeOf(c_int));
     var interval: c_int = 15;
-    posix.setsockopt(fd, posix.IPPROTO.TCP, linux.TCP.KEEPINTVL, std.mem.asBytes(&interval)) catch {};
+    afdSetOption(handle, ws2.IPPROTO.TCP, ws2.TCP.KEEPINTVL, &interval, @sizeOf(c_int));
     var count: c_int = 4;
-    posix.setsockopt(fd, posix.IPPROTO.TCP, linux.TCP.KEEPCNT, std.mem.asBytes(&count)) catch {};
+    afdSetOption(handle, ws2.IPPROTO.TCP, ws2.TCP.KEEPCNT, &count, @sizeOf(c_int));
     var nodelay: c_int = 1;
-    posix.setsockopt(fd, posix.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&nodelay)) catch {};
+    afdSetOption(handle, ws2.IPPROTO.TCP, ws2.TCP.NODELAY, &nodelay, @sizeOf(c_int));
+}
+
+pub fn tuneSocket(stream: *const net.Stream) void {
+    if (builtin.os.tag == .windows) {
+        tuneSocketWindows(stream.socket.handle);
+        return;
+    }
+    const fd = stream.socket.handle;
+    var one: c_int = 1;
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
+    var idle: c_int = 60;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.os.linux.TCP.KEEPIDLE, std.mem.asBytes(&idle)) catch {};
+    var interval: c_int = 15;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.os.linux.TCP.KEEPINTVL, std.mem.asBytes(&interval)) catch {};
+    var count: c_int = 4;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.os.linux.TCP.KEEPCNT, std.mem.asBytes(&count)) catch {};
+    var nodelay: c_int = 1;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.os.linux.TCP.NODELAY, std.mem.asBytes(&nodelay)) catch {};
 }
 
 /// 退出时唤醒所有已接受连接（包括正在传文件的），让连接线程尽快返回。
 pub fn shutdownAllConnections(io: Io) void {
     conn_mutex.lockUncancelable(io);
     defer conn_mutex.unlock(io);
-    var it = conn_slots.keyIterator();
-    while (it.next()) |fd| {
-        _ = linux.shutdown(fd.*, 2);
+    var it = conn_slots.valueIterator();
+    while (it.next()) |token_ptr| {
+        const token = token_ptr.*;
+        if (token.stream) |stream| stream.shutdown(io, .both) catch {};
     }
 }
 

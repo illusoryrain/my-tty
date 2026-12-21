@@ -1,0 +1,204 @@
+//! 最小 Win32 FFI：只声明本项目的 Windows 终端/进程/句柄需要的接口。
+const std = @import("std");
+
+pub const windows = std.os.windows;
+pub const HANDLE = windows.HANDLE;
+pub const DWORD = windows.DWORD;
+pub const BOOL = windows.BOOL;
+pub const ULONG = windows.ULONG;
+pub const LPCWSTR = windows.LPCWSTR;
+pub const LPVOID = windows.LPVOID;
+pub const SECURITY_ATTRIBUTES = windows.SECURITY_ATTRIBUTES;
+pub const STARTUPINFOW = windows.STARTUPINFOW;
+pub const INVALID_HANDLE_VALUE = windows.INVALID_HANDLE_VALUE;
+pub const CloseHandle = windows.CloseHandle;
+pub const GetCurrentProcess = windows.GetCurrentProcess;
+pub const GetLastError = windows.GetLastError;
+
+pub const HPCON = *anyopaque;
+pub const COORD = extern struct { X: i16, Y: i16 };
+pub const HRESULT = c_long;
+pub const INFINITE: DWORD = 0xffffffff;
+pub const WAIT_OBJECT_0: DWORD = 0;
+pub const WAIT_TIMEOUT: DWORD = 0x102;
+pub const WAIT_FAILED: DWORD = 0xffffffff;
+pub const ERROR_BROKEN_PIPE: DWORD = 109;
+pub const ERROR_IO_PENDING: DWORD = 997;
+pub const ERROR_PIPE_NOT_CONNECTED: DWORD = 233;
+pub const STILL_ACTIVE: DWORD = 259;
+pub const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+
+pub const STARTUPINFOEXW = extern struct {
+    StartupInfo: STARTUPINFOW,
+    lpAttributeList: ?*anyopaque,
+};
+
+pub const PROCESS_INFORMATION = windows.PROCESS.INFORMATION;
+pub const NTSTATUS = windows.NTSTATUS;
+pub const IO_STATUS_BLOCK = windows.IO_STATUS_BLOCK;
+pub const UNICODE_STRING = windows.UNICODE_STRING;
+
+pub const PROCESS_BASIC_INFORMATION = extern struct {
+    ExitStatus: NTSTATUS,
+    PebBaseAddress: ?*anyopaque,
+    AffinityMask: usize,
+    BasePriority: i32,
+    UniqueProcessId: usize,
+    InheritedFromUniqueProcessId: usize,
+};
+
+pub extern "kernel32" fn CreatePipe(
+    hReadPipe: *HANDLE,
+    hWritePipe: *HANDLE,
+    lpPipeAttributes: ?*SECURITY_ATTRIBUTES,
+    nSize: DWORD,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn ReadFile(
+    hFile: HANDLE,
+    lpBuffer: [*]u8,
+    nNumberOfBytesToRead: DWORD,
+    lpNumberOfBytesRead: ?*DWORD,
+    lpOverlapped: ?*anyopaque,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn WriteFile(
+    hFile: HANDLE,
+    lpBuffer: [*]const u8,
+    nNumberOfBytesToWrite: DWORD,
+    lpNumberOfBytesWritten: ?*DWORD,
+    lpOverlapped: ?*anyopaque,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn PeekNamedPipe(
+    hNamedPipe: HANDLE,
+    lpBuffer: ?*anyopaque,
+    nBufferSize: DWORD,
+    lpBytesRead: ?*DWORD,
+    lpTotalBytesAvail: ?*DWORD,
+    lpBytesLeftThisMessage: ?*DWORD,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn CreatePseudoConsole(
+    size: COORD,
+    hInput: HANDLE,
+    hOutput: HANDLE,
+    dwFlags: DWORD,
+    phPC: *HPCON,
+) callconv(.winapi) HRESULT;
+
+pub extern "kernel32" fn ResizePseudoConsole(hPC: HPCON, size: COORD) callconv(.winapi) HRESULT;
+pub extern "kernel32" fn ClosePseudoConsole(hPC: HPCON) callconv(.winapi) void;
+
+pub extern "kernel32" fn InitializeProcThreadAttributeList(
+    lpAttributeList: ?*anyopaque,
+    dwAttributeCount: DWORD,
+    dwFlags: DWORD,
+    lpSize: *usize,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn UpdateProcThreadAttribute(
+    lpAttributeList: *anyopaque,
+    dwFlags: DWORD,
+    Attribute: usize,
+    lpValue: *const anyopaque,
+    cbSize: usize,
+    lpPreviousValue: ?*anyopaque,
+    lpReturnSize: ?*usize,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn DeleteProcThreadAttributeList(lpAttributeList: *anyopaque) callconv(.winapi) void;
+
+pub extern "kernel32" fn CreateProcessW(
+    lpApplicationName: ?LPCWSTR,
+    lpCommandLine: [*:0]u16,
+    lpProcessAttributes: ?*SECURITY_ATTRIBUTES,
+    lpThreadAttributes: ?*SECURITY_ATTRIBUTES,
+    bInheritHandles: BOOL,
+    dwCreationFlags: windows.CreateProcessFlags,
+    lpEnvironment: ?*anyopaque,
+    lpCurrentDirectory: ?LPCWSTR,
+    lpStartupInfo: *STARTUPINFOW,
+    lpProcessInformation: *PROCESS_INFORMATION,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn ResumeThread(hThread: HANDLE) callconv(.winapi) DWORD;
+pub extern "kernel32" fn CreateJobObjectW(
+    lpJobAttributes: ?*SECURITY_ATTRIBUTES,
+    lpName: ?LPCWSTR,
+) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WaitForSingleObject(hObject: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+pub extern "kernel32" fn WaitForMultipleObjects(
+    nCount: DWORD,
+    lpHandles: [*]const HANDLE,
+    bWaitAll: BOOL,
+    dwMilliseconds: DWORD,
+) callconv(.winapi) DWORD;
+pub extern "kernel32" fn CreateEventW(
+    lpEventAttributes: ?*SECURITY_ATTRIBUTES,
+    bManualReset: BOOL,
+    bInitialState: BOOL,
+    lpName: ?LPCWSTR,
+) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
+
+pub extern "kernel32" fn GetEnvironmentVariableW(
+    lpName: LPCWSTR,
+    lpBuffer: ?[*]u16,
+    nSize: DWORD,
+) callconv(.winapi) DWORD;
+pub extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*:0]u16;
+pub extern "kernel32" fn FreeEnvironmentStringsW(penv: [*:0]u16) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetCommandLineW() callconv(.winapi) [*:0]u16;
+pub extern "kernel32" fn GetLogicalDrives() callconv(.winapi) DWORD;
+pub extern "kernel32" fn GetFileAttributesW(lpFileName: LPCWSTR) callconv(.winapi) DWORD;
+pub extern "kernel32" fn SetFileAttributesW(lpFileName: LPCWSTR, dwFileAttributes: DWORD) callconv(.winapi) BOOL;
+pub extern "kernel32" fn ReadProcessMemory(
+    hProcess: HANDLE,
+    lpBaseAddress: *const anyopaque,
+    lpBuffer: *anyopaque,
+    nSize: usize,
+    lpNumberOfBytesRead: ?*usize,
+) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CancelSynchronousIo(hThread: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn SetConsoleCtrlHandler(
+    HandlerRoutine: ?*const fn (DWORD) callconv(.winapi) BOOL,
+    Add: BOOL,
+) callconv(.winapi) BOOL;
+
+pub extern "ntdll" fn NtQueryInformationProcess(
+    ProcessHandle: HANDLE,
+    ProcessInformationClass: u32,
+    ProcessInformation: *anyopaque,
+    ProcessInformationLength: u32,
+    ReturnLength: ?*u32,
+) callconv(.winapi) NTSTATUS;
+
+pub extern "kernel32" fn OpenProcess(
+    dwDesiredAccess: DWORD,
+    bInheritHandle: BOOL,
+    dwProcessId: DWORD,
+) callconv(.winapi) ?HANDLE;
+
+pub extern "kernel32" fn CreateFileW(
+    lpFileName: LPCWSTR,
+    dwDesiredAccess: DWORD,
+    dwShareMode: DWORD,
+    lpSecurityAttributes: ?*SECURITY_ATTRIBUTES,
+    dwCreationDisposition: DWORD,
+    dwFlagsAndAttributes: DWORD,
+    hTemplateFile: ?HANDLE,
+) callconv(.winapi) ?HANDLE;
+
+pub extern "kernel32" fn SetNamedPipeHandleState(
+    hNamedPipe: HANDLE,
+    lpMode: ?*DWORD,
+    lpMaxCollectionCount: ?*DWORD,
+    lpCollectDataTimeout: ?*DWORD,
+) callconv(.winapi) BOOL;

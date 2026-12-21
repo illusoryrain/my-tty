@@ -1,4 +1,4 @@
-//! my-tty：把 Linux PTY 暴露成浏览器里的终端。
+//! my-tty：把 Linux PTY / Windows ConPTY 暴露成浏览器里的终端。
 //!
 //! 静态页面、WebSocket 升级、PTY 桥接，以及内置的 SSH 客户端（src/ssh/）。
 //! 远程连接不调用系统 ssh；传输与认证都由 Zig 标准库的 crypto 实现。

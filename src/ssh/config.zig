@@ -1,8 +1,10 @@
 //! ~/.ssh/config 的读取与 Host 解析。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const pty = @import("../pty.zig");
+const platform = @import("../platform.zig");
 const glob = @import("glob.zig");
 
 pub const Strict = enum { yes, accept_new, no };
@@ -91,7 +93,10 @@ pub fn resolve(
     defer alloc.free(path);
 
     const user = blk: {
-        if (environ.getPosix("USER")) |u| break :blk try alloc.dupe(u8, u);
+        if (try platform.environGetAlloc(alloc, environ, "USER")) |u| break :blk u;
+        if (builtin.os.tag == .windows) {
+            if (try platform.environGetAlloc(alloc, environ, "USERNAME")) |u| break :blk u;
+        }
         break :blk try alloc.dupe(u8, "root");
     };
 
@@ -177,7 +182,7 @@ fn include(st: *State, value: []const u8) Error!void {
     if (pattern.len > 0 and pattern[0] == '~') {
         owned = try std.fmt.allocPrint(st.alloc, "{s}{s}", .{ st.home, pattern[1..] });
         pattern = owned.?;
-    } else if (pattern.len > 0 and pattern[0] != '/') {
+    } else if (!std.fs.path.isAbsolute(pattern)) {
         owned = try std.fmt.allocPrint(st.alloc, "{s}/.ssh/{s}", .{ st.home, pattern });
         pattern = owned.?;
     }
@@ -372,7 +377,7 @@ fn expandPath(st: *State, value: []const u8) Error![]u8 {
     if (value.len > 0 and value[0] == '~') {
         return std.fmt.allocPrint(st.alloc, "{s}{s}", .{ st.home, value[1..] });
     }
-    if (value.len > 0 and value[0] != '/') {
+    if (!std.fs.path.isAbsolute(value)) {
         return std.fmt.allocPrint(st.alloc, "{s}/.ssh/{s}", .{ st.home, value });
     }
     return st.alloc.dupe(u8, value);

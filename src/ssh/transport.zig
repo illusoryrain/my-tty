@@ -1,24 +1,47 @@
 //! SSH 传输层：TCP 连接、标识串、包读写。
 //!
-//! 一个 Transport 只由它的 owner 线程使用，不做加锁。
+//! 一个 Transport 只由它的 owner 线程使用，不做加锁。Windows 的 AFD socket
+//! 不能 poll，所以登录后的 owner 循环使用独立读线程把网络字节搬进队列，
+//! 由 owner 线程按需取走；握手/测试阶段还未启动读线程时直接阻塞读写。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = std.Io.net;
+const platform = @import("../platform.zig");
+const pty = @import("../pty.zig");
+const win = platform.win;
 const posix = std.posix;
 const linux = std.os.linux;
 const wire = @import("wire.zig");
+
+const is_windows = builtin.os.tag == .windows;
 
 pub const ConnectError = error{
     UnknownHost,
     ConnectFailed,
 } || std.mem.Allocator.Error;
 
+const Rx = if (is_windows) struct {
+    io: Io = undefined,
+    gpa: std.mem.Allocator = undefined,
+    stream: ?net.Stream = null,
+    local: ?pty.Handle = null,
+    mutex: Io.Mutex = .init,
+    buf: std.ArrayList(u8) = .empty,
+    eof: bool = false,
+    event: ?win.HANDLE = null,
+    thread: ?std.Thread = null,
+    thread_handle: ?win.HANDLE = null,
+} else struct {};
+
 pub const Transport = struct {
     io: Io,
     gpa: std.mem.Allocator,
     stream: ?net.Stream = null,
-    fd: posix.fd_t,
+    fd: (if (is_windows) void else posix.fd_t) = if (is_windows) {} else -1,
+    local: (if (is_windows) ?pty.Handle else void) = if (is_windows) null else {},
+    rx: Rx = .{},
     chacha: ?wire.Chacha = null,
     strict: bool = false,
     /// 未消费的字节；start 之前是已经消费的前缀。
@@ -34,7 +57,9 @@ pub const Transport = struct {
         const options: net.IpAddress.ConnectOptions = .{
             .mode = .stream,
             .protocol = .tcp,
-            .timeout = if (timeout_ms > 0)
+            // std.Io.Threaded 的 Windows netConnectIpWindows 对带 timeout 的连接
+            // 直接 panic（上游 TODO），因此 Windows 上按阻塞 connect 处理。
+            .timeout = if (timeout_ms > 0 and !is_windows)
                 .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(timeout_ms)) } }
             else
                 .none,
@@ -43,7 +68,7 @@ pub const Transport = struct {
         // 先按字面地址处理（含带 zone 的 IPv6），不要把 IP 当域名走 DNS。
         if (net.IpAddress.resolve(io, host, port)) |addr| {
             const stream = addr.connect(io, options) catch return error.ConnectFailed;
-            return .{ .io = io, .gpa = gpa, .stream = stream, .fd = stream.socket.handle };
+            return make(io, gpa, stream, null);
         } else |_| {}
 
         // 域名：用 HostName.connect 解析全部 A/AAAA 并逐个尝试，和系统 ssh
@@ -54,15 +79,74 @@ pub const Transport = struct {
             error.UnknownHostName, error.NoAddressReturned => return error.UnknownHost,
             else => return error.ConnectFailed,
         };
-        return .{ .io = io, .gpa = gpa, .stream = stream, .fd = stream.socket.handle };
+        return make(io, gpa, stream, null);
     }
 
-    /// 用一个已有的 fd 作为传输层（ProxyJump 的 direct-tcpip 桥接）。
-    pub fn fromFd(io: Io, gpa: std.mem.Allocator, fd: posix.fd_t) Transport {
-        return .{ .io = io, .gpa = gpa, .fd = fd };
+    fn make(io: Io, gpa: std.mem.Allocator, stream: net.Stream, local: ?pty.Handle) Transport {
+        return .{
+            .io = io,
+            .gpa = gpa,
+            .stream = stream,
+            .fd = if (is_windows) {} else stream.socket.handle,
+            .local = if (is_windows) local else {},
+        };
+    }
+
+    /// 用一个已有的 fd/handle 作为传输层（ProxyJump 的 direct-tcpip 桥接）。
+    pub fn fromFd(io: Io, gpa: std.mem.Allocator, fd: if (is_windows) pty.Handle else posix.fd_t) Transport {
+        if (is_windows) {
+            return .{ .io = io, .gpa = gpa, .local = fd };
+        } else {
+            return .{ .io = io, .gpa = gpa, .fd = fd };
+        }
+    }
+
+    pub fn startReader(self: *Transport) !void {
+        if (!is_windows) return;
+        if (self.stream == null and self.local == null) return;
+        const ev = win.CreateEventW(null, .TRUE, .FALSE, null) orelse return error.SystemResources;
+        self.rx.event = ev;
+        self.rx.io = self.io;
+        self.rx.gpa = self.gpa;
+        self.rx.stream = self.stream;
+        self.rx.local = self.local;
+        self.rx.eof = false;
+        self.rx.buf = .empty;
+        const th = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, rxLoop, .{&self.rx}) catch {
+            win.CloseHandle(ev);
+            self.rx.event = null;
+            return error.SystemResources;
+        };
+        self.rx.thread_handle = th.getHandle();
+        self.rx.thread = th;
+    }
+
+    pub fn stopReader(self: *Transport) void {
+        if (!is_windows) return;
+        if (self.rx.thread) |t| {
+            if (self.stream) |s| {
+                s.shutdown(self.io, .both) catch {};
+                t.join();
+            } else {
+                // 本地管道（ProxyJump 桥接）没有 shutdown；取消阻塞中的 ReadFile。
+                const h = self.rx.thread_handle orelse t.getHandle();
+                while (win.WaitForSingleObject(h, 10) != win.WAIT_OBJECT_0) {
+                    _ = win.CancelSynchronousIo(h);
+                }
+                t.join();
+            }
+            self.rx.thread = null;
+            self.rx.thread_handle = null;
+        }
     }
 
     pub fn deinit(self: *Transport) void {
+        self.stopReader();
+        if (is_windows) {
+            if (self.rx.event) |ev| win.CloseHandle(ev);
+            self.rx.event = null;
+            self.rx.buf.deinit(self.gpa);
+        }
         self.in.deinit(self.gpa);
         self.send_out.deinit(self.gpa);
         self.close();
@@ -71,11 +155,120 @@ pub const Transport = struct {
     pub fn close(self: *Transport) void {
         if (self.stream) |s| {
             s.close(self.io);
+        } else if (is_windows) {
+            if (self.local) |h| pty.closeHandle(h);
+            self.local = null;
         } else if (self.fd >= 0) {
             _ = linux.close(self.fd);
+            self.fd = -1;
         }
         self.stream = null;
-        self.fd = -1;
+        if (is_windows) self.local = null else self.fd = -1;
+    }
+
+    fn rxLoop(rx: *Rx) void {
+        var buf: [64 * 1024]u8 = undefined;
+        while (true) {
+            var n: usize = 0;
+            if (rx.stream) |s| {
+                var iov = [_][]u8{&buf};
+                n = s.read(rx.io, &iov) catch 0;
+            } else if (rx.local) |h| {
+                n = pty.readBlocking(h, &buf) catch 0;
+            } else {
+                n = 0;
+            }
+            if (n == 0) {
+                rx.mutex.lockUncancelable(rx.io);
+                rx.eof = true;
+                rx.mutex.unlock(rx.io);
+                if (rx.event) |ev| _ = win.SetEvent(ev);
+                return;
+            }
+            rx.mutex.lockUncancelable(rx.io);
+            rx.buf.appendSlice(rx.gpa, buf[0..n]) catch {
+                rx.eof = true;
+                rx.mutex.unlock(rx.io);
+                if (rx.event) |ev| _ = win.SetEvent(ev);
+                return;
+            };
+            rx.mutex.unlock(rx.io);
+            if (rx.event) |ev| _ = win.SetEvent(ev);
+        }
+    }
+
+    /// 非阻塞取走读线程已缓冲的字节。
+    fn drainRx(self: *Transport) bool {
+        if (!is_windows) return false;
+        if (self.rx.thread == null) return false;
+        self.rx.mutex.lockUncancelable(self.io);
+        if (self.rx.buf.items.len > 0) {
+            self.in.appendSlice(self.gpa, self.rx.buf.items) catch {
+                self.rx.mutex.unlock(self.io);
+                return false;
+            };
+            self.rx.buf.clearRetainingCapacity();
+            if (!self.rx.eof) {
+                if (self.rx.event) |ev| _ = win.ResetEvent(ev);
+            }
+        }
+        const got = self.in.items.len > 0;
+        self.rx.mutex.unlock(self.io);
+        return got;
+    }
+
+    fn pullRx(self: *Transport) !void {
+        if (!is_windows) return;
+        if (self.rx.thread == null) return;
+        while (true) {
+            self.rx.mutex.lockUncancelable(self.io);
+            if (self.rx.buf.items.len > 0) {
+                self.in.appendSlice(self.gpa, self.rx.buf.items) catch {
+                    self.rx.mutex.unlock(self.io);
+                    return error.OutOfMemory;
+                };
+                self.rx.buf.clearRetainingCapacity();
+                if (!self.rx.eof) {
+                    if (self.rx.event) |ev| _ = win.ResetEvent(ev);
+                }
+                self.rx.mutex.unlock(self.io);
+                return;
+            }
+            if (self.rx.eof) {
+                self.rx.mutex.unlock(self.io);
+                return error.ConnectionClosed;
+            }
+            if (self.rx.event) |ev| _ = win.ResetEvent(ev);
+            self.rx.mutex.unlock(self.io);
+            const ev = self.rx.event orelse return error.ConnectionClosed;
+            const rc = win.WaitForSingleObject(ev, win.INFINITE);
+            if (rc != win.WAIT_OBJECT_0 and rc != win.WAIT_TIMEOUT) return error.ConnectionClosed;
+        }
+    }
+
+    const RxEvent = if (is_windows) ?win.HANDLE else void;
+
+    pub fn rxEventHandle(self: *Transport) RxEvent {
+        if (!is_windows) return {};
+        return self.rx.event;
+    }
+
+    fn readRawBlocking(self: *Transport, dest: []u8) anyerror!usize {
+        if (is_windows) {
+            if (self.stream) |s| {
+                var iov = [_][]u8{dest};
+                const n = s.read(self.io, &iov) catch return error.ConnectFailed;
+                return n;
+            }
+            if (self.local) |h| {
+                return pty.readBlocking(h, dest) catch return error.ConnectFailed;
+            }
+            return error.ConnectFailed;
+        }
+        return posix.read(self.fd, dest) catch |err| switch (err) {
+            error.WouldBlock => return error.WouldBlock,
+            else => return error.ConnectFailed,
+        };
     }
 
     pub fn handshakeStrings(self: *Transport, alloc: std.mem.Allocator, client_version: []const u8) ![]u8 {
@@ -115,10 +308,14 @@ pub const Transport = struct {
     fn fill(self: *Transport) !void {
         const read_chunk = 64 * 1024;
         try self.in.ensureUnusedCapacity(self.gpa, read_chunk);
+        if (is_windows and self.rx.thread != null) {
+            try self.pullRx();
+            return;
+        }
         const dest = self.in.unusedCapacitySlice();
-        const n = posix.read(self.fd, dest[0..read_chunk]) catch |err| switch (err) {
+        const n = self.readRawBlocking(dest[0..read_chunk]) catch |err| switch (err) {
             error.WouldBlock => return,
-            else => return error.ConnectFailed,
+            else => return err,
         };
         if (n == 0) return error.ConnectionClosed;
         self.in.items.len += n;
@@ -145,6 +342,20 @@ pub const Transport = struct {
     }
 
     pub fn writeRaw(self: *Transport, bytes: []const u8) !void {
+        if (is_windows) {
+            if (self.stream) |s| {
+                var write_buf: [4096]u8 = undefined;
+                var w = s.writer(self.io, &write_buf);
+                w.interface.writeAll(bytes) catch return error.ConnectFailed;
+                w.interface.flush() catch return error.ConnectFailed;
+                return;
+            }
+            if (self.local) |h| {
+                pty.writeAll(h, bytes) catch return error.ConnectFailed;
+                return;
+            }
+            return error.ConnectFailed;
+        }
         var off: usize = 0;
         while (off < bytes.len) {
             const rc = std.os.linux.write(self.fd, bytes[off..].ptr, bytes.len - off);
@@ -232,7 +443,8 @@ pub const Transport = struct {
     }
 
     /// 上一次 read 可能一次读进多个包；这些包要优先处理，不能等下一次 poll。
-    pub fn hasBuffered(self: *const Transport) bool {
+    pub fn hasBuffered(self: *Transport) bool {
+        if (is_windows) _ = self.drainRx();
         return self.pending().len > 0;
     }
 };

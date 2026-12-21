@@ -6,9 +6,11 @@
 //! 这里刻意不碰网络、不碰 PTY，方便单元测试。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const net = std.Io.net;
 
 pub const default_config_path = "my-tty.json";
+const default_shell = if (builtin.os.tag == .windows) "C:\\Windows\\System32\\cmd.exe" else "/bin/bash";
 
 /// 当前版本；发布时必须与 build.zig.zon 和 git tag 一致。
 pub const version = "0.1.7";
@@ -18,7 +20,7 @@ pub const Config = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 7387,
     /// 登录 shell 的绝对路径。
-    shell: []const u8 = "/bin/bash",
+    shell: []const u8 = default_shell,
     /// 登录密码。未配置时由 main 生成随机密码并打印到终端。
     password: ?[]const u8 = null,
     /// 登录会话有效期（天）。
@@ -58,7 +60,7 @@ pub const Config = struct {
         \\  --config <path>      配置文件（默认 ./my-tty.json，存在才加载）
         \\  --host <ipv4>        监听地址（默认 127.0.0.1）
         \\  --port <1-65535>     监听端口（默认 7387）
-        \\  --shell <path>       登录 shell（默认 $SHELL 或 /bin/bash）
+        \\  --shell <path>       登录 shell（默认 $SHELL/ComSpec 或平台默认）
         \\  --password <secret>  登录密码；不填则每次启动随机生成
         \\  --version            显示版本
         \\  --session-ttl-days <n>  登录有效期，默认 7 天
@@ -73,7 +75,7 @@ pub const Config = struct {
         \\  {
         \\    "host": "127.0.0.1",
         \\    "port": 7387,
-        \\    "shell": "/bin/bash",
+        \\    "shell": "/path/to/shell",
         \\    "password": "replace-with-a-long-random-password",
         \\    "session_ttl_days": 7,
         \\    "session_idle_hours": 24,
@@ -172,16 +174,24 @@ pub const Config = struct {
             }
         }
 
-        // 只有在没人显式配置 shell 时，才拿进程的 $SHELL 兜底。
+        // 只有在没人显式配置 shell 时，才拿进程环境的默认 shell 兜底。
         if (!shell_set) {
-            if (env.get("SHELL")) |v| cfg.shell = v;
+            if (builtin.os.tag == .windows) {
+                if (env.get("ComSpec")) |v| cfg.shell = v;
+            } else {
+                if (env.get("SHELL")) |v| cfg.shell = v;
+            }
         }
 
         if (!std.fs.path.isAbsolute(cfg.shell)) return error.InvalidShell;
         const shell_st = std.Io.Dir.cwd().statFile(init.io, cfg.shell, .{}) catch
             return error.ShellNotFound;
-        if (shell_st.kind != .file or (shell_st.permissions.toMode() & 0o111) == 0)
-            return error.ShellNotFound;
+        if (builtin.os.tag == .windows) {
+            if (shell_st.kind != .file) return error.ShellNotFound;
+        } else {
+            if (shell_st.kind != .file or (shell_st.permissions.toMode() & 0o111) == 0)
+                return error.ShellNotFound;
+        }
 
         try cfg.validate();
         return cfg;

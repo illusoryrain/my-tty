@@ -24,7 +24,7 @@ pub fn main(
     manager: *session.Manager,
 ) void {
     var token: conn.Token = undefined;
-    conn.register(io, stream.socket.handle, &token) catch {
+    conn.register(io, &stream, &token) catch {
         _ = conn.release();
         stream.close(io);
         return;

@@ -21,10 +21,11 @@
 //! （立即读一次并回报 cwd）或 {t:"close"}。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
-const posix = std.posix;
 const Io = std.Io;
 
+const platform = @import("platform.zig");
 const pty = @import("pty.zig");
 const ssh_conn = @import("ssh/conn.zig");
 const ssh_session = @import("ssh/session.zig");
@@ -442,7 +443,7 @@ pub const Manager = struct {
     /// 退出兜底：只杀 shell（连同后台作业），不释放任何会话结构。
     /// 只应在连接线程可能还引用 manager 时使用。
     pub fn killChildren(self: *Manager) void {
-        var pids: std.ArrayList(posix.pid_t) = .empty;
+        var pids: std.ArrayList(pty.ProcessId) = .empty;
         defer pids.deinit(self.gpa);
 
         self.mutex.lockUncancelable(self.io);
@@ -465,8 +466,12 @@ pub const Manager = struct {
                 r.stop(r.ctx);
                 continue;
             }
-            _ = linux.kill(-s.child, .KILL);
-            _ = linux.kill(s.child, .KILL);
+            if (builtin.os.tag == .windows) {
+                pty.terminateHandle(s.master, s.child);
+            } else {
+                _ = linux.kill(-s.child, .KILL);
+                _ = linux.kill(s.child, .KILL);
+            }
         }
     }
 
@@ -500,7 +505,11 @@ pub const Manager = struct {
                     r.stop(r.ctx);
                     continue;
                 }
-                _ = linux.kill(-s.child, .KILL);
+                if (builtin.os.tag == .windows) {
+                    pty.terminateHandle(s.master, s.child);
+                } else {
+                    _ = linux.kill(-s.child, .KILL);
+                }
             }
         }
     }
@@ -571,13 +580,16 @@ pub const Manager = struct {
         return victim;
     }
 
-    /// 创建失败时按同一顺序回收：wake fd、缓冲区、会话、子进程、PTY。
-    fn abandonSpawn(self: *Manager, spawned: pty.Pty, s: ?*Session, buf: ?[]u8, wake_fd: posix.fd_t) void {
-        if (wake_fd >= 0) _ = linux.close(wake_fd);
+    /// 创建失败时按同一顺序回收：唤醒事件、缓冲区、会话、子进程、PTY。
+    fn abandonSpawn(self: *Manager, spawned: pty.Pty, s: ?*Session, buf: ?[]u8, wake: platform.Waker, reader: platform.PipeReader) void {
+        var w = wake;
+        w.close();
+        var r = reader;
+        r.close(self.io);
         if (buf) |b| self.gpa.free(b);
         if (s) |session| self.gpa.destroy(session);
-        process.killChild(spawned.child);
-        _ = linux.close(spawned.master);
+        pty.terminateHandle(spawned.master, spawned.child);
+        pty.releaseHandle(spawned.master, spawned.child);
     }
 
     fn createLocked(self: *Manager, auth_session: [16]u8) !*Session {
@@ -597,21 +609,24 @@ pub const Manager = struct {
             .rows = 24,
         }) catch return error.PtySpawnFailed;
 
-        // eventfd 只用来叫醒 poll；失败时退回 500ms 超时，不影响会话可用性。
-        const wake_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        const wake_fd: posix.fd_t = switch (linux.errno(wake_rc)) {
-            .SUCCESS => @intCast(wake_rc),
-            else => -1,
-        };
+        // 唤醒事件只用来叫醒等待；失败时退回 500ms 超时，不影响会话可用性。
+        const wake = platform.Waker.init(self.io) catch platform.Waker{};
 
         const s = self.gpa.create(Session) catch {
-            self.abandonSpawn(spawned, null, null, wake_fd);
+            self.abandonSpawn(spawned, null, null, wake, .{});
             return error.OutOfMemory;
         };
         const buf = self.gpa.alloc(u8, initial_ring_capacity) catch {
-            self.abandonSpawn(spawned, s, null, wake_fd);
+            self.abandonSpawn(spawned, s, null, wake, .{});
             return error.OutOfMemory;
         };
+        var reader: platform.PipeReader = .{};
+        if (builtin.os.tag == .windows) {
+            reader = platform.PipeReader.init(self.io, self.gpa, spawned.master.read) catch |err| {
+                self.abandonSpawn(spawned, s, buf, wake, .{});
+                return err;
+            };
+        }
 
         var id: [16]u8 = undefined;
         self.io.random(&id);
@@ -626,23 +641,24 @@ pub const Manager = struct {
             .buf = buf,
             .buf_max = ring_capacity,
             .last_activity_ns = self.now(),
-            .wake_fd = wake_fd,
+            .wake = wake,
+            .reader = reader,
         };
 
         self.sessions.append(self.gpa, s) catch |err| {
-            self.abandonSpawn(spawned, s, buf, wake_fd);
+            self.abandonSpawn(spawned, s, buf, wake, reader);
             return err;
         };
         self.session_map.put(s.id, s) catch |err| {
             _ = self.sessions.pop();
-            self.abandonSpawn(spawned, s, buf, wake_fd);
+            self.abandonSpawn(spawned, s, buf, wake, reader);
             return err;
         };
 
         s.pump_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, pump, .{s}) catch |err| {
             _ = self.session_map.remove(s.id);
             _ = self.sessions.pop();
-            self.abandonSpawn(spawned, s, buf, wake_fd);
+            self.abandonSpawn(spawned, s, buf, wake, reader);
             return err;
         };
 
@@ -663,23 +679,29 @@ pub const Manager = struct {
 
         const master = conn.start() catch return error.PtySpawnFailed;
 
-        const wake_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        const wake_fd: posix.fd_t = switch (linux.errno(wake_rc)) {
-            .SUCCESS => @intCast(wake_rc),
-            else => -1,
-        };
+        var wake = platform.Waker.init(self.io) catch platform.Waker{};
 
         const s = self.gpa.create(Session) catch {
-            _ = linux.close(master);
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            pty.closeHandle(master);
+            wake.close();
             return error.OutOfMemory;
         };
         const buf = self.gpa.alloc(u8, initial_ring_capacity) catch {
             self.gpa.destroy(s);
-            _ = linux.close(master);
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            pty.closeHandle(master);
+            wake.close();
             return error.OutOfMemory;
         };
+        var reader: platform.PipeReader = .{};
+        if (builtin.os.tag == .windows) {
+            reader = platform.PipeReader.init(self.io, self.gpa, master.read) catch |err| {
+                self.gpa.free(buf);
+                self.gpa.destroy(s);
+                pty.closeHandle(master);
+                wake.close();
+                return err;
+            };
+        }
 
         var id: [16]u8 = undefined;
         self.io.random(&id);
@@ -695,32 +717,36 @@ pub const Manager = struct {
             .buf = buf,
             .buf_max = ring_capacity,
             .last_activity_ns = self.now(),
-            .wake_fd = wake_fd,
+            .wake = wake,
+            .reader = reader,
         };
 
         self.sessions.append(self.gpa, s) catch |err| {
+            reader.close(self.io);
             self.gpa.free(buf);
             self.gpa.destroy(s);
-            _ = linux.close(master);
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            pty.closeHandle(master);
+            wake.close();
             return err;
         };
         self.session_map.put(s.id, s) catch |err| {
             _ = self.sessions.pop();
+            reader.close(self.io);
             self.gpa.free(buf);
             self.gpa.destroy(s);
-            _ = linux.close(master);
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            pty.closeHandle(master);
+            wake.close();
             return err;
         };
 
         s.pump_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, pump, .{s}) catch |err| {
             _ = self.session_map.remove(s.id);
             _ = self.sessions.pop();
+            reader.close(self.io);
             self.gpa.free(buf);
             self.gpa.destroy(s);
-            _ = linux.close(master);
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            pty.closeHandle(master);
+            wake.close();
             return err;
         };
         s.remote_thread = std.Thread.spawn(.{ .stack_size = pump_stack }, ssh_conn.Conn.loop, .{conn}) catch |err| {
@@ -728,10 +754,11 @@ pub const Manager = struct {
             _ = self.sessions.pop();
             s.remote.?.stop(s.remote.?.ctx);
             s.pump_thread.?.join();
+            reader.close(self.io);
             self.gpa.free(buf);
             self.gpa.destroy(s);
-            _ = linux.close(master);
-            if (wake_fd >= 0) _ = linux.close(wake_fd);
+            pty.closeHandle(master);
+            wake.close();
             return err;
         };
 
@@ -759,8 +786,10 @@ pub const Manager = struct {
 
         if (!s.stopping.load(.acquire)) {
             if (s.remote) |r| {
-                // 关闭 SSH 通道；owner 线程收起 socketpair，pump 读到 EOF。
+                // 关闭 SSH 通道；owner 线程收起本地管道，pump 读到 EOF。
                 r.stop(r.ctx);
+            } else if (builtin.os.tag == .windows) {
+                pty.terminateHandle(s.master, s.child);
             } else {
                 // 后台作业会被 job control 拆到新的进程组，单杀 -pid 收不干净；
                 // 先按 session id 扫一遍 /proc，再 HUP shell。
@@ -768,10 +797,7 @@ pub const Manager = struct {
                 _ = linux.kill(-s.child, .HUP);
                 _ = linux.kill(s.child, .HUP);
             }
-            if (s.wake_fd >= 0) {
-                var one: u64 = 1;
-                _ = linux.write(s.wake_fd, std.mem.asBytes(&one), @sizeOf(u64));
-            }
+            s.wake.wake();
             s.stopping.store(true, .release);
         }
         if (s.pump_thread) |t| {
@@ -788,7 +814,7 @@ pub const Manager = struct {
     fn stopBatch(self: *Manager, sessions: []const *Session) void {
         if (sessions.len == 0) return;
 
-        var pids: std.ArrayList(posix.pid_t) = .empty;
+        var pids: std.ArrayList(pty.ProcessId) = .empty;
         defer pids.deinit(self.gpa);
 
         var scan_all = true;
@@ -823,12 +849,15 @@ pub const Manager = struct {
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
         std.debug.print("会话回收 sid={s} pid={d}\n", .{ sid[0..], s.child });
         self.stopSession(s, true);
+        s.reader.close(self.io);
         if (s.remote) |r| {
             r.destroy(r.ctx);
             s.remote = null;
-        } else pty.reap(s.child);
-        _ = linux.close(s.master);
-        if (s.wake_fd >= 0) _ = linux.close(s.wake_fd);
+            pty.closeHandle(s.master);
+        } else {
+            pty.releaseHandle(s.master, s.child);
+        }
+        s.wake.close();
         self.gpa.free(s.buf);
         self.gpa.destroy(s);
     }
