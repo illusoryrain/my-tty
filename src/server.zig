@@ -148,7 +148,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
 
     const addr = try net.IpAddress.parseIp4(cfg.host, cfg.port);
     var listener = if (builtin.os.tag == .windows)
-        addr.listen(io, .{ .reuse_address = true }) catch return error.SocketFailed
+        addr.listen(io, .{}) catch return error.SocketFailed
     else
         try listenReuseAddr(addr);
     defer listener.deinit(io);

@@ -1,4 +1,4 @@
-import { MAX_PANES, clampFont, coarsePointer, interruptBtn, keysBar, statusEl, store } from "./app-state.js";
+import { MAX_PANES, clampFont, interruptBtn, keysBar, statusEl, store } from "./app-state.js";
 import { started } from "./authentication.js";
 import { copyText } from "./clipboard.js";
 import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
@@ -260,8 +260,10 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
         }
 
         // 普通 input（keydown 没发字符，或设备只发 input）：清掉 xterm 的去重
-        // 标记，让它的 _inputEvent 发这一次。
+        // 标记，让它的 _inputEvent 发这一次；同时清空 textarea，避免它随着
+        // 整场会话一直累积已提交的文本（组合输入的 start 位置也会越来越靠后）。
         core._keyDownSeen = false;
+        helperTextarea.value = "";
       },
       true
     );
@@ -590,28 +592,18 @@ function consumeKey(event) {
   event.stopPropagation();
 }
 
-// 可打印字符（不含 Ctrl/Alt/Meta、组合输入和功能键）。
-function isPrintableKeyEvent(event) {
-  if (event.ctrlKey || event.altKey || event.metaKey) return false;
-  if (event.isComposing || event.keyCode === 229) return false;
-  if (event.key && event.key.length === 1) return true;
-  const code = event.keyCode || event.charCode;
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 32
-  );
-}
-
-// 组合输入期间单独看键本身是否普通字符（event.key === '8' / ' ' 等）。
-// 不排除 isComposing：IME 候选选择键有时会以普通 Printable keydown 到达，
-// 交给 xterm 会把正在组合的拼音当成分结束并直接把候选序号发给终端。
+// 可打印字符（不含 Ctrl/Alt/Meta 和功能键）。IME 组合期间也返回 true：
+// 候选数字/空格有时会以普通 keydown 到达，不能让 xterm 提前 finalize 并
+// 把原始键发给终端；统一让浏览器的 input/composition 事件提交最终文本。
 function isPlainCharEvent(event) {
   if (event.ctrlKey || event.altKey || event.metaKey) return false;
+  if (event.keyCode === 229) return false;
   if (event.key && event.key.length === 1) return true;
-  const code = event.charCode || event.keyCode;
-  return code >= 32 && code !== 127;
+  if (event.type === "keypress") {
+    const code = event.charCode || event.keyCode;
+    return code >= 32 && code !== 127 && code !== 229;
+  }
+  return false;
 }
 
 // 复制/粘贴只处理 Ctrl（Linux/Windows）：
@@ -624,20 +616,10 @@ function isPlainCharEvent(event) {
 // macOS 的 Cmd+C / Cmd+V 不在这里处理：xterm 本来就不会拦截它们，浏览器的
 // 原生 copy/paste 事件会照常触发，由 xterm 自己完成复制和粘贴。
 function handleTermKey(event, pane) {
-  // IME 组合输入还处于激活状态时，可打印键（候选数字、空格等）不能交给
-  // xterm 的 keydown/keypress 处理，否则 xterm 会提前 finalize composition
-  // 并把原始键先发出去；让浏览器的 compositionend/input 提交真正的文本。
-  const core = pane.term._core;
-  const composing =
-    event.isComposing || Boolean(core && core._compositionHelper && core._compositionHelper.isComposing);
-  if (composing && event.type !== "keyup" && isPlainCharEvent(event)) {
-    return false;
-  }
-  // 触摸设备：可打印字符只走 input 路径；keydown/keypress 交给浏览器默认行为
-  // 产生 input，避免 xterm 在键盘事件里先发一次、input 再发一次。
-  if (coarsePointer && event.type !== "keyup" && isPrintableKeyEvent(event)) {
-    return false;
-  }
+  // 所有可打印字符都走浏览器的 beforeinput/input 路径，不让 xterm 在
+  // keydown/keypress 里先发原始键。IME 才能用最终提交文本（含候选词）
+  // 覆盖原始按键，普通按键也不会因 keydown/input 双路径重复。
+  if (event.type !== "keyup" && isPlainCharEvent(event)) return false;
   if (event.type !== "keydown") return true;
 
   // 系统注入的快捷键可能没有 event.code，用 key/keyCode 兜底识别。

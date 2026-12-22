@@ -237,3 +237,16 @@ pub extern "kernel32" fn FindNextFileW(
 
 pub extern "kernel32" fn FindClose(hFindFile: HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn DeleteFileW(lpFileName: LPCWSTR) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetLongPathNameW(
+    lpszShortPath: LPCWSTR,
+    lpszLongPath: [*]u16,
+    cchBuffer: DWORD,
+) callconv(.winapi) DWORD;
+
+/// 当前 Windows 构建号（供前端启用对应版本的 ConPTY 兼容语义）。
+pub fn windowsBuildNumber() u32 {
+    var info: windows.RTL_OSVERSIONINFOW = std.mem.zeroes(windows.RTL_OSVERSIONINFOW);
+    info.dwOSVersionInfoSize = @sizeOf(windows.RTL_OSVERSIONINFOW);
+    if (windows.ntdll.RtlGetVersion(&info) != .SUCCESS) return 0;
+    return info.dwBuildNumber;
+}

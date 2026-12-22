@@ -184,7 +184,14 @@ export function connectPane(pane) {
     if (msg.t === "ready") {
       // 服务端会在回放前给出权威起点；换会话（如服务端重启）时重置偏移。
       if (typeof msg.offset === "number") pane.offset = msg.offset;
-      if (msg.windows) pane.windows = true;
+      if (msg.windows) {
+        if (!pane.windows) {
+          pane.windows = true;
+          if (Number.isInteger(msg.windowsBuild) && msg.windowsBuild > 0) {
+            pane.term.options.windowsPty = { backend: "conpty", buildNumber: msg.windowsBuild };
+          }
+        }
+      }
       if (msg.session) {
         if (msg.session !== pane.sessionId) {
           const replaced = !!pane.sessionId;

@@ -552,15 +552,34 @@ pub fn createDuplex(io: Io, alloc: std.mem.Allocator) !Duplex {
 fn toVirtualPath(utf8: []const u8, buf: []u8) ?usize {
     if (buf.len < utf8.len + 2) return null;
     var pos: usize = 0;
+    var start: usize = 0;
     if (utf8.len >= 2 and utf8[1] == ':') {
         buf[0] = '/';
-        pos = 1;
+        buf[1] = std.ascii.toUpper(utf8[0]);
+        pos = 2;
+        start = 2;
     }
-    for (utf8) |c| {
+    for (utf8[start..]) |c| {
         buf[pos] = if (c == '\\') '/' else c;
         pos += 1;
     }
     return pos;
+}
+
+/// 把 shell 报出的绝对路径解析成磁盘上的真实大小写（GetLongPathNameW），
+/// 再转成虚拟路径。Windows 文件树按实际目录名显示，shell 里 `cd c:\windows`
+/// 保留输入大小写时也能对上 C:/Windows。
+fn canonicalVirtualPath(raw_utf8: []const u8, buf: []u8) ?usize {
+    var raw_w: [std.fs.max_path_bytes]u16 = undefined;
+    const raw_len = std.unicode.utf8ToUtf16Le(&raw_w, raw_utf8) catch return toVirtualPath(raw_utf8, buf);
+    if (raw_len >= raw_w.len) return toVirtualPath(raw_utf8, buf);
+    raw_w[raw_len] = 0;
+    var long_w: [std.fs.max_path_bytes]u16 = undefined;
+    const n = win.GetLongPathNameW(raw_w[0..raw_len :0].ptr, &long_w, @intCast(long_w.len));
+    const chosen_w = if (n > 0 and n < long_w.len) long_w[0..@intCast(n)] else raw_w[0..raw_len];
+    var utf8_buf: [3 * std.fs.max_path_bytes]u8 = undefined;
+    const n8 = std.unicode.wtf16LeToWtf8(&utf8_buf, chosen_w);
+    return toVirtualPath(utf8_buf[0..n8], buf);
 }
 
 fn powershellSidecarPath(alloc: std.mem.Allocator, pid: u32) ![]u8 {
@@ -597,7 +616,7 @@ fn readPowerShellCwd(pid: u32, buf: []u8) ?usize {
     while (text.len > 0 and (text[text.len - 1] == '\r' or text[text.len - 1] == '\n' or text[text.len - 1] == 0))
         text = text[0 .. text.len - 1];
     if (text.len == 0) return null;
-    return toVirtualPath(text, buf);
+    return canonicalVirtualPath(text, buf);
 }
 
 /// 读取 shell 进程当前目录（PEB.ProcessParameters.CurrentDirectory.DosPath），
@@ -643,5 +662,5 @@ pub fn readCwd(io: Io, handle: Handle, child: ProcessId, buf: []u8) ?usize {
         return null;
     const utf8 = std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, wide[0 .. nbytes / 2]) catch return null;
     defer std.heap.page_allocator.free(utf8);
-    return toVirtualPath(utf8, buf);
+    return canonicalVirtualPath(utf8, buf);
 }

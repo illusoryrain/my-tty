@@ -317,8 +317,12 @@ pub const Manager = struct {
             _ = self.live_attachments.fetchSub(1, .acq_rel);
         }
 
-        const win_flag: []const u8 = if (builtin.os.tag == .windows and session.remote == null) ",\"windows\":true" else "";
-        var hello_buf: [160]u8 = undefined;
+        var win_buf: [64]u8 = undefined;
+        const win_flag: []const u8 = if (builtin.os.tag == .windows and session.remote == null)
+            std.fmt.bufPrint(&win_buf, ",\"windows\":true,\"windowsBuild\":{d}", .{platform.win.windowsBuildNumber()}) catch ",\"windows\":true"
+        else
+            "";
+        var hello_buf: [192]u8 = undefined;
         const hello = std.fmt.bufPrint(
             &hello_buf,
             "{{\"t\":\"ready\",\"session\":\"{s}\",\"offset\":{d}{s}}}",
