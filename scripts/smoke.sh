@@ -58,7 +58,7 @@ curl -fsS "$BASE/vendor/xterm/xterm.js" -o /dev/null
 pass xterm.js
 
 echo "== check-config =="
-"$BIN" --check-config 2>&1 | grep -c '配置检查通过' >/dev/null
+"$BIN" --check-config 2>&1 | grep -c 'config check passed' >/dev/null
 pass check-config
 
 echo "== security headers =="
@@ -336,7 +336,7 @@ echo "== graceful shutdown =="
 kill -TERM "$PID"
 wait "$PID" 2>/dev/null || true
 PID=""
-grep -c '已退出' "$LOG" >/dev/null
+grep -c 'exited' "$LOG" >/dev/null
 pass "graceful shutdown"
 
 echo

@@ -17,7 +17,7 @@ pub fn makeDir(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     Dir.cwd().createDirPath(io, abs) catch |err| return respond.failMapped(request, arena, err);
 
     var pb: [256]u8 = undefined;
-    std.debug.print("新建目录 /{s}\n", .{log_text.logText(&pb, rel)});
+    std.debug.print("mkdir /{s}\n", .{log_text.logText(&pb, rel)});
 
     const Payload = struct { ok: bool };
     return respond.respondJson(request, arena, .ok, Payload{ .ok = true });
@@ -46,7 +46,7 @@ pub fn rename(io: Io, arena: Allocator, request: *http.Server.Request) !void {
 
     var fb: [256]u8 = undefined;
     var tb: [256]u8 = undefined;
-    std.debug.print("重命名 /{s} -> /{s}\n", .{ log_text.logText(&fb, from_rel), log_text.logText(&tb, to_rel) });
+    std.debug.print("rename /{s} -> /{s}\n", .{ log_text.logText(&fb, from_rel), log_text.logText(&tb, to_rel) });
 
     const Payload = struct { ok: bool };
     return respond.respondJson(request, arena, .ok, Payload{ .ok = true });
@@ -68,7 +68,7 @@ pub fn delete(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     }
 
     var pb: [256]u8 = undefined;
-    std.debug.print("删除 /{s}\n", .{log_text.logText(&pb, rel)});
+    std.debug.print("delete /{s}\n", .{log_text.logText(&pb, rel)});
 
     const Payload = struct { ok: bool };
     return respond.respondJson(request, arena, .ok, Payload{ .ok = true });

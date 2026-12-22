@@ -68,7 +68,7 @@ pub fn handle(
             if (peer_mod.shouldLogAuthFailure(io, peer)) {
                 var pb: [64]u8 = undefined;
                 var lb: [256]u8 = undefined;
-                std.debug.print("未认证 API path={s} peer={s} cookie={s}\n", .{
+                std.debug.print("unauthenticated API path={s} peer={s} cookie={s}\n", .{
                     log_text.logText(&lb, path),
                     peer_mod.peerText(&pb, peer),
                     if (auth.cookieFromRequest(request) == null) "no" else "yes",
@@ -78,7 +78,7 @@ pub fn handle(
         };
         if (std.mem.eql(u8, path, "/api/auth/logout")) {
             var pb: [64]u8 = undefined;
-            std.debug.print("注销 peer={s}\n", .{peer_mod.peerText(&pb, peer)});
+            std.debug.print("logout peer={s}\n", .{peer_mod.peerText(&pb, peer)});
             return auth_routes.handleLogout(auth_state, manager, trust_forwarded, request);
         }
         if (std.mem.eql(u8, path, "/api/auth/status")) return auth_routes.handleStatus(request);

@@ -11,7 +11,7 @@ const server = @import("server.zig");
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = init.minimal.args.toSlice(arena) catch {
-        std.debug.print("无法解析命令行参数\n", .{});
+        std.debug.print("failed to parse command-line arguments\n", .{});
         std.process.exit(2);
     };
 
@@ -27,12 +27,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var cfg = config.Config.parse(arena, init) catch |err| {
-        std.debug.print("配置错误: {s}\n\n{s}", .{ describe(err), config.Config.usage });
+        std.debug.print("config error: {s}\n\n{s}", .{ describe(err), config.Config.usage });
         std.process.exit(2);
     };
 
     if (argsContain(args, "--check-config")) {
-        std.debug.print("配置检查通过: host={s} port={d} login={d}d/{d}h max_tcp_connections={d} max_terminals={d} pty_idle={d}m\n", .{
+        std.debug.print("config check passed: host={s} port={d} login={d}d/{d}h max_tcp_connections={d} max_terminals={d} pty_idle={d}m\n", .{
             cfg.host, cfg.port, cfg.session_ttl_days, cfg.session_idle_hours, cfg.max_tcp_connections, cfg.max_terminals, cfg.pty_idle_minutes,
         });
         return;
@@ -43,14 +43,14 @@ pub fn main(init: std.process.Init) !void {
         init.io.random(&raw);
         const hex = std.fmt.bytesToHex(raw, .lower);
         cfg.password = arena.dupe(u8, &hex) catch {
-            std.debug.print("无法生成随机密码\n", .{});
+            std.debug.print("failed to generate random password\n", .{});
             std.process.exit(2);
         };
-        std.debug.print("未配置密码，本次启动使用随机密码: {s}\n（重启会更换；请用 --password 或配置文件固定）\n", .{cfg.password.?});
+        std.debug.print("no password configured; using a random password for this run: {s}\n(this changes on restart; use --password or a config file to keep it)\n", .{cfg.password.?});
     }
 
     server.run(init.io, init.gpa, &cfg) catch |err| {
-        std.debug.print("启动失败: {t}\n", .{err});
+        std.debug.print("startup failed: {t}\n", .{err});
         std.process.exit(1);
     };
 }
@@ -62,18 +62,18 @@ fn argsContain(args: []const [:0]const u8, needle: []const u8) bool {
 
 fn describe(err: config.Config.ParseError) []const u8 {
     return switch (err) {
-        error.UnknownArgument => "未知参数",
-        error.InvalidPort => "端口不合法",
-        error.InvalidNumber => "数字不合法（需要非负整数）",
-        error.InvalidHost => "监听地址必须是 IPv4 字面量",
-        error.EmptyPassword => "密码不能为空",
-        error.WeakPassword => "密码太弱：至少 8 位，且不能使用 change-me/password",
-        error.InvalidShell => "shell 必须是绝对路径",
-        error.ShellNotFound => "shell 不存在或不可执行",
-        error.InvalidSessionTtl => "登录有效期必须在 1–365 天，空闲超时不得超过 8760 小时",
-        error.InvalidPtyIdle => "pty 保留时间不得超过 7 天（10080 分钟）",
-        error.ConfigReadFailed => "配置文件读取失败",
-        error.ConfigInvalid => "配置文件不是合法 JSON 或字段类型不对",
-        else => "未知错误",
+        error.UnknownArgument => "unknown argument",
+        error.InvalidPort => "invalid port",
+        error.InvalidNumber => "invalid number (expected a non-negative integer)",
+        error.InvalidHost => "listen host must be an IPv4 literal",
+        error.EmptyPassword => "password cannot be empty",
+        error.WeakPassword => "password is too weak: use at least 8 characters and avoid change-me/password",
+        error.InvalidShell => "shell must be an absolute path",
+        error.ShellNotFound => "shell does not exist or is not executable",
+        error.InvalidSessionTtl => "session TTL must be 1-365 days and idle timeout must not exceed 8760 hours",
+        error.InvalidPtyIdle => "pty idle retention must not exceed 7 days (10080 minutes)",
+        error.ConfigReadFailed => "failed to read config file",
+        error.ConfigInvalid => "config file is not valid JSON or has wrong field types",
+        else => "unknown error",
     };
 }

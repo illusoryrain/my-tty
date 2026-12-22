@@ -246,7 +246,9 @@
   flex: 1 1 auto;
   min-height: 0;
   padding: var(--pane-pad-y) var(--pane-pad-x);
-  overflow: hidden;
+  /* clip 而不是 hidden：hidden 仍是滚动容器，输入法组合文本把隐藏 textarea
+     撑出右边界时浏览器会滚动它，整个终端内容跟着左移。 */
+  overflow: clip;
 }
 
 .pane-term .xterm {

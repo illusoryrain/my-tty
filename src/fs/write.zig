@@ -75,7 +75,7 @@ pub fn write(io: Io, gpa: Allocator, arena: Allocator, request: *http.Server.Req
     }
 
     var pb: [256]u8 = undefined;
-    std.debug.print("写入 /{s} ({d} B)\n", .{ log_text.logText(&pb, rel), body.len });
+    std.debug.print("write /{s} ({d} B)\n", .{ log_text.logText(&pb, rel), body.len });
 
     const Payload = struct { ok: bool, path: []const u8, size: usize, version: []const u8 };
     const version = content_hash.contentVersion(body);

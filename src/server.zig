@@ -112,7 +112,7 @@ fn acceptConnections(ctx: *AcceptCtx) void {
             switch (err) {
                 error.Canceled => break,
                 else => {
-                    std.debug.print("accept 失败: {t}\n", .{err});
+                    std.debug.print("accept failed: {t}\n", .{err});
                     Io.sleep(io, Io.Duration.fromMilliseconds(100), .real) catch {};
                     continue;
                 },
@@ -174,7 +174,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
 
     const maint = std.Thread.spawn(.{ .stack_size = maint_stack }, maintenance, .{ io, &auth_state, &manager }) catch null;
 
-    std.debug.print("my-tty 监听 http://{s}:{d}  shell={s}  登录={d}天/{d}h  TCP连接上限={d}  终端上限={d}  保持={d}分钟（0=不限）\n", .{
+    std.debug.print("my-tty listening on http://{s}:{d}  shell={s}  login={d}d/{d}h  max_tcp_connections={d}  max_terminals={d}  pty_idle={d}m (0=unlimited)\n", .{
         cfg.host,
         cfg.port,
         cfg.shell,
@@ -208,7 +208,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     conn.shutdownAllConnections(io);
     if (maint) |t| t.join();
 
-    std.debug.print("正在退出：回收 shell…\n", .{});
+    std.debug.print("shutting down: reaping shells...\n", .{});
     // auth_state/manager 都在本函数的栈上，绝不能在线程还在使用时返回。
     var waited: u32 = 0;
     while (conn.active() > 0 and waited < 500) : (waited += 1) {
@@ -220,10 +220,10 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     } else {
         // 还有连接卡在慢速传输里：不释放会话结构，只杀 shell 后直接退出。
         manager.killChildren();
-        std.debug.print("仍有 {d} 个连接未退出，直接退出\n", .{conn.active()});
+        std.debug.print("{d} connections still active, exiting anyway\n", .{conn.active()});
         std.process.exit(0);
     }
-    std.debug.print("已退出\n", .{});
+    std.debug.print("exited\n", .{});
     if (builtin.os.tag == .windows) std.process.exit(0);
 }
 
@@ -232,7 +232,7 @@ fn maintenance(io: Io, auth_state: *auth.Auth, manager: *session.Manager) void {
     // 1 秒一跳，便于 SIGTERM 时尽快 join；每 60 跳做一次清理。
     while (!shutting_down.load(.acquire)) {
         Io.sleep(io, Io.Duration.fromSeconds(1), .real) catch |err| {
-            std.debug.print("维护线程休眠失败: {t}，停止清理\n", .{err});
+            std.debug.print("maintenance sleep failed: {t}, stopping cleanup\n", .{err});
             return;
         };
         if (shutting_down.load(.acquire)) break;

@@ -356,7 +356,7 @@ fn verifyHostKey(
         // 用户已确认主机密钥；known_hosts 不可写（服务用户没有 home、只读挂载）
         // 只影响下次是否还要确认，不能因此阻断已经确认的连接。
         appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca) catch |err|
-            std.debug.print("known_hosts 写入失败: {t}\n", .{err});
+            std.debug.print("failed to write known_hosts: {t}\n", .{err});
         return;
     }
 
@@ -372,7 +372,7 @@ fn verifyHostKey(
             // 用户确认后必须把新 key 写回去，否则每次连接都会拿旧 key 比对，
             // 永远弹“主机密钥已变化”。
             replaceKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
-                std.debug.print("known_hosts 更新失败: {t}\n", .{err});
+                std.debug.print("failed to update known_hosts: {t}\n", .{err});
             return;
         },
         .unknown => {
@@ -382,7 +382,7 @@ fn verifyHostKey(
             defer alloc.free(fp);
             if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, false)) return error.HostKeyRejected;
             appendKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
-                std.debug.print("known_hosts 写入失败: {t}\n", .{err});
+                std.debug.print("failed to write known_hosts: {t}\n", .{err});
             return;
         },
     }

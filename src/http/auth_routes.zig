@@ -47,12 +47,12 @@ pub fn handleLogin(
 
     const login = auth_state.login(parsed.value.password) orelse {
         var pb: [64]u8 = undefined;
-        std.debug.print("登录失败 peer={s}\n", .{peer_mod.peerText(&pb, peer)});
+        std.debug.print("login failed peer={s}\n", .{peer_mod.peerText(&pb, peer)});
         return respond.respond(request, "{\"error\":\"invalid_password\"}\n", .unauthorized);
     };
     {
         var pb: [64]u8 = undefined;
-        std.debug.print("登录成功 peer={s}\n", .{peer_mod.peerText(&pb, peer)});
+        std.debug.print("login succeeded peer={s}\n", .{peer_mod.peerText(&pb, peer)});
     }
 
     const ttl_seconds: i64 = @as(i64, @intCast(cfg.session_ttl_days)) * 86400;

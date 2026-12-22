@@ -670,7 +670,7 @@ pub const Manager = struct {
         };
 
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
-        std.debug.print("会话创建 sid={s} pid={d}\n", .{ sid[0..], s.child });
+        std.debug.print("session created sid={s} pid={d}\n", .{ sid[0..], s.child });
         return s;
     }
 
@@ -770,7 +770,7 @@ pub const Manager = struct {
         };
 
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
-        std.debug.print("远程会话创建 sid={s}\n", .{sid[0..]});
+        std.debug.print("remote session created sid={s}\n", .{sid[0..]});
         return s;
     }
 
@@ -854,7 +854,7 @@ pub const Manager = struct {
 
     fn destroySession(self: *Manager, s: *Session) void {
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
-        std.debug.print("会话回收 sid={s} pid={d}\n", .{ sid[0..], s.child });
+        std.debug.print("session reaped sid={s} pid={d}\n", .{ sid[0..], s.child });
         self.stopSession(s, true);
         s.reader.close(self.io);
         if (s.remote) |r| {

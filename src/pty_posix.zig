@@ -346,7 +346,7 @@ fn chooseHome(io: Io, gpa: std.mem.Allocator, account: ?Account, environ: std.pr
             if (std.Io.Dir.accessAbsolute(io, value, .{ .execute = true })) |_| {
                 return gpa.dupeSentinel(u8, value, 0);
             } else |_| {
-                std.debug.print("HOME={s} 不可访问，改用账号家目录\n", .{value});
+                std.debug.print("HOME={s} not accessible, using account home directory\n", .{value});
             }
         }
         break;

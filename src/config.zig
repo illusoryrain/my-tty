@@ -55,23 +55,23 @@ pub const Config = struct {
     };
 
     pub const usage =
-        \\用法: my-tty [选项]
+        \\Usage: my-tty [options]
         \\
-        \\  --config <path>      配置文件（默认 ./my-tty.json，存在才加载）
-        \\  --host <ipv4>        监听地址（默认 127.0.0.1）
-        \\  --port <1-65535>     监听端口（默认 7387）
-        \\  --shell <path>       登录 shell（默认 $SHELL/ComSpec 或平台默认）
-        \\  --password <secret>  登录密码；不填则每次启动随机生成
-        \\  --version            显示版本
-        \\  --session-ttl-days <n>  登录有效期，默认 7 天
-        \\  --session-idle-hours <n>  空闲超时，默认 24 小时（0 关闭）
-        \\  --max-tcp-connections <n>  最大并发 TCP 连接，0 = 不限制（默认 0）
-        \\  --check-config       只校验配置，然后退出
-        \\  --max-terminals <n>  同时存活的终端数，0 = 不限制（默认 0）
-        \\  --pty-idle-minutes <n>  断开后保留 shell 的分钟数（默认 30，0 关闭）
-        \\  -h, --help           显示本帮助
+        \\  --config <path>          config file (default ./my-tty.json; loaded if present)
+        \\  --host <ipv4>            listen address (default 127.0.0.1)
+        \\  --port <1-65535>         listen port (default 7387)
+        \\  --shell <path>           login shell (default $SHELL/ComSpec or platform default)
+        \\  --password <secret>      login password; a random one is generated if omitted
+        \\  --version                print version
+        \\  --session-ttl-days <n>   login TTL in days (default 7)
+        \\  --session-idle-hours <n> idle timeout in hours (default 24; 0 disables)
+        \\  --max-tcp-connections <n> max concurrent TCP connections (default 0 = unlimited)
+        \\  --check-config           validate config and exit
+        \\  --max-terminals <n>      max live terminals (default 0 = unlimited)
+        \\  --pty-idle-minutes <n>   minutes to keep a shell after disconnect (default 30; 0 disables)
+        \\  -h, --help               show this help
         \\
-        \\配置文件示例（my-tty.json，字段全部可选）:
+        \\Config file example (my-tty.json; all fields optional):
         \\  {
         \\    "host": "127.0.0.1",
         \\    "port": 7387,
@@ -84,12 +84,13 @@ pub const Config = struct {
         \\    "pty_idle_minutes": 30
         \\  }
         \\
-        \\环境变量: MYTTY_CONFIG / MYTTY_HOST / MYTTY_PORT / MYTTY_SHELL /
-        \\          MYTTY_PASSWORD / MYTTY_SESSION_TTL_DAYS / MYTTY_SESSION_IDLE_HOURS /
-        \\          MYTTY_MAX_TCP_CONNECTIONS / MYTTY_MAX_TERMINALS /
-        \\          MYTTY_PTY_IDLE_MINUTES
+        \\Environment variables: MYTTY_CONFIG / MYTTY_HOST / MYTTY_PORT / MYTTY_SHELL /
+        \\                      MYTTY_PASSWORD / MYTTY_SESSION_TTL_DAYS / MYTTY_SESSION_IDLE_HOURS /
+        \\                      MYTTY_MAX_TCP_CONNECTIONS / MYTTY_MAX_TERMINALS /
+        \\                      MYTTY_PTY_IDLE_MINUTES
         \\
-        \\TLS 不在本程序范围内：请只监听回环地址，把明文 HTTP/WS 交给外部反向代理。
+        \\TLS is not built in: bind to loopback and put an external reverse proxy in front
+        \\for plaintext HTTP/WS.
         \\
     ;
 
