@@ -327,6 +327,8 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     retryAttempt: 0,
     retryable: true,
     authStopped: false,
+    // 本地 Windows ConPTY 会话；前端据此补清滚动缓冲。
+    windows: false,
     // 终端输出写队列：xterm 还在解析上一批时到达的帧先攒起来，下一批合成一次 write。
     outQueue: [],
     outHead: 0,
@@ -382,8 +384,10 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     if (!pane.alive && pane.reconnect) pane.reconnect();
   });
 
-  connectPane(pane);
+  // 先把网格布局落到 DOM，connectPane 里的 fitPane 才能量到真实分屏尺寸，
+  // 新会话直接按该尺寸创建 PTY。
   layout(tab);
+  connectPane(pane);
   if (tab === activeTab) focusPane(pane);
   requestAnimationFrame(() => positionPaneBar(pane));
   saveSessions();

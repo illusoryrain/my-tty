@@ -183,6 +183,7 @@ pub fn serve(
     offset: u64,
     ssh_target: ?[]const u8,
     remote_only: bool,
+    size: ?session.Size,
 ) !void {
     var att: Attachment = .{
         .io = io,
@@ -235,6 +236,7 @@ pub fn serve(
             session_id,
             offset,
             if (remote_only) .remote else .local,
+            size,
         );
     };
     attach_result catch |err| {

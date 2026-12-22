@@ -32,6 +32,10 @@ pub fn list(io: Io, arena: Allocator, request: *http.Server.Request) !void {
             entries.append(arena, .{ .name = name, .kind = "directory", .size = 0 }) catch
                 return respond.fail(request, arena, .internal_server_error, "out_of_memory");
         }
+    } else if (builtin.os.tag == .windows) {
+        const abs = paths.resolveExisting(io, arena, rel) catch |err| return respond.failMapped(request, arena, err);
+        listWindowsDirectory(io, arena, abs, &entries, &truncated) catch |err|
+            return respond.failMapped(request, arena, err);
     } else {
         const abs = paths.resolveExisting(io, arena, rel) catch |err| return respond.failMapped(request, arena, err);
         var dir = Dir.cwd().openDir(io, abs, .{ .iterate = true, .follow_symlinks = false }) catch |err|
@@ -81,6 +85,94 @@ pub fn list(io: Io, arena: Allocator, request: *http.Server.Request) !void {
         .entries = entries.items,
         .truncated = truncated,
     });
+}
+
+/// Windows 目录枚举直接取 FIND_DATA 里的属性/大小，避免为每个文件再开一次句柄。
+/// 后者在真实 Windows 上会被 Defender 逐文件检查，几百个文件的目录就会卡很久。
+fn listWindowsDirectory(
+    io: Io,
+    arena: Allocator,
+    abs: []const u8,
+    entries: *std.ArrayList(Entry),
+    truncated: *bool,
+) !void {
+    if (builtin.os.tag != .windows) unreachable;
+    var long_path: []const u8 = abs;
+    if (abs.len >= 240 and !std.mem.startsWith(u8, abs, "\\\\?\\")) {
+        if (std.mem.startsWith(u8, abs, "\\\\")) {
+            long_path = try std.fmt.allocPrint(arena, "\\\\?\\UNC\\{s}", .{abs[2..]});
+        } else {
+            long_path = try std.fmt.allocPrint(arena, "\\\\?\\{s}", .{abs});
+        }
+    }
+    const ends_sep = long_path.len > 0 and (long_path[long_path.len - 1] == '\\' or long_path[long_path.len - 1] == '/');
+    const pattern = if (ends_sep)
+        try std.fmt.allocPrint(arena, "{s}*", .{long_path})
+    else
+        try std.fmt.allocPrint(arena, "{s}\\*", .{long_path});
+    const pattern_w = try std.unicode.wtf8ToWtf16LeAllocZ(arena, pattern);
+
+    var fd: win.WIN32_FIND_DATAW = undefined;
+    const found = win.FindFirstFileW(pattern_w.ptr, &fd) orelse return error.FileNotFound;
+    if (found == win.INVALID_HANDLE_VALUE) {
+        return switch (win.GetLastError()) {
+            .FILE_NOT_FOUND, .NO_MORE_FILES => {},
+            .PATH_NOT_FOUND => error.FileNotFound,
+            .DIRECTORY => error.NotDir,
+            .ACCESS_DENIED => error.AccessDenied,
+            .INVALID_NAME => error.BadPathName,
+            .FILENAME_EXCED_RANGE => error.NameTooLong,
+            else => error.Unexpected,
+        };
+    }
+    defer _ = win.FindClose(found);
+
+    while (true) {
+        const name_w_len = std.mem.indexOfScalar(u16, &fd.cFileName, 0) orelse fd.cFileName.len;
+        const name_w = fd.cFileName[0..name_w_len];
+        const dot = name_w.len == 1 and name_w[0] == '.';
+        const dotdot = name_w.len == 2 and name_w[0] == '.' and name_w[1] == '.';
+        if (!dot and !dotdot) {
+            if (entries.items.len >= limits.max_list_entries) {
+                truncated.* = true;
+                return;
+            }
+            var name_buf: [3 * 260]u8 = undefined;
+            const name_len = std.unicode.wtf16LeToWtf8(&name_buf, name_w);
+            const name_raw = name_buf[0..name_len];
+            if (!std.unicode.utf8ValidateSlice(name_raw)) {
+                truncated.* = true;
+            } else {
+                const name = try arena.dupe(u8, name_raw);
+                var kind: []const u8 = if (fd.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                    "sym_link"
+                else if (fd.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY != 0)
+                    "directory"
+                else
+                    "file";
+                var size: u64 = 0;
+                if (std.mem.eql(u8, kind, "file")) {
+                    size = (@as(u64, fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+                } else if (std.mem.eql(u8, kind, "sym_link")) {
+                    const sep: []const u8 = if (ends_sep) "" else "\\";
+                    const full = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ long_path, sep, name });
+                    if (Dir.cwd().statFile(io, full, .{ .follow_symlinks = true })) |st| {
+                        kind = @tagName(st.kind);
+                        if (st.kind == .file) size = st.size;
+                    } else |_| {}
+                }
+                entries.append(arena, .{ .name = name, .kind = kind, .size = size }) catch
+                    return error.OutOfMemory;
+            }
+        }
+        if (!win.FindNextFileW(found, &fd).toBool()) {
+            switch (win.GetLastError()) {
+                .NO_MORE_FILES => break,
+                .ACCESS_DENIED => return error.AccessDenied,
+                else => return error.Unexpected,
+            }
+        }
+    }
 }
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {

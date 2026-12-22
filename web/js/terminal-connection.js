@@ -27,9 +27,13 @@ export function connectPane(pane) {
   setPaneStatus(pane, "连接中…", "pending");
   pane.reconnect = () => connectPane(pane);
 
+  // 先按当前布局算好行列，随握手带给服务端作为新 ConPTY 的初始尺寸；
+  // 只在 ready 后发 resize 会撞上 conhost 启动竞态而被忽略，终端尺寸就会
+  // 一直停在 80x24，cls 只清掉左上角，旧内容残留在下方/右侧。
+  fitPane(pane);
   // 浏览器会在同源 WebSocket 握手里自动带 HttpOnly Cookie，把票据从 URL
   // 里去掉，代理日志和网络抓包就看不到任何可用凭据。
-  let url = `${wsBase}?offset=${pane.offset}`;
+  let url = `${wsBase}?offset=${pane.offset}&cols=${pane.term.cols}&rows=${pane.term.rows}`;
   if (pane.remoteTarget) {
     if (pane.sessionId) url += `&session=${encodeURIComponent(pane.sessionId)}&remote=1`;
     else url += `&ssh=${encodeURIComponent(pane.remoteTarget)}`;
@@ -180,6 +184,7 @@ export function connectPane(pane) {
     if (msg.t === "ready") {
       // 服务端会在回放前给出权威起点；换会话（如服务端重启）时重置偏移。
       if (typeof msg.offset === "number") pane.offset = msg.offset;
+      if (msg.windows) pane.windows = true;
       if (msg.session) {
         if (msg.session !== pane.sessionId) {
           const replaced = !!pane.sessionId;
@@ -371,9 +376,26 @@ export function flushOutput(pane) {
   }
   pane.outWriting = true;
   pane.term.write(chunk, () => {
+    if (pane.windows) clearConptyScrollback(pane);
     pane.outWriting = false;
     flushOutput(pane);
   });
+}
+
+// 系统 conhost 在 cls / Clear-Host 时不发 CSI 3J（Windows Terminal 是改
+// conhost 自己补的），只会把当前视口重画成空白/顶部提示符，xterm 的滚动
+// 缓冲里仍留着清屏前的输出。清屏后的状态很好认：有滚动历史、光标回到顶部
+// 两行内、其余可见行全空。此时补一条 3J 清掉滚动缓冲；普通 resize 重绘
+// 仍会重画原来的多行内容，不会命中。
+function clearConptyScrollback(pane) {
+  const term = pane.term;
+  const buffer = term.buffer.active;
+  if (buffer.type !== "normal" || buffer.baseY === 0 || buffer.cursorY > 1) return;
+  for (let i = 2; i < term.rows; i += 1) {
+    const line = buffer.getLine(buffer.baseY + i);
+    if (line && line.translateToString(true).trim()) return;
+  }
+  term.write("\x1b[3J");
 }
 
 // 半开连接（手机锁屏、掉 Wi-Fi、笔记本睡眠）不会触发 onclose，只能靠心跳发现。

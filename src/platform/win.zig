@@ -203,3 +203,37 @@ pub extern "kernel32" fn SetNamedPipeHandleState(
     lpMaxCollectionCount: ?*DWORD,
     lpCollectDataTimeout: ?*DWORD,
 ) callconv(.winapi) BOOL;
+
+pub const FILETIME = extern struct {
+    dwLowDateTime: DWORD,
+    dwHighDateTime: DWORD,
+};
+
+pub const WIN32_FIND_DATAW = extern struct {
+    dwFileAttributes: DWORD,
+    ftCreationTime: FILETIME,
+    ftLastAccessTime: FILETIME,
+    ftLastWriteTime: FILETIME,
+    nFileSizeHigh: DWORD,
+    nFileSizeLow: DWORD,
+    dwReserved0: DWORD,
+    dwReserved1: DWORD,
+    cFileName: [260]u16,
+    cAlternateFileName: [14]u16,
+};
+
+pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x10;
+pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x400;
+
+pub extern "kernel32" fn FindFirstFileW(
+    lpFileName: LPCWSTR,
+    lpFindFileData: *WIN32_FIND_DATAW,
+) callconv(.winapi) ?HANDLE;
+
+pub extern "kernel32" fn FindNextFileW(
+    hFindFile: HANDLE,
+    lpFindFileData: *WIN32_FIND_DATAW,
+) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn FindClose(hFindFile: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn DeleteFileW(lpFileName: LPCWSTR) callconv(.winapi) BOOL;

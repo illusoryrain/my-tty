@@ -71,6 +71,14 @@ pub fn main(
                 // 终端可能空闲很久；上面已经 disarm，不再参与 HTTP 空闲清理。
                 const sid = ids.parseSessionId(http_request.queryParam(request.head.target, "session"));
                 const resume_offset = ids.parseOffset(http_request.queryParam(request.head.target, "offset"));
+                const initial_size: ?session.Size = blk: {
+                    const cols_text = http_request.queryParam(request.head.target, "cols") orelse break :blk null;
+                    const rows_text = http_request.queryParam(request.head.target, "rows") orelse break :blk null;
+                    const cols = std.fmt.parseInt(u16, cols_text, 10) catch break :blk null;
+                    const rows = std.fmt.parseInt(u16, rows_text, 10) catch break :blk null;
+                    if (cols < 2 or rows < 1) break :blk null;
+                    break :blk .{ .cols = cols, .rows = rows };
+                };
                 const remote_only = http_request.queryParam(request.head.target, "remote") != null;
                 const ssh_buf = http_request.queryParamDecoded(gpa, request.head.target, "ssh") catch |err| {
                     const status: http.Status = if (err == error.OutOfMemory)
@@ -87,7 +95,7 @@ pub fn main(
                 var peer_buf: [64]u8 = undefined;
                 const peer_name = peer_mod.peerText(&peer_buf, peer_addr);
                 std.debug.print("ws 连接 peer={s}\n", .{peer_name});
-                if (websocket.serve(io, manager, &ws, &stream, auth_session, sid, resume_offset, ssh_target, remote_only)) |_| {
+                if (websocket.serve(io, manager, &ws, &stream, auth_session, sid, resume_offset, ssh_target, remote_only, initial_size)) |_| {
                     std.debug.print("ws 断开 peer={s}\n", .{peer_name});
                 } else |err| {
                     std.debug.print("ws 断开 peer={s}: {t}\n", .{ peer_name, err });

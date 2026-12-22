@@ -15,6 +15,7 @@ pub const Handle = struct {
     process: ?win.HANDLE = null,
     job: ?win.HANDLE = null,
     pid: u32 = 0,
+    powershell: bool = false,
 };
 
 pub const invalid_handle: Handle = .{};
@@ -82,7 +83,55 @@ fn quoteArg(alloc: std.mem.Allocator, arg: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
+fn isPowerShellShell(shell: []const u8) bool {
+    const slash = std.mem.lastIndexOfAny(u8, shell, "\\/") orelse return false;
+    const base = shell[slash + 1 ..];
+    return std.ascii.eqlIgnoreCase(base, "powershell.exe") or
+        std.ascii.eqlIgnoreCase(base, "powershell") or
+        std.ascii.eqlIgnoreCase(base, "pwsh.exe") or
+        std.ascii.eqlIgnoreCase(base, "pwsh");
+}
+
+/// 注入到 PowerShell 的初始命令：保留用户原始 prompt，只在每次 prompt 时把
+/// 真实文件系统位置写进 sidecar 文件。PowerShell 的 Set-Location 不会更新
+/// 进程 PEB CurrentDirectory，不能像 cmd 那样直接读 PEB。
+const powershell_init =
+    \\$global:__mytty_orig_prompt = $function:prompt;
+    \\function global:prompt {
+    \\  try {
+    \\    $p = $executionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath;
+    \\    if ($p) {
+    \\      $d = Join-Path $env:USERPROFILE '.cache\my-tty';
+    \\      [IO.Directory]::CreateDirectory($d) | Out-Null;
+    \\      [IO.File]::WriteAllText((Join-Path $d ('cwd-' + $PID + '.txt')), $p);
+    \\    }
+    \\  } catch {}
+    \\  if ($global:__mytty_orig_prompt) { & $global:__mytty_orig_prompt } else { "PS $p> " }
+    \\}
+;
+
+fn buildPowerShellCommand(alloc: std.mem.Allocator, shell: []const u8) ![:0]u16 {
+    const script_w = try std.unicode.utf8ToUtf16LeAlloc(alloc, powershell_init);
+    defer alloc.free(script_w);
+    const script_bytes = std.mem.sliceAsBytes(script_w);
+    const enc = std.base64.standard.Encoder;
+    const b64 = try alloc.alloc(u8, enc.calcSize(script_bytes.len));
+    defer alloc.free(b64);
+    _ = enc.encode(b64, script_bytes);
+
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    const quoted = try quoteArg(alloc, shell);
+    defer alloc.free(quoted);
+    try line.appendSlice(alloc, quoted);
+    try line.appendSlice(alloc, " -NoExit -ExecutionPolicy Bypass -EncodedCommand ");
+    try line.appendSlice(alloc, b64);
+    return std.unicode.utf8ToUtf16LeAllocZ(alloc, line.items);
+}
+
 fn buildCommandLine(alloc: std.mem.Allocator, opts: SpawnOptions) ![:0]u16 {
+    if (opts.argv == null and isPowerShellShell(opts.shell))
+        return buildPowerShellCommand(alloc, opts.shell);
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(alloc);
     if (opts.argv) |args| {
@@ -328,6 +377,7 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
             .process = pi.hProcess,
             .job = job,
             .pid = pi.dwProcessId,
+            .powershell = opts.argv == null and isPowerShellShell(opts.shell),
         },
         .child = @intCast(pi.dwProcessId),
     };
@@ -441,6 +491,7 @@ pub fn terminateHandle(handle: Handle, child: ProcessId) void {
 pub fn releaseHandle(handle: Handle, child: ProcessId) void {
     _ = child;
     if (handle.kind != .conpty) return;
+    if (handle.powershell and handle.pid != 0) deletePowerShellCwd(handle.pid);
     // 先关掉伪终端两端，让 conhost 的读写立即结束，再 ClosePseudoConsole，
     // 避免没有读端时 ClosePseudoConsole 阻塞在未刷出的终端输出上。
     win.CloseHandle(handle.read);
@@ -498,10 +549,65 @@ pub fn createDuplex(io: Io, alloc: std.mem.Allocator) !Duplex {
     };
 }
 
+fn toVirtualPath(utf8: []const u8, buf: []u8) ?usize {
+    if (buf.len < utf8.len + 2) return null;
+    var pos: usize = 0;
+    if (utf8.len >= 2 and utf8[1] == ':') {
+        buf[0] = '/';
+        pos = 1;
+    }
+    for (utf8) |c| {
+        buf[pos] = if (c == '\\') '/' else c;
+        pos += 1;
+    }
+    return pos;
+}
+
+fn powershellSidecarPath(alloc: std.mem.Allocator, pid: u32) ![]u8 {
+    var home_buf: [std.fs.max_path_bytes]u16 = undefined;
+    const home = envVar("USERPROFILE", &home_buf) orelse return error.NoHome;
+    const home_u8 = try std.unicode.wtf16LeToWtf8Alloc(alloc, home);
+    defer alloc.free(home_u8);
+    const trimmed = std.mem.trimEnd(u8, home_u8, "\\/");
+    return std.fmt.allocPrint(alloc, "{s}\\.cache\\my-tty\\cwd-{d}.txt", .{ trimmed, pid });
+}
+
+fn deletePowerShellCwd(pid: u32) void {
+    const pa = std.heap.page_allocator;
+    const path = powershellSidecarPath(pa, pid) catch return;
+    defer pa.free(path);
+    const path_w = std.unicode.utf8ToUtf16LeAllocZ(pa, path) catch return;
+    defer pa.free(path_w);
+    _ = win.DeleteFileW(path_w.ptr);
+}
+
+fn readPowerShellCwd(pid: u32, buf: []u8) ?usize {
+    const pa = std.heap.page_allocator;
+    const path = powershellSidecarPath(pa, pid) catch return null;
+    defer pa.free(path);
+    const path_w = std.unicode.utf8ToUtf16LeAllocZ(pa, path) catch return null;
+    defer pa.free(path_w);
+    const file = win.CreateFileW(path_w.ptr, 0x80000000, 0x7, null, 3, 0x80, null) orelse return null;
+    if (file == win.INVALID_HANDLE_VALUE) return null;
+    defer win.CloseHandle(file);
+    var raw: [std.fs.max_path_bytes]u8 = undefined;
+    var got: win.DWORD = 0;
+    if (!win.ReadFile(file, &raw, @intCast(raw.len), &got, null).toBool() or got == 0) return null;
+    var text = raw[0..@intCast(got)];
+    while (text.len > 0 and (text[text.len - 1] == '\r' or text[text.len - 1] == '\n' or text[text.len - 1] == 0))
+        text = text[0 .. text.len - 1];
+    if (text.len == 0) return null;
+    return toVirtualPath(text, buf);
+}
+
 /// 读取 shell 进程当前目录（PEB.ProcessParameters.CurrentDirectory.DosPath），
-/// 转成与前端文件系统一致的虚拟绝对路径 `/C:/Users/...`。
+/// 转成与前端文件系统一致的虚拟绝对路径 `/C:/Users/...`。PowerShell 不会在
+/// Set-Location 时更新 PEB，优先读 prompt 写入的 sidecar 文件。
 pub fn readCwd(io: Io, handle: Handle, child: ProcessId, buf: []u8) ?usize {
     _ = io;
+    if (handle.powershell and handle.pid != 0) {
+        if (readPowerShellCwd(handle.pid, buf)) |n| return n;
+    }
     _ = child;
     const process = handle.process orelse return null;
     var pbi: win.PROCESS_BASIC_INFORMATION = undefined;
@@ -537,21 +643,5 @@ pub fn readCwd(io: Io, handle: Handle, child: ProcessId, buf: []u8) ?usize {
         return null;
     const utf8 = std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, wide[0 .. nbytes / 2]) catch return null;
     defer std.heap.page_allocator.free(utf8);
-
-    var pos: usize = 0;
-    if (buf.len < utf8.len + 2) return null;
-    if (utf8.len >= 2 and utf8[1] == ':') {
-        buf[0] = '/';
-        pos = 1;
-        for (utf8) |c| {
-            buf[pos] = if (c == '\\') '/' else c;
-            pos += 1;
-        }
-    } else {
-        for (utf8) |c| {
-            buf[pos] = if (c == '\\') '/' else c;
-            pos += 1;
-        }
-    }
-    return pos;
+    return toVirtualPath(utf8, buf);
 }

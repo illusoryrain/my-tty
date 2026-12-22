@@ -56,6 +56,8 @@ const Retired = struct {
     deadline_ns: i96,
 };
 
+pub const Size = struct { cols: u16, rows: u16 };
+
 pub const Manager = struct {
     io: Io,
     gpa: Allocator,
@@ -219,12 +221,16 @@ pub const Manager = struct {
 
     /// 找到已有会话就 attach；本地模式找不到时创建本地 shell。
     /// 远程模式找不到时直接报错，绝不退回本地 shell。
+    /// size 是新会话（ConPTY）的初始终端尺寸，由前端在建立连接时带上；
+    /// Windows 在 conhost 启动前立即 ResizePseudoConsole 会被吞掉，初始尺寸
+    /// 必须直接交给 CreatePseudoConsole。
     pub fn attach(
         self: *Manager,
         att: *Attachment,
         session_id: ?[16]u8,
         offset: u64,
         mode: AttachMode,
+        size: ?Size,
     ) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -252,7 +258,7 @@ pub const Manager = struct {
                 }
             }
             if (mode == .remote) return error.RemoteSessionExpired;
-            break :blk try self.createLocked(att.auth_session);
+            break :blk try self.createLocked(att.auth_session, size);
         };
 
         try self.attachSessionLocked(att, session, offset);
@@ -311,11 +317,12 @@ pub const Manager = struct {
             _ = self.live_attachments.fetchSub(1, .acq_rel);
         }
 
-        var hello_buf: [128]u8 = undefined;
+        const win_flag: []const u8 = if (builtin.os.tag == .windows and session.remote == null) ",\"windows\":true" else "";
+        var hello_buf: [160]u8 = undefined;
         const hello = std.fmt.bufPrint(
             &hello_buf,
-            "{{\"t\":\"ready\",\"session\":\"{s}\",\"offset\":{d}}}",
-            .{ std.fmt.bytesToHex(session.id, .lower), from },
+            "{{\"t\":\"ready\",\"session\":\"{s}\",\"offset\":{d}{s}}}",
+            .{ std.fmt.bytesToHex(session.id, .lower), from, win_flag },
         ) catch "{\"t\":\"ready\",\"offset\":0}";
         try att.sendText(hello);
 
@@ -592,7 +599,7 @@ pub const Manager = struct {
         pty.releaseHandle(spawned.master, spawned.child);
     }
 
-    fn createLocked(self: *Manager, auth_session: [16]u8) !*Session {
+    fn createLocked(self: *Manager, auth_session: [16]u8, size: ?Size) !*Session {
         const cap = self.cfg.max_terminals;
         if (cap != 0 and self.sessions.items.len >= cap) {
             if (self.evictOneLocked()) |victim| {
@@ -605,8 +612,8 @@ pub const Manager = struct {
         const spawned = pty.spawn(self.io, self.gpa, .{
             .shell = self.cfg.shell,
             .environ = self.cfg.environ,
-            .cols = 80,
-            .rows = 24,
+            .cols = if (size) |s| s.cols else 80,
+            .rows = if (size) |s| s.rows else 24,
         }) catch return error.PtySpawnFailed;
 
         // 唤醒事件只用来叫醒等待；失败时退回 500ms 超时，不影响会话可用性。
