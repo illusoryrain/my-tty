@@ -174,6 +174,18 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     const core = term._core;
     const composing = () => Boolean(core._compositionHelper?.isComposing);
 
+    // TUI 应用经常隐藏终端光标，并把光标停在最后一行行尾；IME 预编辑层
+    // 仍会按这个光标坐标渲染，长拼音就会冲出终端右边界被裁掉。每次
+    // composition 布局更新后把它和输入锚点一起左移到可见区域内。
+    const compositionHelper = core._compositionHelper;
+    if (compositionHelper) {
+      const updateComposition = compositionHelper.updateCompositionElements.bind(compositionHelper);
+      compositionHelper.updateCompositionElements = (force) => {
+        updateComposition(force);
+        keepCompositionInView(term, termEl);
+      };
+    }
+
     // 键盘路径在这一键里实际发出的数据。
     let keyEventActive = false;
     let keySent = null;
@@ -590,6 +602,19 @@ export function updateSummary() {
 function consumeKey(event) {
   event.preventDefault();
   event.stopPropagation();
+}
+
+function keepCompositionInView(term, termEl) {
+  const helper = term._core && term._core._compositionHelper;
+  if (!helper || !helper.isComposing) return;
+  const view = termEl.querySelector(".composition-view");
+  const screen = term.element && term.element.querySelector(".xterm-screen");
+  if (!view || !view.classList.contains("active") || !screen) return;
+  const maxLeft = Math.max(0, screen.getBoundingClientRect().width - view.getBoundingClientRect().width);
+  const left = parseFloat(view.style.left);
+  if (!Number.isFinite(left) || left <= maxLeft) return;
+  view.style.left = `${maxLeft}px`;
+  if (term.textarea) term.textarea.style.left = `${maxLeft}px`;
 }
 
 // 可打印字符（不含 Ctrl/Alt/Meta 和功能键）。IME 组合期间也返回 true：
