@@ -251,16 +251,6 @@ fn buildEnvironmentBlock(alloc: std.mem.Allocator, shell: []const u8, home: []co
     try set(&entries, alloc, "SHELL", shell);
     try set(&entries, alloc, "TERM", "xterm-256color");
     try set(&entries, alloc, "COLORTERM", "truecolor");
-    // Windows 10 的旧 ConPTY 不转发隐藏光标的移动；Pi 等 TUI 隐藏硬件光标后
-    // 终端只能把 IME 预编辑放在行尾。Pi 自己提供这个开关，用户显式设置过就保留。
-    var has_pi_cursor = false;
-    for (entries.items) |e| {
-        if (eqlKeyIgnoreCase(e.key, "PI_HARDWARE_CURSOR")) {
-            has_pi_cursor = true;
-            break;
-        }
-    }
-    if (!has_pi_cursor) try set(&entries, alloc, "PI_HARDWARE_CURSOR", "1");
     if (extra_env) |vars| {
         for (vars) |v| try set(&entries, alloc, v.key, v.value);
     }
