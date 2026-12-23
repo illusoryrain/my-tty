@@ -253,10 +253,6 @@
 
 .pane-term .xterm {
   height: 100%;
-  /* xterm 会按光标位置撑宽隐藏 textarea 和 IME 预编辑层（composition-view）。
-     它们是绝对定位的输入法锚点，尺寸随预编辑文本变化很正常，但必须在
-     .xterm 边界内裁掉，不能把 scrollWidth/横向溢出传给终端或页面。 */
-  overflow: clip;
 }
 
 .pane-term .xterm-viewport {
