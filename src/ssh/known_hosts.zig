@@ -79,7 +79,9 @@ fn checkFile(io: Io, alloc: std.mem.Allocator, path: []const u8, names: []const 
             revoked = true;
             line = std.mem.trimStart(u8, line["@revoked ".len..], " \t");
         } else if (std.mem.startsWith(u8, line, "@cert-authority ")) {
-            line = std.mem.trimStart(u8, line["@cert-authority ".len..], " \t");
+            // @cert-authority 行保存的是 CA 公钥，不是主机密钥；混进普通
+            // 主机密钥比对会被误判成“主机密钥已变化”，交由 checkAuthority 处理。
+            continue;
         }
 
         var fields = std.mem.tokenizeAny(u8, line, " \t");
@@ -113,7 +115,9 @@ pub fn check(
 ) !Verdict {
     const name = try hostKeyName(alloc, host, port);
     defer alloc.free(name);
-    const names = [_][]const u8{ name, host };
+    // 非 22 端口的主机名在 known_hosts 里只以 [host]:port 形式匹配；
+    // 再用裸 host 兜底会把 22 端口的固定密钥错误地沿用到别的端口。
+    const names = [_][]const u8{name};
 
     var matched = false;
     var changed = false;
@@ -141,7 +145,7 @@ pub fn checkAuthority(
 ) !bool {
     const name = try hostKeyName(alloc, host, port);
     defer alloc.free(name);
-    const names = [_][]const u8{ name, host };
+    const names = [_][]const u8{name};
 
     for (files) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
@@ -212,7 +216,17 @@ fn appendLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const 
     const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true });
     defer f.close(io);
     const end = try f.stat(io);
-    try f.writePositionalAll(io, line, end.size);
+    var pos = end.size;
+    if (pos > 0) {
+        var last: [1]u8 = undefined;
+        const got = try f.readPositionalAll(io, &last, pos - 1);
+        if (got == 1 and last[0] != '\n') {
+            // 已有文件末尾没有换行时先补一个，否则新条目会和上一行粘在一起。
+            try f.writePositionalAll(io, "\n", pos);
+            pos += 1;
+        }
+    }
+    try f.writePositionalAll(io, line, pos);
 }
 
 /// 主机密钥变化且用户确认后，用新 key 替换该主机在 known_hosts 里的旧条目。
@@ -221,7 +235,7 @@ fn appendLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const 
 fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const u8, port: u16, blob: []const u8) !void {
     const name = try hostKeyName(alloc, host, port);
     defer alloc.free(name);
-    const names = [_][]const u8{ name, host };
+    const names = [_][]const u8{name};
 
     const old = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => try alloc.dupe(u8, ""),
@@ -346,4 +360,55 @@ test "changed host key replaces the old entry" {
     try std.testing.expect(std.mem.indexOf(u8, data, old_b64) == null);
     try std.testing.expect(std.mem.indexOf(u8, data, new_b64) != null);
     try std.testing.expect(std.mem.indexOf(u8, data, other_b64) != null);
+}
+
+test "cert authority entries do not look like changed host keys" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const host_blob = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x04host";
+    const ca_blob = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x02ca";
+    const enc = base64.standard_no_pad.Encoder;
+    var ca_b64_buf: [128]u8 = undefined;
+    const ca_b64 = enc.encode(&ca_b64_buf, ca_blob);
+    const line = try std.fmt.allocPrint(alloc, "@cert-authority ca.example ssh-ed25519 {s}\n", .{ca_b64});
+    defer alloc.free(line);
+    var f = try tmp.dir.createFile(io, "known_hosts", .{});
+    defer f.close(io);
+    try f.writePositionalAll(io, line, 0);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path_buf);
+    const path = try std.fmt.allocPrint(alloc, "{s}/known_hosts", .{path_buf[0..len]});
+    defer alloc.free(path);
+
+    const files = [_][]const u8{path};
+    try std.testing.expectEqual(
+        Verdict.unknown,
+        try check(io, alloc, &files, "ca.example", 22, host_blob),
+    );
+}
+
+test "append adds a newline before the new entry" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var f = try tmp.dir.createFile(io, "known_hosts", .{});
+    try f.writePositionalAll(io, "existing.example ssh-ed25519 AAAA", 0);
+    f.close(io);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path_buf);
+    const path = try std.fmt.allocPrint(alloc, "{s}/known_hosts", .{path_buf[0..len]});
+    defer alloc.free(path);
+
+    const blob = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x02key";
+    try append(io, alloc, path, "new.example", 22, blob);
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
+    defer alloc.free(data);
+    try std.testing.expect(std.mem.startsWith(u8, data, "existing.example ssh-ed25519 AAAA\nnew.example "));
 }

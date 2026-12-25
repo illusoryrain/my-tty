@@ -50,7 +50,7 @@ pub fn write(io: Io, gpa: Allocator, arena: Allocator, request: *http.Server.Req
     if (!http_request.bodyComplete(request)) return respond.failClose(request, arena, .bad_request, "bad_body");
 
     const abs = paths.resolveWriteTarget(io, arena, rel) catch |err| return respond.failMapped(request, arena, err);
-    if (exclusive) try metadata.ensureRegularOrMissing(io, arena, request, abs);
+    if (exclusive and !try metadata.ensureRegularOrMissing(io, arena, request, abs)) return;
 
     const base_ok = baseMatches(io, arena, abs, base) catch |err| return respond.failMapped(request, arena, err);
     if (!base_ok) return respond.fail(request, arena, .conflict, "modified_on_disk");

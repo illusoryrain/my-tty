@@ -2,7 +2,7 @@ import { fileList, uploadProgress, uprogFill, uprogText } from "./app-state.js";
 import { authEpoch, showLogin } from "./authentication.js";
 import { api, joinPath, notice } from "./file-api.js";
 import { currentDir, noteCreatedFile, refreshFiles, revealTreeDir } from "./file-browser.js";
-import { fileSource } from "./file-source.js";
+import { fileSource, sameSource } from "./file-source.js";
 
 // 下载、归档与上传进度。
 export let uploader = null; // { xhrs:Set, cancelled, loaded:Map, total, names }
@@ -60,11 +60,10 @@ function reportUploadProgress(batch) {
 }
 
 // 每个文件独立 PUT，服务端写临时文件后原子替换，断线不会留下半截目标文件。
-function uploadOne(file, targetDir, batch, index) {
+function uploadOne(file, targetDir, batch, index, src) {
   return new Promise((resolve, reject) => {
     const epoch = authEpoch;
     const xhr = new XMLHttpRequest();
-    const src = fileSource();
     const rel = joinPath(targetDir, file.name);
     const url =
       src.kind === "ssh"
@@ -119,6 +118,7 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
     return;
   }
 
+  const source = fileSource();
   const batch = {
     xhrs: new Set(),
     loaded: new Map(),
@@ -143,9 +143,10 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
           return;
         }
         try {
-          await uploadOne(file, targetDir, batch, index);
+          await uploadOne(file, targetDir, batch, index, source);
           done++;
-          if (!noteCreatedFile(joinPath(targetDir, file.name), file.size)) cachedAll = false;
+          if (!sameSource(fileSource(), source) || !noteCreatedFile(joinPath(targetDir, file.name), file.size))
+            cachedAll = false;
         } catch (err) {
           failed++;
           if (err.message !== "cancelled") notice(`上传 ${file.name} 失败: ${err.message}`, true);
@@ -158,7 +159,11 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
     if (batch.cancelled) notice("上传已取消", true);
     else if (failed === 0) notice(`已上传 ${done} 个文件`);
     else if (done > 0) notice(`上传完成 ${done} 个，失败 ${failed} 个`, true);
-    revealTreeDir(targetDir);
-    if (!cachedAll) refreshFiles([targetDir]);
+    if (sameSource(fileSource(), source)) {
+      revealTreeDir(targetDir);
+      // 切换到别的数据源时缓存属于新源，不能拿旧 source 的目录去刷新；
+      // 只有仍停在同一个源时才更新树。
+      if (!cachedAll) refreshFiles([targetDir]);
+    }
   }
 }

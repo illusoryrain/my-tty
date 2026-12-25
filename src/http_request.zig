@@ -3,7 +3,7 @@
 const std = @import("std");
 const http = std.http;
 
-/// `Accept-Encoding` 是否接受 gzip（忽略 q 值，只要出现 gzip 就当作可以）。
+/// `Accept-Encoding` 是否接受 gzip；显式 `q=0` 表示拒绝，不能压缩。
 pub fn acceptsGzip(request: *const http.Server.Request) bool {
     // body 读完后 head buffer 已失效；std 的 iterateHeaders 会断言。
     if (request.server.reader.state != .received_head) return false;
@@ -14,7 +14,18 @@ pub fn acceptsGzip(request: *const http.Server.Request) bool {
         while (parts.next()) |part| {
             const semi = std.mem.indexOfScalar(u8, part, ';') orelse part.len;
             const token = std.mem.trim(u8, part[0..semi], " \t");
-            if (std.ascii.eqlIgnoreCase(token, "gzip")) return true;
+            if (!std.ascii.eqlIgnoreCase(token, "gzip")) continue;
+            var q: f32 = 1;
+            if (semi < part.len) {
+                var params = std.mem.splitScalar(u8, part[semi + 1 ..], ';');
+                while (params.next()) |param| {
+                    const raw = std.mem.trim(u8, param, " \t");
+                    if (raw.len >= 2 and (raw[0] == 'q' or raw[0] == 'Q') and raw[1] == '=') {
+                        q = std.fmt.parseFloat(f32, std.mem.trim(u8, raw[2..], " \t")) catch 1;
+                    }
+                }
+            }
+            if (q > 0) return true;
         }
     }
     return false;

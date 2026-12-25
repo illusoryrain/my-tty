@@ -764,6 +764,10 @@ pub const Manager = struct {
             _ = self.session_map.remove(s.id);
             _ = self.sessions.pop();
             s.remote.?.stop(s.remote.?.ctx);
+            // SSH owner 线程没能启动时，pump 没人会关闭它的管道另一端；
+            // 必须自己置 stopping 并唤醒，否则 join pump 会永久卡住。
+            s.stopping.store(true, .release);
+            s.wake.wake();
             s.pump_thread.?.join();
             reader.close(self.io);
             self.gpa.free(buf);
@@ -796,6 +800,9 @@ pub const Manager = struct {
         defer s.stop_mutex.unlock(self.io);
 
         if (!s.stopping.load(.acquire)) {
+            // 先置 stopping 再 wake：否则 pump 可能在 wake 后、store 前醒来，
+            // 把正在销毁的会话当成正常退出并尝试发送 exit 帧。
+            s.stopping.store(true, .release);
             if (s.remote) |r| {
                 // 关闭 SSH 通道；owner 线程收起本地管道，pump 读到 EOF。
                 r.stop(r.ctx);
@@ -809,7 +816,6 @@ pub const Manager = struct {
                 _ = linux.kill(s.child, .HUP);
             }
             s.wake.wake();
-            s.stopping.store(true, .release);
         }
         if (s.pump_thread) |t| {
             t.join();

@@ -30,6 +30,12 @@ pub fn validToken(value: []const u8) bool {
     return true;
 }
 
+/// Host 别名不能是通配符/否定模式，也不能看起来像选项；否则写进
+/// `~/.ssh/config` 后会变成 `Host *` 之类意外匹配其他主机的规则。
+pub fn validHost(value: []const u8) bool {
+    return validToken(value) and !isPattern(value) and value[0] != '-';
+}
+
 /// 解析 VSCode 风格的 “ssh user@host -p 22”。只接受 ssh 命令本身、目标、
 /// `-l` 和 `-p`；其他选项直接拒绝。
 pub fn parseAddCommand(text: []const u8) !AddParams {
@@ -65,13 +71,13 @@ pub fn parseAddCommand(text: []const u8) !AddParams {
             if (user.len > 0) return error.InvalidCommand;
             const name = token[0..at];
             const address = token[at + 1 ..];
-            if (!validToken(name) or !validToken(address) or
+            if (!validToken(name) or !validHost(address) or
                 std.mem.indexOfScalar(u8, address, '@') != null)
                 return error.InvalidCommand;
             user = name;
             host = address;
         } else {
-            if (!validToken(token)) return error.InvalidCommand;
+            if (!validHost(token)) return error.InvalidCommand;
             host = token;
         }
     }
@@ -272,7 +278,7 @@ pub fn appendHost(
     environ: std.process.Environ,
     spec: AddParams,
 ) !void {
-    if (!validToken(spec.host) or (spec.user.len > 0 and !validToken(spec.user)) or spec.port == 0)
+    if (!validHost(spec.host) or (spec.user.len > 0 and !validToken(spec.user)) or spec.port == 0)
         return error.InvalidCommand;
 
     const path = try configPath(io, gpa, environ);

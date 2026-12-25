@@ -65,12 +65,14 @@ const sftp_chunk_size: usize = max_packet - 256;
 const window_adjust_threshold: u32 = 512 * 1024;
 const kex_algs = [_][]const u8{ "kex-strict-c-v00@openssh.com", "curve25519-sha256" };
 const hostkey_algs = [_][]const u8{
-    "ssh-ed25519",
+    // 和 OpenSSH 一样优先证书算法：服务端同时提供证书和裸主机密钥时
+    // 应真正验证证书链，而不是悄悄退回裸密钥让 @cert-authority 失效。
     "ssh-ed25519-cert-v01@openssh.com",
-    "ecdsa-sha2-nistp256",
+    "ssh-ed25519",
     "ecdsa-sha2-nistp256-cert-v01@openssh.com",
-    "rsa-sha2-256",
+    "ecdsa-sha2-nistp256",
     "rsa-sha2-256-cert-v01@openssh.com",
+    "rsa-sha2-256",
 };
 const cipher_algs = [_][]const u8{"chacha20-poly1305@openssh.com"};
 const mac_algs = [_][]const u8{"hmac-sha2-256"};
@@ -103,6 +105,8 @@ pub const Conn = struct {
     host_ca: []u8 = &.{},
     host_key_algo: []const u8 = &.{},
     host_name: []u8 = &.{},
+    /// HostKeyAlias：校验主机证书里的 principals 时用它替代真实 HostName。
+    cert_host_name: ?[]u8 = null,
     /// 最近一次 USERAuth_FAILURE 里服务器允许的方法；用于诊断与选择下一步。
     auth_methods: [128]u8 = undefined,
     auth_methods_len: usize = 0,
@@ -221,6 +225,8 @@ pub const Conn = struct {
         if (self.host_key.len > 0) self.alloc.free(self.host_key);
         if (self.host_ca.len > 0) self.alloc.free(self.host_ca);
         if (self.host_name.len > 0) self.alloc.free(self.host_name);
+        if (self.cert_host_name) |n| self.alloc.free(n);
+        self.cert_host_name = null;
     }
 
     fn packet(self: *Conn, typ: u8, body: []const u8) !void {
@@ -361,7 +367,7 @@ pub const Conn = struct {
             // 服务器用证书内嵌的私钥签名，证书本身再由 CA 签名。
             try keys.verifySignature(self.alloc, cert.key_blob, sig, &h);
             const now: u64 = @intCast(@divTrunc(Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
-            try keys.verifyCert(self.alloc, cert, now, self.host_name, true);
+            try keys.verifyCert(self.alloc, cert, now, self.cert_host_name orelse self.host_name, true);
             if (self.host_ca.len == 0) self.host_ca = try self.alloc.dupe(u8, cert.ca_blob);
             if (self.host_key.len == 0) self.host_key = try self.alloc.dupe(u8, k_s);
         } else {
@@ -860,8 +866,10 @@ pub const Conn = struct {
         var c = wire.Cursor.init(body);
         const channel = try c.u32be();
         const n = try c.u32be();
-        if (channel == self.term_local) self.term_window += n;
-        if (channel == self.sftp_local) self.sftp_window += n;
+        // 远端可以重复发送 WINDOW_ADJUST；用饱和加法避免恶意/异常数值把
+        // ReleaseSafe 的溢出检查变成进程崩溃。
+        if (channel == self.term_local) self.term_window +|= n;
+        if (channel == self.sftp_local) self.sftp_window +|= n;
     }
 
     fn replyGlobalFailure(self: *Conn, body: []const u8) !void {
@@ -955,7 +963,10 @@ pub const Conn = struct {
         var off: usize = 0;
         while (off < data.len) {
             while (window.* == 0) {
-                try self.pumpOnce(-1);
+                if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
+                try self.pumpOnceFiltered(-1, false);
+                self.flushOutput();
+                if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
             }
             const n = @min(@min(@as(usize, window.*), @as(usize, max_packet)), data.len - off);
             try self.sendChannelChunk(channel, data[off..][0..n], &.{});
@@ -990,14 +1001,14 @@ pub const Conn = struct {
 
     fn queueWindowAdjust(self: *Conn, channel: u32, n: u32) !void {
         if (channel == self.term_local) {
-            self.term_adjust_pending += n;
+            self.term_adjust_pending +|= n;
             if (self.term_adjust_pending >= window_adjust_threshold) {
                 const total = self.term_adjust_pending;
                 self.term_adjust_pending = 0;
                 try self.sendWindowAdjust(channel, total);
             }
         } else if (channel == self.sftp_local) {
-            self.sftp_adjust_pending += n;
+            self.sftp_adjust_pending +|= n;
             if (self.sftp_adjust_pending >= window_adjust_threshold) {
                 const total = self.sftp_adjust_pending;
                 self.sftp_adjust_pending = 0;
@@ -1016,6 +1027,12 @@ pub const Conn = struct {
         defer self.term_out.clearRetainingCapacity();
         if (!pty.isValid(self.out_handle)) return;
         pty.writeAll(self.out_handle, self.term_out.items) catch return;
+    }
+
+    fn remoteChannel(self: *const Conn, local: u32) ?u32 {
+        if (local == self.term_local) return self.term_remote;
+        if (local == self.sftp_local) return self.sftp_remote;
+        return null;
     }
 
     /// 处理一个入站包。
@@ -1062,8 +1079,13 @@ pub const Conn = struct {
                 const channel = try c.u32be();
                 if (channel == self.term_local) self.finishTerminal();
                 if (channel == self.sftp_local) self.sftp_failed = true;
-                if (channel == self.term_local or channel == self.sftp_local)
-                    try self.packet(Msg.CHANNEL_CLOSE, body);
+                // 对端发来的 recipient channel 是它分配的本地 channel 号；
+                // 回包必须填我们这边记录的远端 channel 号，不能原样回显。
+                if (self.remoteChannel(channel)) |remote| {
+                    var reply_buf: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &reply_buf, remote, .big);
+                    try self.packet(Msg.CHANNEL_CLOSE, &reply_buf);
+                }
             },
             Msg.CHANNEL_REQUEST => {
                 var c = wire.Cursor.init(body);
@@ -1071,10 +1093,10 @@ pub const Conn = struct {
                 _ = try c.string(); // request name
                 const want_reply = try c.boolean();
                 if (want_reply) {
-                    if (channel == self.term_local) {
+                    if (self.remoteChannel(channel)) |remote| {
                         var w = wire.Writer.init(self.alloc);
                         defer w.deinit();
-                        try w.u32be(channel);
+                        try w.u32be(remote);
                         try self.packet(Msg.CHANNEL_SUCCESS, w.items());
                     }
                 }
@@ -1109,6 +1131,12 @@ pub const Conn = struct {
 
     /// 读一次 socket 并处理；timeout_ms < 0 表示不限时。
     pub fn pumpOnce(self: *Conn, timeout_ms: i32) anyerror!void {
+        return self.pumpOnceFiltered(timeout_ms, true);
+    }
+
+    /// 内部等待通道窗口/SFTP 响应时不要把本地输入也读出来：否则读到的输入
+    /// 又调用 writeInput，窗口仍为 0 时会递归 pumpOnce，极端情况下栈溢出。
+    fn pumpOnceFiltered(self: *Conn, timeout_ms: i32, allow_input: bool) anyerror!void {
         if (self.t.hasBuffered()) return self.handlePacket();
         if (is_windows) {
             var handles: [3]win.HANDLE = undefined;
@@ -1126,10 +1154,12 @@ pub const Conn = struct {
                 handles[count] = ev;
                 count += 1;
             }
-            if (self.reader.dataEvent()) |ev| {
-                in_index = count;
-                handles[count] = ev;
-                count += 1;
+            if (allow_input) {
+                if (self.reader.dataEvent()) |ev| {
+                    in_index = count;
+                    handles[count] = ev;
+                    count += 1;
+                }
             }
             // start() 之前还没有 rx 线程/本地输入/唤醒事件：直接阻塞读一个包。
             if (count == 0) return self.handlePacket();
@@ -1148,24 +1178,43 @@ pub const Conn = struct {
             }
             if (in_index != null and ready_index == in_index.?) {
                 var buf: [max_packet]u8 = undefined;
-                const len = self.reader.read(self.io, &buf) catch 0;
-                if (len > 0) try self.writeInput(buf[0..len]);
+                const len = self.reader.read(self.io, &buf) catch return;
+                if (len == 0) {
+                    self.finishTerminal();
+                    return;
+                }
+                try self.writeInput(buf[0..len]);
                 return;
             }
         } else {
             var fds = [_]posix.pollfd{
                 .{ .fd = self.t.fd, .events = posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.in_handle, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = if (allow_input) self.in_handle else -1, .events = posix.POLL.IN, .revents = 0 },
                 .{ .fd = self.waker.fd, .events = posix.POLL.IN, .revents = 0 },
             };
             const n = posix.poll(&fds, timeout_ms) catch return error.ProtocolError;
             if (n == 0) return;
             if (fds[2].revents != 0) self.drainWake();
 
-            if (fds[1].revents & posix.POLL.IN != 0) {
+            if (fds[1].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
                 var buf: [max_packet]u8 = undefined;
-                const len = posix.read(self.in_handle, &buf) catch 0;
-                if (len > 0) try self.writeInput(buf[0..len]);
+                var eof = fds[1].revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0;
+                if (fds[1].revents & posix.POLL.IN != 0) {
+                    const got: ?usize = posix.read(self.in_handle, &buf) catch |err| switch (err) {
+                        error.WouldBlock => null,
+                        else => blk: {
+                            eof = true;
+                            break :blk null;
+                        },
+                    };
+                    if (got) |len| {
+                        if (len == 0) eof = true else try self.writeInput(buf[0..len]);
+                    }
+                }
+                if (eof) {
+                    self.finishTerminal();
+                    return;
+                }
             }
             if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) != 0) {
                 try self.handlePacket();
@@ -1228,7 +1277,8 @@ pub const Conn = struct {
                 }
             }
             if (self.sftp_failed) return error.ChannelFailed;
-            try self.pumpOnce(200);
+            if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
+            try self.pumpOnceFiltered(200, false);
             self.flushOutput();
         }
     }
@@ -1258,7 +1308,9 @@ pub const Conn = struct {
         var seg_off: usize = 0;
         while (sent < total) {
             while (self.sftp_window == 0) {
-                try self.pumpOnce(200);
+                if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
+                try self.pumpOnceFiltered(200, false);
+                if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
                 self.flushOutput();
             }
             const n = @min(@min(@as(usize, self.sftp_window), @as(usize, max_packet)), total - sent);
@@ -1383,7 +1435,10 @@ pub const Conn = struct {
             _ = try hc.u32be();
             break :blk try self.alloc.dupe(u8, try hc.string());
         };
-        defer self.alloc.free(handle_copy);
+        defer {
+            self.alloc.free(handle_copy);
+            self.sftpCloseHandle(handle_copy) catch {};
+        }
 
         var out: std.ArrayList(sftp.Name) = .empty;
         const depth = sftpPipelineDepth(self.sftp_read_chunk);
@@ -1448,7 +1503,6 @@ pub const Conn = struct {
             }
         }
 
-        self.sftpCloseHandle(handle_copy) catch {};
         if (failed) |err| return err;
 
         return out.items;
@@ -1911,6 +1965,7 @@ pub const Conn = struct {
                 self.finishTerminal();
                 break;
             };
+            if (self.closed) break;
             // 一次 TCP read 往往带着多个 SSH 包。先把成批的包处理完，再回到
             // poll，让终端的 64 KiB 批量发送真正攒得起来。
             var drained: u8 = 0;

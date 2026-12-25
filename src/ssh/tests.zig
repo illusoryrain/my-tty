@@ -198,6 +198,15 @@ test "proxy jump target parsing" {
     const two = try client.parseJump(a, "jump1,jump2");
     try std.testing.expectEqualStrings("jump1", two.alias);
     try std.testing.expectEqual(@as(?u16, null), two.port);
+
+    const ipv6 = try client.parseJump(a, "deploy@[2001:db8::1]:2200");
+    try std.testing.expectEqualStrings("2001:db8::1", ipv6.alias);
+    try std.testing.expectEqual(@as(?u16, 2200), ipv6.port);
+    try std.testing.expectEqualStrings("deploy", ipv6.user.?);
+
+    const bare_v6 = try client.parseJump(a, "[2001:db8::1]");
+    try std.testing.expectEqualStrings("2001:db8::1", bare_v6.alias);
+    try std.testing.expectEqual(@as(?u16, null), bare_v6.port);
 }
 
 test "openssh private key pem envelope parses" {

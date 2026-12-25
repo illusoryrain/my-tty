@@ -71,9 +71,20 @@ pub fn parseJump(arena: std.mem.Allocator, value: []const u8) !JumpTarget {
         alias = alias[i + 1 ..];
     }
     var port: ?u16 = null;
-    if (std.mem.lastIndexOfScalar(u8, alias, ':')) |i| {
-        if (std.mem.indexOfScalar(u8, alias, ']') == null) {
-            port = std.fmt.parseInt(u16, alias[i + 1 ..], 10) catch null;
+    if (alias.len > 0 and alias[0] == '[') {
+        // [::1]:2222 / [2001:db8::1]：配置名和 dial 都使用去掉方括号的地址。
+        const close = std.mem.indexOfScalar(u8, alias, ']') orelse return error.InvalidProxyJump;
+        if (close + 1 < alias.len) {
+            if (alias[close + 1] != ':') return error.InvalidProxyJump;
+            port = std.fmt.parseInt(u16, alias[close + 2 ..], 10) catch
+                return error.InvalidProxyJump;
+        }
+        alias = alias[1..close];
+    } else if (std.mem.count(u8, alias, ":") == 1) {
+        // 只有一个冒号才可能是 host:port；裸 IPv6 地址里的多个冒号不是端口。
+        if (std.mem.lastIndexOfScalar(u8, alias, ':')) |i| {
+            port = std.fmt.parseInt(u16, alias[i + 1 ..], 10) catch
+                return error.InvalidProxyJump;
             alias = alias[0..i];
         }
     }
@@ -143,6 +154,7 @@ fn openAuthed(
     }
     errdefer c.deinit();
 
+    if (cfg.host_key_alias) |key_alias| c.cert_host_name = try alloc.dupe(u8, key_alias);
     try c.kex();
     try verifyHostKey(io, alloc, environ, &cfg, c, prompt, port);
     try c.service();
@@ -731,6 +743,8 @@ pub fn probe(
     defer alloc.destroy(c);
     c.* = conn_mod.Conn.connect(alloc, io, cfg.host_name, cfg.port, cfg.connect_timeout) catch return .{ .failed = "连接失败" };
     defer c.deinit();
+    if (cfg.host_key_alias) |key_alias| c.cert_host_name = alloc.dupe(u8, key_alias) catch
+        return .{ .failed = "密钥交换失败" };
     c.kex() catch return .{ .failed = "密钥交换失败" };
 
     var files: std.ArrayList([]const u8) = .empty;
@@ -744,14 +758,17 @@ pub fn probe(
     };
 
     const name = cfg.host_key_alias orelse cfg.host_name;
+    const host_verdict = known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_key) catch .unknown;
     if (c.host_ca.len > 0) {
-        if ((known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_key) catch .unknown) == .revoked or
+        if (host_verdict == .revoked or
             (known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_ca) catch .unknown) == .revoked)
             return .revoked_host_key;
-        const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, cfg.port, c.host_ca) catch false;
-        if (!trusted and cfg.strict != .no) return .unknown_host_key;
+        if (host_verdict != .match) {
+            const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, cfg.port, c.host_ca) catch false;
+            if (!trusted and cfg.strict != .no) return .unknown_host_key;
+        }
     } else {
-        switch (known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_key) catch .unknown) {
+        switch (host_verdict) {
             .match => {},
             .unknown => if (cfg.strict != .no) return .unknown_host_key,
             .changed => if (cfg.strict != .no) return .changed_host_key,

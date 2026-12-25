@@ -3,16 +3,18 @@ import { api, joinPath, notice, parentOf } from "./file-api.js";
 import { applyDir, currentDir, dropTreePath, noteCreatedDir, noteCreatedFile, noteDeletedEntry, noteRenamedEntry, rebaseTree, refreshFiles, selectDir, toggleDir } from "./file-browser.js";
 import { downloadArchive, downloadFile, uploadFiles } from "./file-transfer.js";
 import { closeTab, tabs } from "./tab-bar.js";
+import { fileSource, sameSource } from "./file-source.js";
 import { baseName, openEditor } from "./text-editor.js";
 
 // 文件重命名、删除、拖放、对话框与新建操作。
 async function renameEntry(path, name, isDir) {
+  const source = fileSource();
   const next = await askText("重命名", name);
   if (!next || next === name) return;
   const parentPath = parentOf(path);
   const newPath = joinPath(parentPath, next);
   try {
-    await api("POST", "rename", { from: path, to: newPath });
+    await api("POST", "rename", { from: path, to: newPath }, undefined, source);
   } catch (err) {
     if (err.code === "not_empty") {
       notice("重命名失败: 目标目录不是空的", true);
@@ -28,16 +30,18 @@ async function renameEntry(path, name, isDir) {
     }
     if (!(await askConfirm("目标已存在", `${newPath} 已存在，要覆盖吗？`, "覆盖", true))) return;
     try {
-      await api("POST", "rename", { from: path, to: newPath, overwrite: "1" });
+      await api("POST", "rename", { from: path, to: newPath, overwrite: "1" }, undefined, source);
     } catch (err2) {
       notice(`重命名失败: ${err2.message}`, true);
       return;
     }
   }
-  if (isDir) rebaseTree(path, newPath);
-  const renamedCached = noteRenamedEntry(path, newPath, isDir);
+  const stillCurrent = sameSource(fileSource(), source);
+  if (stillCurrent && isDir) rebaseTree(path, newPath);
+  const renamedCached = stillCurrent && noteRenamedEntry(path, newPath, isDir);
   for (const tab of tabs) {
     if (tab.kind !== "editor" || !tab.editor) continue;
+    if (!sameSource(tab.editor.source, source)) continue;
     const old = tab.editor.path;
     if (old !== path && !(isDir && old.startsWith(`${path}/`))) continue;
     const moved = newPath + old.slice(path.length);
@@ -48,15 +52,17 @@ async function renameEntry(path, name, isDir) {
     tab.label.textContent = tab.editor.name;
     tab.label.title = moved;
   }
-  if (!renamedCached) refreshFiles([parentPath]);
+  if (stillCurrent && !renamedCached) refreshFiles([parentPath]);
 }
 
 async function deleteEntry(path, name, isDir) {
+  const source = fileSource();
   if (!(await askConfirm(`删除 ${name}？`, "此操作不可撤销。", "删除", true))) return;
   // 先处理受影响的编辑器；用户只要保留一个未保存标签，就放弃删除，
   // 避免标签在删除后还指向一个已经不存在的路径。
   for (const tab of [...tabs]) {
     if (tab.kind !== "editor" || !tab.editor) continue;
+    if (!sameSource(tab.editor.source, source)) continue;
     const p = tab.editor.path;
     if (p !== path && !(isDir && p.startsWith(`${path}/`))) continue;
     await closeTab(tab);
@@ -64,7 +70,8 @@ async function deleteEntry(path, name, isDir) {
   }
   const parentPath = parentOf(path);
   try {
-    await api("DELETE", "delete", { path });
+    await api("DELETE", "delete", { path }, undefined, source);
+    if (!sameSource(fileSource(), source)) return;
     if (isDir) dropTreePath(path);
     if (!noteDeletedEntry(path)) refreshFiles([parentPath]);
   } catch (err) {
@@ -209,12 +216,14 @@ export function askLine(title, message = "", value = "") {
 }
 
 export async function newFile() {
+  const source = fileSource();
+  const dir = currentDir;
   const name = await askText("新建文件");
   if (!name) return;
-  const path = joinPath(currentDir, name);
+  const path = joinPath(dir, name);
   let res;
   try {
-    res = await api("PUT", "write", { path, exclusive: "1" }, "");
+    res = await api("PUT", "write", { path, exclusive: "1" }, "", source);
   } catch (err) {
     if (err.code !== "already_exists") {
       notice(`新建失败: ${err.message}`, true);
@@ -222,22 +231,25 @@ export async function newFile() {
     }
     if (!(await askConfirm("文件已存在", `${path} 已存在，要覆盖吗？`, "覆盖", true))) return;
     try {
-      res = await api("PUT", "write", { path }, "");
+      res = await api("PUT", "write", { path }, "", source);
     } catch (err2) {
       notice(`新建失败: ${err2.message}`, true);
       return;
     }
   }
-  if (!noteCreatedFile(path, 0)) refreshFiles();
-  openEditor(path, { content: "", size: 0, version: (res && res.version) || "" });
+  if (sameSource(fileSource(), source) && !noteCreatedFile(path, 0)) refreshFiles();
+  openEditor(path, { content: "", size: 0, version: (res && res.version) || "" }, source);
 }
 
 export async function newDir() {
+  const source = fileSource();
+  const dir = currentDir;
   const name = await askText("新建目录");
   if (!name) return;
-  const path = joinPath(currentDir, name);
+  const path = joinPath(dir, name);
   try {
-    await api("POST", "mkdir", { path });
+    await api("POST", "mkdir", { path }, undefined, source);
+    if (!sameSource(fileSource(), source)) return;
     // 允许在名字里输入多级路径；applyDir 会展开并加载所有祖先目录，
     // 否则新目录在树里不可达。
     if (noteCreatedDir(path)) applyDir(path, false, true);

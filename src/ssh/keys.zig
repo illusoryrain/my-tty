@@ -43,16 +43,20 @@ fn kindOf(algo: []const u8) ?Kind {
 
 /// 解析 SSH 公钥 blob（string algo + 算法字段）。
 pub fn parsePublic(alloc: std.mem.Allocator, blob: []const u8) !PublicKey {
-    var c = wire.Cursor.init(blob);
-    const algo = try c.string();
-    const kind = kindOf(algo) orelse return error.UnsupportedKeyType;
     var key = PublicKey{
         .blob = try alloc.dupe(u8, blob),
-        .kind = kind,
+        .kind = undefined,
         .algo = undefined,
     };
     errdefer alloc.free(key.blob);
-    key.algo = key.blob[4..][0..algo.len];
+
+    // 在拥有所有权的副本上解析：algo / RSA e,n 都是借用切片，必须指向
+    // key.blob 而不是调用方传入的临时缓冲，否则调用方释放后会悬空。
+    var c = wire.Cursor.init(key.blob);
+    const algo = try c.string();
+    const kind = kindOf(algo) orelse return error.UnsupportedKeyType;
+    key.kind = kind;
+    key.algo = algo;
 
     switch (kind) {
         .ed25519 => {
@@ -61,10 +65,8 @@ pub fn parsePublic(alloc: std.mem.Allocator, blob: []const u8) !PublicKey {
             key.ed = pub_bytes[0..32].*;
         },
         .rsa => {
-            const e = try c.mpint();
-            const n = try c.mpint();
-            key.rsa_e = e;
-            key.rsa_n = n;
+            key.rsa_e = try c.mpint();
+            key.rsa_n = try c.mpint();
         },
         .ecdsa_p256 => {
             const curve = try c.string();
@@ -432,6 +434,8 @@ pub const Cert = struct {
     valid_after: u64,
     valid_before: u64,
     is_host: bool,
+    critical_options: []const u8,
+    reserved: []const u8,
 
     pub fn deinit(self: *Cert) void {
         self.alloc.free(self.key_blob);
@@ -477,9 +481,9 @@ pub fn parseCert(alloc: std.mem.Allocator, blob: []const u8) !Cert {
     const principals = try c.string();
     const valid_after = try c.u64be();
     const valid_before = try c.u64be();
-    _ = try c.string(); // critical options
+    const critical_options = try c.string();
     _ = try c.string(); // extensions
-    _ = try c.string(); // reserved
+    const reserved = try c.string();
     const ca_blob = try c.string();
     const signed_len = c.pos;
     const signature = try c.string();
@@ -496,12 +500,18 @@ pub fn parseCert(alloc: std.mem.Allocator, blob: []const u8) !Cert {
         .valid_after = valid_after,
         .valid_before = valid_before,
         .is_host = cert_kind == 2,
+        .critical_options = critical_options,
+        .reserved = reserved,
     };
 }
 
 /// 校验证书签名、有效期与主机名/用户名。
 pub fn verifyCert(alloc: std.mem.Allocator, cert: Cert, now: u64, name: []const u8, want_host: bool) !void {
     if (cert.is_host != want_host) return error.CertificateTypeMismatch;
+    // 未实现的 critical options 不能静默忽略（否则 source-address 等限制
+    // 会失效）；保留字段按协议必须为空，直接拒绝畸形证书。
+    if (cert.reserved.len != 0) return error.CertificateMalformed;
+    if (cert.critical_options.len != 0) return error.CertificateUnsupportedCritical;
     if (now < cert.valid_after or now > cert.valid_before) return error.CertificateExpired;
     var matched = cert.principals.len == 0;
     var it = std.mem.splitScalar(u8, cert.principals, ',');

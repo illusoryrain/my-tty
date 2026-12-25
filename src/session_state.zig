@@ -443,7 +443,7 @@ pub fn pump(s: *Session) void {
                                 session.mutex.unlock(io);
                                 Io.sleep(io, Io.Duration.fromMilliseconds(1), .real) catch {};
                                 session.mutex.lockUncancelable(io);
-                                if (session.attachment != att) break;
+                                if (session.attachment != att or session.stopping.load(.acquire)) break;
                                 continue;
                             },
                             else => {

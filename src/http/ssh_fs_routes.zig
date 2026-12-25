@@ -225,8 +225,12 @@ fn readBody(gpa: Allocator, arena: Allocator, request: *http.Server.Request, cap
         try respond.fail(request, arena, .bad_request, "bad_body");
         return null;
     };
-    const body = reader.allocRemaining(gpa, .limited(cap)) catch {
-        try respond.failClose(request, arena, .bad_request, "bad_body");
+    const body = reader.allocRemaining(gpa, .limited(cap)) catch |err| {
+        if (err == error.StreamTooLong) {
+            try respond.failClose(request, arena, .payload_too_large, "body_too_large");
+        } else {
+            try respond.failClose(request, arena, .bad_request, "bad_body");
+        }
         return null;
     };
     if (!http_request.bodyComplete(request)) {
@@ -317,6 +321,8 @@ fn write(
     const base = try query.param(arena, request, "base");
     const exclusive = std.mem.eql(u8, try query.param(arena, request, "exclusive"), "1");
     const abs = try absolutize(arena, rel);
+    if (!http_request.requestDeclaresBody(request))
+        return respond.fail(request, arena, .length_required, "length_required");
 
     const body = (try readBody(gpa, arena, request, limits.max_write)) orelse return;
     defer gpa.free(body);
@@ -463,6 +469,8 @@ fn upload(
     if (rel.len == 0) return respond.fail(request, arena, .bad_request, "invalid_path");
     const abs = try absolutize(arena, rel);
 
+    if (!http_request.requestDeclaresBody(request))
+        return respond.fail(request, arena, .length_required, "length_required");
     if (request.head.content_length) |len| {
         if (len > limits.max_upload)
             return respond.failClose(request, arena, .payload_too_large, "upload_too_large");

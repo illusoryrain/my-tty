@@ -45,18 +45,34 @@ const PathError = error{
     IoError,
 };
 
+fn windowsSegmentOk(part: []const u8, first: bool) bool {
+    if (!is_windows) return true;
+    // Win32 会把 `.. ` / `...` 这类尾部带点或空格的段折叠成 `..`；
+    // 以及反斜杠会绕过我们按 `/` 切段的分隔符检查。虚拟路径统一用 `/`，
+    // 这些输入直接拒绝，避免路径语义与显示/缓存不一致。
+    if (std.mem.indexOfScalar(u8, part, '\\') != null) return false;
+    if (part[part.len - 1] == '.' or part[part.len - 1] == ' ') return false;
+    const drive = first and part.len == 2 and part[1] == ':' and std.ascii.isAlphabetic(part[0]);
+    if (!drive and std.mem.indexOfScalar(u8, part, ':') != null) return false;
+    return true;
+}
+
 /// 归一化相对路径：拒绝绝对路径、`..`、NUL；丢弃空段与 `.`。
 pub fn normalized(alloc: Allocator, raw: []const u8) ![]const u8 {
-    if (raw.len != 0 and raw[0] == '/') return error.InvalidPath;
+    if (raw.len != 0 and (raw[0] == '/' or (is_windows and raw[0] == '\\')))
+        return error.InvalidPath;
     if (std.mem.indexOfScalar(u8, raw, 0) != null) return error.InvalidPath;
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
+    var first = true;
     var it = std.mem.splitScalar(u8, raw, '/');
     while (it.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
         if (std.mem.eql(u8, part, "..")) return error.InvalidPath;
+        if (!windowsSegmentOk(part, first)) return error.InvalidPath;
+        first = false;
         if (out.items.len != 0) try out.append(alloc, '/');
         try out.appendSlice(alloc, part);
     }

@@ -38,7 +38,7 @@ pub fn read(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     return respond.respondJson(request, arena, .ok, Payload{
         .path = rel,
         .content = bytes,
-        .size = st.size,
+        .size = bytes.len,
         .version = &version,
     });
 }

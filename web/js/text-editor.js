@@ -2,7 +2,7 @@ import { filesEl, filesResizeEl, workspace } from "./app-state.js";
 import { scheduleEditorGutter, updateEditorGutter } from "./editor-line-numbers.js";
 import { askConfirm } from "./file-actions.js";
 import { api, notice } from "./file-api.js";
-import { fileSource, setFileSource } from "./file-source.js";
+import { fileSource, sameSource, setFileSource } from "./file-source.js";
 import { noteFileSaved } from "./file-browser.js";
 import { activateTab, activeTab, addTab, closeTab, tabs } from "./tab-bar.js";
 import { updateSummary } from "./terminal-pane.js";
@@ -100,9 +100,15 @@ function setEditorState(tab, text) {
   if (tab === activeTab) updateSummary();
 }
 
-export async function openEditor(path, preloaded = null) {
-  const source = fileSource();
-  const existing = tabs.find((t) => t.kind === "editor" && t.editor && t.editor.path === path);
+export async function openEditor(path, preloaded = null, explicitSource = null) {
+  const source = explicitSource || fileSource();
+  const existing = tabs.find(
+    (t) =>
+      t.kind === "editor" &&
+      t.editor &&
+      t.editor.path === path &&
+      sameSource(t.editor.source, source)
+  );
   if (existing) {
     activateTab(existing);
     requestAnimationFrame(() => existing.editor.textarea.focus());
@@ -180,7 +186,7 @@ async function saveEditor(tab, force = false) {
     setEditorState(tab, ed.dirty ? "未保存的修改" : `${res.size} 字节 · 已保存`);
     notice(`已保存 ${ed.path}`);
     const current = fileSource();
-    if (ed.source && ed.source.kind === current.kind && ed.source.conn === current.conn) {
+    if (sameSource(ed.source, current)) {
       noteFileSaved(ed.path, res.size);
     }
   } catch (err) {

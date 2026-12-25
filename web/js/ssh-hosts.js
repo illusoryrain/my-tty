@@ -322,7 +322,8 @@ sshHostsBtn.addEventListener("click", () => {
 });
 remoteRefresh.addEventListener("click", loadHosts);
 remoteEdit.addEventListener("click", () => {
-  if (configPath) openEditor(configPath);
+  // ~/.ssh/config 始终是服务端的本地文件，不能跟着当前远程分屏走到远端。
+  if (configPath) openEditor(configPath, null, { kind: "local" });
 });
 remoteAdd.addEventListener("click", showAdd);
 sshCancel.addEventListener("click", closeModal);

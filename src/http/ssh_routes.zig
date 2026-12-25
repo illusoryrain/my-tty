@@ -15,6 +15,14 @@ const TestRequest = struct {
     password: []const u8 = "",
 };
 
+fn virtualConfigPath(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var start: usize = 0;
+    while (start < path.len and path[start] == '/') start += 1;
+    const out = try alloc.alloc(u8, path.len - start);
+    for (path[start..], 0..) |c, i| out[i] = if (c == '\\') '/' else c;
+    return out;
+}
+
 /// GET  /api/ssh/hosts  -> 读取 ~/.ssh/config 的 Host 名字
 /// POST /api/ssh/hosts  -> 解析 “ssh user@host -p 22” 并追加到 ~/.ssh/config
 pub fn handleHosts(
@@ -27,7 +35,11 @@ pub fn handleHosts(
         const config_path = ssh.configPath(io, gpa, cfg.environ) catch
             return api_response.respondStatic(request, .internal_server_error, "{\"error\":\"ssh_config\"}\n");
         defer gpa.free(config_path);
-        const rel = if (config_path.len > 0 and config_path[0] == '/') config_path[1..] else config_path;
+        // 返回与 /api/fs/* 相同的虚拟相对路径（POSIX 去掉前导 `/`，
+        // Windows 把 `C:\\Users\\...` 转成 `C:/Users/...`），编辑器才能用
+        // 本地文件 API 直接打开它。
+        const rel = try virtualConfigPath(gpa, config_path);
+        defer gpa.free(rel);
 
         var hosts: std.ArrayList([]const u8) = .empty;
         defer {

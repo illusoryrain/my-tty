@@ -239,33 +239,44 @@ export function connectPane(pane) {
         setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
         return;
       }
-      // 会话数满了、ssh 不可用或启动失败，再自动重连只会一直撞墙。
+      // 会话数满了、认证被拒、主机密钥被拒、SSH 启动失败等确定性错误，
+      // 自动重连只会一直撞墙（甚至反复弹密码/指纹框），必须等用户点击重试。
       if (
         msg.reason === "too_many_sessions" ||
+        msg.reason === "session_busy" ||
         msg.reason === "ssh_unavailable" ||
         msg.reason === "ssh_failed" ||
         msg.reason === "ssh_kex_failed" ||
-        msg.reason === "ssh_channel_failed"
+        msg.reason === "ssh_channel_failed" ||
+        msg.reason === "hostkey_rejected" ||
+        msg.reason === "auth_failed" ||
+        msg.reason === "ssh_config_unsupported" ||
+        msg.reason === "pty_failed" ||
+        msg.reason === "unauthorized"
       ) {
         pane.retryable = false;
       }
-      setPaneStatus(
-        pane,
-        msg.reason === "too_many_sessions"
-          ? "会话数已满（点击重试）"
-          : msg.reason === "session_busy"
-            ? "会话正忙（点击重试）"
-            : msg.reason === "ssh_unavailable"
-              ? "服务器没有可用的 ssh（点击重试）"
-              : msg.reason === "ssh_kex_failed"
-                ? "SSH 算法不兼容（服务器版本过旧）"
-                : msg.reason === "ssh_channel_failed"
-                  ? "远程通道打开失败（服务器可能未启用 SFTP/PTY）"
-                  : msg.reason === "ssh_failed"
-                    ? "SSH 启动失败（点击重试）"
-                    : "会话异常（点击重连）",
-        "error"
-      );
+      const statusText =
+        {
+          too_many_sessions: "会话数已满（点击重试）",
+          session_busy: "会话正忙（点击重试）",
+          ssh_unavailable: "服务器没有可用的 ssh（点击重试）",
+          ssh_kex_failed: "SSH 算法不兼容（服务器版本过旧）",
+          ssh_channel_failed: "远程通道打开失败（服务器可能未启用 SFTP/PTY）",
+          ssh_failed: "SSH 启动失败（点击重试）",
+          hostkey_rejected: "已拒绝主机密钥（点击重试）",
+          auth_failed: "SSH 认证失败（点击重试）",
+          connect_failed: "SSH 连接失败（点击重试）",
+          ssh_config_unsupported: "SSH 配置包含不支持的选项（点击重试）",
+          pty_failed: "终端启动失败（点击重试）",
+          unauthorized: "登录已失效（点击重试）",
+        }[msg.reason] || "会话异常（点击重连）";
+      setPaneStatus(pane, statusText, "error");
+      if (msg.reason === "auth_failed" && pane.remoteTarget && !pane.sessionId) {
+        // 密码错误后点击重试应该重新打开密码框，而不是拿旧密码反复重试。
+        pane.remotePassword = undefined;
+        pane.reconnect = () => requestRemotePassword(pane);
+      }
     }
   };
   ws.onclose = async (event) => {

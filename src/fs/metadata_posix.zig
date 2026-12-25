@@ -55,12 +55,19 @@ pub fn ensureRegularOrMissing(
     alloc: Allocator,
     request: *http.Server.Request,
     abs: []const u8,
-) !void {
+) !bool {
     const st = Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return respond.failMapped(request, alloc, err),
+        error.FileNotFound => return true,
+        else => {
+            try respond.failMapped(request, alloc, err);
+            return false;
+        },
     };
-    if (st.kind != .file) return respond.fail(request, alloc, .bad_request, "not_a_file");
+    if (st.kind != .file) {
+        try respond.fail(request, alloc, .bad_request, "not_a_file");
+        return false;
+    }
+    return true;
 }
 
 pub const FileMeta = struct {
