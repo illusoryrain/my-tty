@@ -390,6 +390,7 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
   }
 
   term.attachCustomKeyEventHandler((event) => handleTermKey(event, pane));
+  term.attachCustomWheelEventHandler((event) => handleWheel(event, pane));
   term.onData((data) => sendInput(pane, data));
   term.onResize(() => sendResize(pane));
 
@@ -633,6 +634,30 @@ export function updateSummary() {
 function consumeKey(event) {
   event.preventDefault();
   event.stopPropagation();
+}
+
+// Windows ConPTY 会吞掉 TUI 写出的鼠标追踪模式，xterm 因此以为应用没有
+// 开启鼠标上报，把滚轮降级成上下箭头（在 pi 这类全屏 TUI 中变成翻输入历史）。
+// 直接在 alt screen 里把滚轮作为 SGR 鼠标滚轮上报发给应用。
+function handleWheel(event, pane) {
+  if (!pane.windows || event.deltaY === 0) return true;
+  if (pane.term.buffer.active.type !== "alternate") return true;
+  if (pane.term.modes.mouseTrackingMode !== "none") return true;
+  const screen = pane.termEl.querySelector(".xterm-screen");
+  if (!screen) return true;
+  const rect = screen.getBoundingClientRect();
+  if (!rect.width || !rect.height) return true;
+  const col = Math.min(
+    pane.term.cols,
+    Math.max(1, Math.floor(((event.clientX - rect.left) / rect.width) * pane.term.cols) + 1)
+  );
+  const row = Math.min(
+    pane.term.rows,
+    Math.max(1, Math.floor(((event.clientY - rect.top) / rect.height) * pane.term.rows) + 1)
+  );
+  sendInput(pane, `\x1b[<${event.deltaY < 0 ? 64 : 65};${col};${row}M`);
+  consumeKey(event);
+  return false;
 }
 
 function keepCompositionInView(term, termEl) {

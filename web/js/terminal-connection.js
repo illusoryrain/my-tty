@@ -394,26 +394,9 @@ export function flushOutput(pane) {
   }
   pane.outWriting = true;
   pane.term.write(chunk, () => {
-    if (pane.windows) clearConptyScrollback(pane);
     pane.outWriting = false;
     flushOutput(pane);
   });
-}
-
-// 系统 conhost 在 cls / Clear-Host 时不发 CSI 3J（Windows Terminal 是改
-// conhost 自己补的），只会把当前视口重画成空白/顶部提示符，xterm 的滚动
-// 缓冲里仍留着清屏前的输出。清屏后的状态很好认：有滚动历史、光标回到顶部
-// 两行内、其余可见行全空。此时补一条 3J 清掉滚动缓冲；普通 resize 重绘
-// 仍会重画原来的多行内容，不会命中。
-function clearConptyScrollback(pane) {
-  const term = pane.term;
-  const buffer = term.buffer.active;
-  if (buffer.type !== "normal" || buffer.baseY === 0 || buffer.cursorY > 1) return;
-  for (let i = 2; i < term.rows; i += 1) {
-    const line = buffer.getLine(buffer.baseY + i);
-    if (line && line.translateToString(true).trim()) return;
-  }
-  term.write("\x1b[3J");
 }
 
 // 半开连接（手机锁屏、掉 Wi-Fi、笔记本睡眠）不会触发 onclose，只能靠心跳发现。
