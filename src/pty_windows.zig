@@ -556,7 +556,8 @@ fn toVirtualPath(utf8: []const u8, buf: []u8) ?usize {
     if (utf8.len >= 2 and utf8[1] == ':') {
         buf[0] = '/';
         buf[1] = std.ascii.toUpper(utf8[0]);
-        pos = 2;
+        buf[2] = ':';
+        pos = 3;
         start = 2;
     }
     for (utf8[start..]) |c| {

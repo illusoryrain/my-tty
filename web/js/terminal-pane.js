@@ -193,6 +193,11 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     // 229 keydown 时 textarea 的内容，也就是 xterm 差分的比较基准。
     let imeBefore = null;
     let imePending = false;
+    // 本次可打印 keydown 及其 input 是否已经发送；挡住同一键重复派发的
+    // composed insertText（例如移动端补发或测试合成事件）。
+    let pendingChar = null;
+    let pendingCharSent = false;
+    let pendingCharAt = 0;
 
     term.onData((data) => {
       if (!keyEventActive) return;
@@ -205,6 +210,9 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
       (event) => {
         keyEventActive = true;
         keySent = null;
+        pendingChar = isPlainCharEvent(event) ? event.key : null;
+        pendingCharSent = false;
+        pendingCharAt = performance.now();
         if (event.keyCode === 229 && !composing()) {
           imeBefore = helperTextarea.value;
           imePending = true;
@@ -228,8 +236,12 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     };
     helperTextarea.addEventListener("keydown", endKey, true);
     helperTextarea.addEventListener("keypress", endKey, true);
-    helperTextarea.addEventListener("keyup", () => {
+    helperTextarea.addEventListener("keyup", (event) => {
       keyEventActive = false;
+      if (pendingChar === event.key) {
+        pendingChar = null;
+        pendingCharSent = false;
+      }
     }, true);
     // 229 可能是输入法的开头，后面的组合文本交给 xterm 的 composition 流程。
     helperTextarea.addEventListener("compositionstart", () => {
@@ -253,12 +265,31 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
         if (alreadySent) {
           // 键盘路径已经发过这个字符：挡掉 xterm 的 _inputEvent。229 差分也要
           // 失效，否则 textarea 里多出来的文本会被它再发一次。
+          if (
+            pendingChar !== null &&
+            event.data === pendingChar &&
+            performance.now() - pendingCharAt < 500
+          ) {
+            pendingCharSent = true;
+          }
           event.stopPropagation();
           if (imePending) {
             helperTextarea.value = imeBefore;
             imePending = false;
           }
           return;
+        }
+
+        if (
+          pendingChar !== null &&
+          event.data === pendingChar &&
+          performance.now() - pendingCharAt < 500
+        ) {
+          if (pendingCharSent) {
+            event.stopPropagation();
+            return;
+          }
+          pendingCharSent = true;
         }
 
         if (imePending) {
