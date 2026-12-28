@@ -1,16 +1,13 @@
+import { t } from "./i18n.js";
 import { filesEl, filesResizeEl, workspace } from "./app-state.js";
 import { scheduleEditorGutter, updateEditorGutter } from "./editor-line-numbers.js";
-import { askConfirm } from "./file-actions.js";
+import { askConfirm } from "./prompt.js";
 import { api, notice } from "./file-api.js";
 import { fileSource, sameSource, setFileSource } from "./file-source.js";
 import { noteFileSaved } from "./file-browser.js";
-import { activateTab, activeTab, addTab, closeTab, tabs } from "./tab-bar.js";
-import { updateSummary } from "./terminal-pane.js";
-
-export function baseName(path) {
-  const i = path.lastIndexOf("/");
-  return i === -1 ? path : path.slice(i + 1);
-}
+import { baseName } from "./paths.js";
+import { activateTab, addTab, closeTab } from "./tab-bar.js";
+import { activeTab, tabs, updateSummary } from "./state.js";
 
 function buildEditorTab(tab, path, source) {
   tab.el.classList.add("editor-workspace");
@@ -62,7 +59,7 @@ function buildEditorTab(tab, path, source) {
   textarea.addEventListener("input", () => {
     if (!ed.loaded) return;
     ed.dirty = true;
-    setEditorState(tab, "未保存的修改");
+    setEditorState(tab, t("未保存的修改"));
     scheduleEditorGutter(tab);
   });
   textarea.addEventListener("scroll", () => {
@@ -77,7 +74,8 @@ function buildEditorTab(tab, path, source) {
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
-      closeTab(tab);
+      // 焦点在编辑器里时 Esc 先退出编辑器焦点，不直接关闭标签页。
+      textarea.blur();
       return;
     }
     if (ev.key === "Tab") {
@@ -116,10 +114,6 @@ export async function openEditor(path, preloaded = null, explicitSource = null) 
   }
 
   const tab = addTab("editor");
-  if (!tab) {
-    notice("标签页已达上限", true);
-    return;
-  }
   const ed = buildEditorTab(tab, path, source);
   setFileSource(source);
   activateTab(tab);
@@ -136,7 +130,7 @@ export async function openEditor(path, preloaded = null, explicitSource = null) 
       data = await api("GET", "read", { path }, undefined, source);
     } catch (err) {
       if (!tabs.includes(tab)) return;
-      notice(`打开失败: ${err.message}`, true);
+      notice(t(`打开失败: {0}`, [err.message]), true);
       await closeTab(tab);
       return;
     }
@@ -150,7 +144,7 @@ export async function openEditor(path, preloaded = null, explicitSource = null) 
   ed.textarea.value = ed.eol === "\n" ? raw : raw.replace(/\r\n?/g, "\n");
   ed.textarea.readOnly = false;
   ed.loaded = true;
-  setEditorState(tab, `${data.size} 字节 · 未修改`);
+  setEditorState(tab, t(`{0} 字节 · 未修改`, [data.size]));
   updateEditorGutter(tab);
   if (tab === activeTab) {
     ed.textarea.focus();
@@ -166,7 +160,7 @@ async function saveEditor(tab, force = false) {
     return;
   }
   if (!ed.dirty && !force) {
-    notice("没有修改");
+    notice(t("没有修改"));
     return;
   }
 
@@ -183,8 +177,8 @@ async function saveEditor(tab, force = false) {
     if (tab.editor !== ed || !tabs.includes(tab)) return;
     ed.version = res.version || "";
     ed.dirty = ed.textarea.value !== normalized;
-    setEditorState(tab, ed.dirty ? "未保存的修改" : `${res.size} 字节 · 已保存`);
-    notice(`已保存 ${ed.path}`);
+    setEditorState(tab, ed.dirty ? t("未保存的修改") : t(`{0} 字节 · 已保存`, [res.size]));
+    notice(t(`已保存 {0}`, [ed.path]));
     const current = fileSource();
     if (sameSource(ed.source, current)) {
       noteFileSaved(ed.path, res.size);
@@ -192,22 +186,22 @@ async function saveEditor(tab, force = false) {
   } catch (err) {
     if (tab.editor !== ed || !tabs.includes(tab)) return;
     if (err.code === "metadata_unsafe") {
-      setEditorState(tab, "文件元数据无法安全保留");
-      notice("该文件有硬链接，或属主/扩展属性无法保留，编辑器不能安全覆盖", true);
+      setEditorState(tab, t("文件元数据无法安全保留"));
+      notice(t("该文件有硬链接，或属主/扩展属性无法保留，编辑器不能安全覆盖"), true);
       return;
     }
     if (err.code === "modified_on_disk") {
-      setEditorState(tab, "文件已在别处被修改");
+      setEditorState(tab, t("文件已在别处被修改"));
       retryForce = await askConfirm(
-        "文件已在别处被修改",
-        `${ed.path} 在打开之后被其他程序改过（或已被删除）。覆盖会丢掉那些修改。`,
-        "仍然覆盖",
+        t("文件已在别处被修改"),
+        t(`{0} 在打开之后被其他程序改过（或已被删除）。覆盖会丢掉那些修改。`, [ed.path]),
+        t("仍然覆盖"),
         true
       );
       if (!retryForce) ed.textarea.focus();
     } else {
-      setEditorState(tab, `保存失败: ${err.message}`);
-      notice(`保存失败: ${err.message}`, true);
+      setEditorState(tab, t(`保存失败: {0}`, [err.message]));
+      notice(t(`保存失败: {0}`, [err.message]), true);
     }
   } finally {
     ed.saving = false;

@@ -11,6 +11,7 @@ pub fn remote(c: *conn_mod.Conn) state.Remote {
         .cwd = cwd,
         .refresh_cwd = refreshCwd,
         .resize = resize,
+        .exit_status = exitStatus,
         .stop = stop,
         .destroy = destroy,
     };
@@ -51,6 +52,11 @@ fn resize(ctx: *anyopaque, cols: u16, rows: u16) void {
     const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
     var rc = ResizeCmd{ .cmd = .{ .run = ResizeCmd.run }, .cols = cols, .rows = rows };
     c.submit(&rc.cmd) catch {};
+}
+
+fn exitStatus(ctx: *anyopaque) ?u32 {
+    const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
+    return c.exit_status;
 }
 
 fn stop(ctx: *anyopaque) void {

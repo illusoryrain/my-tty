@@ -2,8 +2,9 @@
 
 [English](README.en.md)
 
-单二进制的 Web 终端：Zig 提供 HTTP/WebSocket 与 Linux PTY，浏览器用 xterm.js
-的 **DOM 渲染器**显示终端。静态资源在编译期打进二进制，运行时不需要 Node/npm。
+单二进制的 Web 终端：Zig 提供 HTTP/WebSocket 与 Linux PTY / Windows ConPTY，
+浏览器用 xterm.js 的 **DOM 渲染器**显示终端。静态资源在编译期打进二进制，运行时
+不需要 Node/npm。界面文案支持中文/英文（按浏览器语言或 `?lang=en` / `?lang=zh`）。
 
 当前状态：
 
@@ -11,11 +12,11 @@
 |---|---|
 | 登录认证（弹窗登录 / 7 天会话 / 空闲超时 / 注销） | ✅ |
 | 连接上限、Origin 校验、优雅退出 | ✅ |
-| WebSocket ⇄ Linux PTY，真实 shell | ✅ |
+| WebSocket ⇄ PTY，真实 shell（Linux PTY / Windows ConPTY） | ✅ |
 | 内置会话保持（刷新/断线自动重连，回到同一 shell，增量回放） | ✅ |
 | 多标签页，每个标签页独立 1–4 分屏、可拖拽分栏 | ✅ |
 | 字号调节 | ✅ |
-| 远程 SSH：从 `~/.ssh/config` 列出主机，弹窗添加并连接（需要系统 `ssh`） | ✅ |
+| 远程 SSH：从 `~/.ssh/config` 列出主机，弹窗添加并连接（内置客户端，不调用系统 `ssh`） | ✅ |
 | 终端搜索 / 链接 / 移动端按键条 | ✅ |
 | 文件管理、文本编辑、上传（单次 PUT）/ 下载 / 目录 tar | ✅ |
 | 配置文件 / 环境变量 / 命令行三层配置 | ✅ |
@@ -28,8 +29,9 @@ zig test src/tests.zig
 ./zig-out/bin/my-tty --port 7387 --password 'my-tty-please-change-this'
 # 浏览器打开 http://127.0.0.1:7387/ ，在弹窗里输入密码
 
-./scripts/build-release.sh                # 发布：ReleaseSafe + strip，约 1.4 MiB
+./scripts/build-release.sh                # 发布：ReleaseSafe + strip，约 3.9 MiB
 ./scripts/build-release.sh aarch64-linux  # 交叉编译到 ARM64
+zig build -Dtarget=x86_64-windows -Doptimize=safe  # Windows x64（ConPTY）
 ```
 
 `build-release.sh` 等价于 `zig build -Doptimize=safe -Dstrip=true`，可以带一个
@@ -37,11 +39,11 @@ Zig target 参数交叉编译（`aarch64-linux`、`arm-linux-musleabihf` 等）�
 宿主机的 `strip` 认识目标格式。部署时用这个 strip 过的二进制，不要装十几 MiB
 的 Debug 版本。
 
-正式 release 由 GitHub Actions 在打 `v*` tag 时构建：x86_64 和 aarch64 两个静态
-二进制，分别在对应的原生 runner 上编译并直接跑一次 `--check-config`，再自动创建
-release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，避免把 runner 的
-指令集特性带进发布包。32 位 ARM 没有原生 runner，需要的话可以用上面的交叉编译
-参数自行构建。
+正式 release 由 GitHub Actions 在打 `v*` tag 时构建：x86_64 和 aarch64 两个 Linux
+静态二进制，以及一个 `x86_64-windows` 的 zip 包；Linux 包在对应的原生 runner 上
+编译并直接跑一次 `--check-config`，再自动创建 release。CI 里显式传 `-Dtarget`，
+用的是该架构的 CPU baseline，避免把 runner 的指令集特性带进发布包。32 位 ARM
+没有原生 runner，需要的话可以用上面的交叉编译参数自行构建。
 
 前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip；WOFF2 字体已经压缩，按原样内嵌，并生成
 本进程唯一的 ETag。入口脚本、样式和字体的引用会带上内容哈希（`/app.js?v=…`），
@@ -342,6 +344,8 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 “未认证 …” 这一行用来区分真正的 401 和纯网络失败：只在服务端确实拒绝了请求时出现，
 并且按来源 IP 每秒最多记一行，避免匿名请求刷屏。
 经本机反向代理访问时，来源 IP 记录为 `127.0.0.1`（不读取 `X-Forwarded-For`）。
+注意：应用日志不记查询串，但反向代理自己的 access log 会记录路径和 query（例如
+`conn=`、`session=`）；如对此敏感，请在代理层关闭或脱敏 query 日志。
 
 ## 安全边界
 
@@ -401,7 +405,7 @@ JetBrains Mono 没有的图标和标准符号分别由后两个字体补。主�
 zig test src/tests.zig        # 配置、认证/会话、PTY 环境、协议、文件边界
 ./scripts/smoke.sh            # 真实进程：认证、文件/上传/归档、WS+PTY、优雅退出
 ./scripts/browser-test.sh     # 浏览器回归（先 npm --prefix tests/browser ci 并装 chromium）
-./scripts/build-release.sh    # ReleaseSafe + strip，约 3.4 MiB
+./scripts/build-release.sh    # ReleaseSafe + strip，约 3.9 MiB
 ```
 
 CI 在 `.github/workflows/ci.yml`：格式检查、构建、单测、smoke，以及独立的浏览器任务。

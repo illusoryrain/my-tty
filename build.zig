@@ -12,6 +12,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // 版本号唯一来源是 build.zig.zon，编译期注入。
+    const zon_path = b.root.joinString(b.graph.arena, "build.zig.zon") catch @panic("OOM");
+    const zon_text = std.Io.Dir.cwd().readFileAlloc(b.graph.io, zon_path, b.graph.arena, .limited(64 * 1024)) catch
+        @panic("failed to read build.zig.zon");
+    const version_mark = ".version = \"";
+    const version_start = std.mem.indexOf(u8, zon_text, version_mark) orelse @panic("missing version in build.zig.zon");
+    const version_from = version_start + version_mark.len;
+    const version_end = std.mem.indexOfScalarPos(u8, zon_text, version_from, '"') orelse @panic("invalid version in build.zig.zon");
+    const version = zon_text[version_from..version_end];
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
+
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -19,6 +32,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     mod.addImport("web_assets", web_mod);
+    mod.addImport("build_options", build_options.createModule());
 
     const exe = b.addExecutable(.{
         .name = "my-tty",

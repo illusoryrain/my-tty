@@ -24,7 +24,6 @@ pub const closePseudoConsole = impl.closePseudoConsole;
 pub const terminateHandle = impl.terminateHandle;
 pub const releaseHandle = impl.releaseHandle;
 pub const isValid = impl.isValid;
-pub const waitReadable = impl.waitReadable;
 pub const waitHandleEvent = impl.waitHandleEvent;
 pub const hasMoreReadable = impl.hasMoreReadable;
 pub const readCwd = impl.readCwd;

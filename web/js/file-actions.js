@@ -1,15 +1,19 @@
-import { fileList, promptCancel, promptError, promptForm, promptInput, promptMessage, promptOk, promptOverlay, promptTitle } from "./app-state.js";
+import { t } from "./i18n.js";
+import { fileList } from "./app-state.js";
 import { api, joinPath, notice, parentOf } from "./file-api.js";
 import { applyDir, currentDir, dropTreePath, noteCreatedDir, noteCreatedFile, noteDeletedEntry, noteRenamedEntry, rebaseTree, refreshFiles, selectDir, toggleDir } from "./file-browser.js";
 import { downloadArchive, downloadFile, uploadFiles } from "./file-transfer.js";
-import { closeTab, tabs } from "./tab-bar.js";
+import { closeTab } from "./tab-bar.js";
+import { tabs } from "./state.js";
 import { fileSource, sameSource } from "./file-source.js";
-import { baseName, openEditor } from "./text-editor.js";
+import { openEditor } from "./text-editor.js";
+import { baseName } from "./paths.js";
+import { askConfirm, askText } from "./prompt.js";
 
 // 文件重命名、删除、拖放、对话框与新建操作。
 async function renameEntry(path, name, isDir) {
   const source = fileSource();
-  const next = await askText("重命名", name);
+  const next = await askText(t("重命名"), name);
   if (!next || next === name) return;
   const parentPath = parentOf(path);
   const newPath = joinPath(parentPath, next);
@@ -17,22 +21,22 @@ async function renameEntry(path, name, isDir) {
     await api("POST", "rename", { from: path, to: newPath }, undefined, source);
   } catch (err) {
     if (err.code === "not_empty") {
-      notice("重命名失败: 目标目录不是空的", true);
+      notice(t("重命名失败: 目标目录不是空的"), true);
       return;
     }
     if (err.code === "cross_device") {
-      notice("重命名失败: 不能跨文件系统移动", true);
+      notice(t("重命名失败: 不能跨文件系统移动"), true);
       return;
     }
     if (err.code !== "already_exists") {
-      notice(`重命名失败: ${err.message}`, true);
+      notice(t(`重命名失败: {0}`, [err.message]), true);
       return;
     }
-    if (!(await askConfirm("目标已存在", `${newPath} 已存在，要覆盖吗？`, "覆盖", true))) return;
+    if (!(await askConfirm(t("目标已存在"), t(`{0} 已存在，要覆盖吗？`, [newPath]), t("覆盖"), true))) return;
     try {
       await api("POST", "rename", { from: path, to: newPath, overwrite: "1" }, undefined, source);
     } catch (err2) {
-      notice(`重命名失败: ${err2.message}`, true);
+      notice(t(`重命名失败: {0}`, [err2.message]), true);
       return;
     }
   }
@@ -57,7 +61,7 @@ async function renameEntry(path, name, isDir) {
 
 async function deleteEntry(path, name, isDir) {
   const source = fileSource();
-  if (!(await askConfirm(`删除 ${name}？`, "此操作不可撤销。", "删除", true))) return;
+  if (!(await askConfirm(t(`删除 {0}？`, [name]), t("此操作不可撤销。"), t("删除"), true))) return;
   // 先处理受影响的编辑器；用户只要保留一个未保存标签，就放弃删除，
   // 避免标签在删除后还指向一个已经不存在的路径。
   for (const tab of [...tabs]) {
@@ -75,7 +79,7 @@ async function deleteEntry(path, name, isDir) {
     if (isDir) dropTreePath(path);
     if (!noteDeletedEntry(path)) refreshFiles([parentPath]);
   } catch (err) {
-    notice(`删除失败: ${err.message}`, true);
+    notice(t(`删除失败: {0}`, [err.message]), true);
   }
 }
 
@@ -142,83 +146,10 @@ fileList.addEventListener("drop", (ev) => {
   }
 });
 
-// 应用内弹窗：value 为 null 时是确认框，否则是文本输入框。
-// 文本输入返回输入值，取消返回 null；确认返回 true，取消返回 false。
-function showPrompt({ title, message = "", value = null, okLabel = "确定", danger = false, secret = false }) {
-  return new Promise((resolve) => {
-    const previous = document.activeElement;
-    const isInput = value !== null;
-    const cancelValue = isInput ? null : false;
-
-    promptTitle.textContent = title;
-    promptMessage.textContent = message;
-    promptMessage.hidden = !message;
-    promptInput.hidden = !isInput;
-    promptOk.textContent = okLabel;
-    promptOk.classList.toggle("danger", danger);
-    promptInput.type = secret ? "password" : "text";
-    promptInput.value = isInput ? value : "";
-    promptError.textContent = "";
-    promptOverlay.hidden = false;
-    (isInput ? promptInput : promptOk).focus();
-    if (isInput) promptInput.select();
-
-    const finish = (result) => {
-      promptOverlay.hidden = true;
-      promptForm.removeEventListener("submit", onSubmit);
-      promptForm.removeEventListener("keydown", onKey);
-      promptCancel.removeEventListener("click", onCancel);
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-      resolve(result);
-    };
-    const onSubmit = (event) => {
-      event.preventDefault();
-      if (!isInput) return finish(true);
-      if (!promptInput.value) {
-        promptError.textContent = secret ? "不能为空" : "名字不能为空";
-        promptInput.focus();
-        return;
-      }
-      finish(promptInput.value);
-    };
-    const onCancel = () => finish(cancelValue);
-    const onKey = (event) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        finish(cancelValue);
-      }
-    };
-
-    promptForm.addEventListener("submit", onSubmit);
-    promptForm.addEventListener("keydown", onKey);
-    promptCancel.addEventListener("click", onCancel);
-  });
-}
-
-function askText(title, initial = "") {
-  return showPrompt({ title, value: initial });
-}
-
-// 替代原生 confirm()：风格一致，也不会被移动端/iframe 拦截。
-export function askConfirm(title, message, okLabel = "确定", danger = false) {
-  return showPrompt({ title, message, okLabel, danger });
-}
-
-/// 私钥口令输入：同一套弹窗，输入框遮蔽。
-export function askSecret(title, message = "") {
-  return showPrompt({ title, message, value: "", secret: true });
-}
-
-/// 明文输入（keyboard-interactive 里 echo=true 的提示）。
-export function askLine(title, message = "", value = "") {
-  return showPrompt({ title, message, value, secret: false });
-}
-
 export async function newFile() {
   const source = fileSource();
   const dir = currentDir;
-  const name = await askText("新建文件");
+  const name = await askText(t("新建文件"));
   if (!name) return;
   const path = joinPath(dir, name);
   let res;
@@ -226,14 +157,14 @@ export async function newFile() {
     res = await api("PUT", "write", { path, exclusive: "1" }, "", source);
   } catch (err) {
     if (err.code !== "already_exists") {
-      notice(`新建失败: ${err.message}`, true);
+      notice(t(`新建失败: {0}`, [err.message]), true);
       return;
     }
-    if (!(await askConfirm("文件已存在", `${path} 已存在，要覆盖吗？`, "覆盖", true))) return;
+    if (!(await askConfirm(t("文件已存在"), t(`{0} 已存在，要覆盖吗？`, [path]), t("覆盖"), true))) return;
     try {
       res = await api("PUT", "write", { path }, "", source);
     } catch (err2) {
-      notice(`新建失败: ${err2.message}`, true);
+      notice(t(`新建失败: {0}`, [err2.message]), true);
       return;
     }
   }
@@ -244,7 +175,7 @@ export async function newFile() {
 export async function newDir() {
   const source = fileSource();
   const dir = currentDir;
-  const name = await askText("新建目录");
+  const name = await askText(t("新建目录"));
   if (!name) return;
   const path = joinPath(dir, name);
   try {
@@ -255,6 +186,6 @@ export async function newDir() {
     if (noteCreatedDir(path)) applyDir(path, false, true);
     else applyDir(path, true, true);
   } catch (err) {
-    notice(`新建目录失败: ${err.message}`, true);
+    notice(t(`新建目录失败: {0}`, [err.message]), true);
   }
 }

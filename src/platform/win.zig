@@ -80,16 +80,17 @@ pub extern "kernel32" fn PeekNamedPipe(
     lpBytesLeftThisMessage: ?*DWORD,
 ) callconv(.winapi) BOOL;
 
-pub extern "kernel32" fn CreatePseudoConsole(
-    size: COORD,
-    hInput: HANDLE,
-    hOutput: HANDLE,
-    dwFlags: DWORD,
-    phPC: *HPCON,
-) callconv(.winapi) HRESULT;
+pub const FARPROC = *const anyopaque;
 
-pub extern "kernel32" fn ResizePseudoConsole(hPC: HPCON, size: COORD) callconv(.winapi) HRESULT;
-pub extern "kernel32" fn ClosePseudoConsole(hPC: HPCON) callconv(.winapi) void;
+pub extern "kernel32" fn LoadLibraryExW(
+    lpLibFileName: LPCWSTR,
+    hFile: ?HANDLE,
+    dwFlags: DWORD,
+) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn GetProcAddress(
+    hModule: HANDLE,
+    lpProcName: [*:0]const u8,
+) callconv(.winapi) ?FARPROC;
 
 pub extern "kernel32" fn InitializeProcThreadAttributeList(
     lpAttributeList: ?*anyopaque,
@@ -130,6 +131,46 @@ pub extern "kernel32" fn CreateJobObjectW(
 ) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
+
+pub const JOBOBJECT_BASIC_LIMIT_INFORMATION = extern struct {
+    PerProcessUserTimeLimit: i64,
+    PerJobUserTimeLimit: i64,
+    LimitFlags: DWORD,
+    MinimumWorkingSetSize: usize,
+    MaximumWorkingSetSize: usize,
+    ActiveProcessLimit: DWORD,
+    Affinity: usize,
+    PriorityClass: DWORD,
+    SchedulingClass: DWORD,
+};
+pub const IO_COUNTERS = extern struct {
+    ReadOperationCount: u64,
+    WriteOperationCount: u64,
+    OtherOperationCount: u64,
+    ReadTransferCount: u64,
+    WriteTransferCount: u64,
+    OtherTransferCount: u64,
+};
+pub const JOBOBJECT_EXTENDED_LIMIT_INFORMATION = extern struct {
+    BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    IoInfo: IO_COUNTERS,
+    ProcessMemoryLimit: usize,
+    JobMemoryLimit: usize,
+    PeakProcessMemoryUsed: usize,
+    PeakJobMemoryUsed: usize,
+};
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x00002000;
+pub const JobObjectExtendedLimitInformation: DWORD = 9;
+comptime {
+    if (@sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) != 144)
+        @compileError("unexpected JOBOBJECT_EXTENDED_LIMIT_INFORMATION size");
+}
+pub extern "kernel32" fn SetInformationJobObject(
+    hJob: HANDLE,
+    JobObjectInformationClass: DWORD,
+    lpJobObjectInformation: *anyopaque,
+    cbJobObjectInformationLength: DWORD,
+) callconv(.winapi) BOOL;
 pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
 pub extern "kernel32" fn WaitForSingleObject(hObject: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
@@ -168,6 +209,18 @@ pub extern "kernel32" fn ReadProcessMemory(
     lpNumberOfBytesRead: ?*usize,
 ) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CancelSynchronousIo(hThread: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn IsWow64Process(hProcess: HANDLE, Wow64Process: *BOOL) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetCurrentThread() callconv(.winapi) HANDLE;
+pub const DUPLICATE_SAME_ACCESS: DWORD = 2;
+pub extern "kernel32" fn DuplicateHandle(
+    hSourceProcessHandle: HANDLE,
+    hSourceHandle: HANDLE,
+    hTargetProcessHandle: HANDLE,
+    lpTargetHandle: *HANDLE,
+    dwDesiredAccess: DWORD,
+    bInheritHandle: BOOL,
+    dwOptions: DWORD,
+) callconv(.winapi) BOOL;
 pub extern "kernel32" fn SetConsoleCtrlHandler(
     HandlerRoutine: ?*const fn (DWORD) callconv(.winapi) BOOL,
     Add: BOOL,

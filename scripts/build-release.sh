@@ -13,4 +13,8 @@ if [ -n "$target" ]; then
 else
   zig build -Doptimize=safe -Dstrip=true
 fi
-ls -lh zig-out/bin/my-tty
+if [[ "$target" == *windows* ]]; then
+  ls -lh zig-out/bin/my-tty.exe
+else
+  ls -lh zig-out/bin/my-tty
+fi

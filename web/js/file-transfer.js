@@ -1,5 +1,6 @@
+import { t } from "./i18n.js";
 import { fileList, uploadProgress, uprogFill, uprogText } from "./app-state.js";
-import { authEpoch, showLogin } from "./authentication.js";
+import { authEpoch, showLogin } from "./auth-state.js";
 import { api, joinPath, notice } from "./file-api.js";
 import { currentDir, noteCreatedFile, refreshFiles, revealTreeDir } from "./file-browser.js";
 import { fileSource, sameSource } from "./file-source.js";
@@ -30,7 +31,7 @@ export function downloadFile(path, name) {
 
 export function downloadArchive(path, name) {
   if (fileSource().kind === "ssh") {
-    notice("远程目录暂不支持打包下载，请进入目录后逐个下载", true);
+    notice(t("远程目录暂不支持打包下载，请进入目录后逐个下载"), true);
     return;
   }
   download(`/api/fs/archive?path=${encodeURIComponent(path)}`, `${name}.tar`);
@@ -98,7 +99,7 @@ function uploadOne(file, targetDir, batch, index, src) {
         return resolve(data);
       }
       if (xhr.status === 401) {
-        if (epoch === authEpoch) showLogin("登录已失效，请重新登录");
+        if (epoch === authEpoch) showLogin(t("登录已失效，请重新登录"));
         return reject(new Error("unauthorized"));
       }
       reject(new Error(data.error || `HTTP ${xhr.status}`));
@@ -114,7 +115,7 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
   if (uploader) {
-    notice("已有一个上传任务在进行", true);
+    notice(t("已有一个上传任务在进行"), true);
     return;
   }
 
@@ -131,7 +132,7 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
   let done = 0;
   let failed = 0;
   let cachedAll = true;
-  showUploadProgress(true, 0, "准备上传…");
+  showUploadProgress(true, 0, t("准备上传…"));
 
   try {
     await Promise.all(
@@ -139,7 +140,7 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
         if (batch.cancelled) return;
         if (file.size > upload_limit) {
           failed++;
-          notice(`${file.name} 超过 64 MiB 上限`, true);
+          notice(t(`{0} 超过 64 MiB 上限`, [file.name]), true);
           return;
         }
         try {
@@ -149,16 +150,16 @@ export async function uploadFiles(fileList, targetDir = currentDir) {
             cachedAll = false;
         } catch (err) {
           failed++;
-          if (err.message !== "cancelled") notice(`上传 ${file.name} 失败: ${err.message}`, true);
+          if (err.message !== "cancelled") notice(t(`上传 {0} 失败: {1}`, [file.name, err.message]), true);
         }
       })
     );
   } finally {
     uploader = null;
     showUploadProgress(false, 0, "");
-    if (batch.cancelled) notice("上传已取消", true);
-    else if (failed === 0) notice(`已上传 ${done} 个文件`);
-    else if (done > 0) notice(`上传完成 ${done} 个，失败 ${failed} 个`, true);
+    if (batch.cancelled) notice(t("上传已取消"), true);
+    else if (failed === 0) notice(t(`已上传 {0} 个文件`, [done]));
+    else if (done > 0) notice(t(`上传完成 {0} 个，失败 {1} 个`, [done, failed]), true);
     if (sameSource(fileSource(), source)) {
       revealTreeDir(targetDir);
       // 切换到别的数据源时缓存属于新源，不能拿旧 source 的目录去刷新；

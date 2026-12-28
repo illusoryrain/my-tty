@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 import {
   filesEl,
   filesResizeEl,
@@ -29,17 +30,21 @@ import {
   sshTitle,
   iconNode,
 } from "./app-state.js";
-import { askConfirm } from "./file-actions.js";
+import { askConfirm } from "./prompt.js";
 import { fetchJsonWithTimeout } from "./http-client.js";
 import { connectPane } from "./terminal-connection.js";
 import { newRemoteTab } from "./tab-bar.js";
 import { openEditor } from "./text-editor.js";
+import { hooks } from "./state.js";
 
 let hosts = [];
 let configPath = "";
 let selectedHost = "";
 let reconnectPane = null;
 let busy = false;
+let modalEpoch = 0;
+let testedKey = "";
+let modalReturnFocus = null;
 
 function renderHosts() {
   remoteList.replaceChildren();
@@ -56,12 +61,12 @@ function renderHosts() {
     const del = document.createElement("button");
     del.type = "button";
     del.className = "icon remote-delete";
-    del.title = "删除主机";
-    del.setAttribute("aria-label", "删除主机");
+    del.title = t("删除主机");
+    del.setAttribute("aria-label", t("删除主机"));
     del.append(iconNode("trash"));
     del.addEventListener("click", async (event) => {
       event.stopPropagation();
-      const ok = await askConfirm("删除主机", `删除 ${host}？`, "删除", true);
+      const ok = await askConfirm(t("删除主机"), t(`删除 {0}？`, [host]), t("删除"), true);
       if (!ok) return;
       try {
         const { res } = await fetchJsonWithTimeout(
@@ -70,13 +75,13 @@ function renderHosts() {
           15000
         );
         if (res.status === 404) {
-          remoteError.textContent = "主机已不存在。";
+          remoteError.textContent = t("主机已不存在。");
         } else if (!res.ok) {
-          remoteError.textContent = `删除失败（HTTP ${res.status}）。`;
+          remoteError.textContent = t(`删除失败（HTTP {0}）。`, [res.status]);
         }
         await loadHosts();
       } catch (_) {
-        remoteError.textContent = "删除失败，请检查网络。";
+        remoteError.textContent = t("删除失败，请检查网络。");
       }
     });
 
@@ -95,18 +100,18 @@ async function loadHosts() {
       10000
     );
     if (res.status === 401) {
-      remoteError.textContent = "登录已失效，请刷新页面后重试。";
+      remoteError.textContent = t("登录已失效，请刷新页面后重试。");
       return;
     }
     if (!res.ok || !data || !Array.isArray(data.hosts)) {
-      remoteError.textContent = `读取 ~/.ssh/config 失败（HTTP ${res.status}）。`;
+      remoteError.textContent = t(`读取 ~/.ssh/config 失败（HTTP {0}）。`, [res.status]);
       return;
     }
     configPath = typeof data.path === "string" ? data.path : "";
     hosts = data.hosts.filter((host) => typeof host === "string" && host.length > 0);
     renderHosts();
   } catch (_) {
-    remoteError.textContent = "读取 ~/.ssh/config 失败，请检查网络。";
+    remoteError.textContent = t("读取 ~/.ssh/config 失败，请检查网络。");
   }
 }
 
@@ -136,9 +141,12 @@ function updatePasswordMode() {
 }
 
 function showAdd() {
+  modalEpoch += 1;
+  testedKey = "";
+  modalReturnFocus = document.activeElement;
   selectedHost = "";
   reconnectPane = null;
-  sshTitle.textContent = "添加连接";
+  sshTitle.textContent = t("添加连接");
   sshAddForm.hidden = false;
   sshConnectForm.hidden = true;
   sshAddSave.hidden = false;
@@ -153,9 +161,12 @@ function showAdd() {
 }
 
 function showConnect(host, pane = null) {
+  modalEpoch += 1;
+  testedKey = "";
+  modalReturnFocus = document.activeElement;
   selectedHost = host;
   reconnectPane = pane;
-  sshTitle.textContent = `连接到 ${host}`;
+  sshTitle.textContent = t(`连接到 {0}`, [host]);
   sshAddForm.hidden = true;
   sshConnectForm.hidden = false;
   sshAddSave.hidden = true;
@@ -172,11 +183,16 @@ function showConnect(host, pane = null) {
 }
 
 function closeModal() {
+  modalEpoch += 1;
+  testedKey = "";
   sshOverlay.hidden = true;
   sshPassword.value = "";
   selectedHost = "";
   reconnectPane = null;
   busy = false;
+  const previous = modalReturnFocus;
+  modalReturnFocus = null;
+  if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
 }
 
 async function saveAdd(event) {
@@ -185,7 +201,7 @@ async function saveAdd(event) {
   const user = sshAddUser.value.trim();
   const port = sshAddPort.value.trim() || "22";
   if (!host) {
-    sshAddError.textContent = "请输入主机。";
+    sshAddError.textContent = t("请输入主机。");
     sshAddHost.focus();
     return;
   }
@@ -206,45 +222,46 @@ async function saveAdd(event) {
       15000
     );
     if (res.status === 401) {
-      sshAddError.textContent = "登录已失效，请刷新页面后重试。";
+      sshAddError.textContent = t("登录已失效，请刷新页面后重试。");
       return;
     }
     if (res.status === 400) {
-      sshAddError.textContent = "主机、用户或端口不合法。";
+      sshAddError.textContent = t("主机、用户或端口不合法。");
       return;
     }
     if (res.status === 409) {
-      sshAddError.textContent = "该主机已存在。";
+      sshAddError.textContent = t("该主机已存在。");
       return;
     }
     if (!res.ok) {
-      sshAddError.textContent = "写入 ~/.ssh/config 失败。";
+      sshAddError.textContent = t("写入 ~/.ssh/config 失败。");
       return;
     }
     closeModal();
     await loadHosts();
   } catch (_) {
-    sshAddError.textContent = "保存失败，请检查网络。";
+    sshAddError.textContent = t("保存失败，请检查网络。");
   } finally {
     sshAddSave.disabled = false;
   }
 }
 
-// 返回 "ok" | "hostkey" | "failed"。主机密钥未知/变化时测试接口无法弹窗，
+// 返回 "ok" | "interactive" | "failed"。主机密钥未知/变化时测试接口无法弹窗，
 // 但连接流程要继续走到 WebSocket，由它把指纹交给用户确认。
 async function testConnection() {
   if (busy || !selectedHost) return "failed";
+  const epoch = modalEpoch;
   const keyAuth = sshAuthKey.checked;
   const password = keyAuth ? "" : sshPassword.value;
   if (!keyAuth && password.length === 0) {
-    sshConnectError.textContent = "请输入密码。";
+    sshConnectError.textContent = t("请输入密码。");
     return "failed";
   }
 
   busy = true;
   updateConnectButtons();
   sshConnectError.textContent = "";
-  sshConnectStatus.textContent = "正在测试连接…";
+  sshConnectStatus.textContent = t("正在测试连接…");
   sshConnectStatus.className = "ssh-status";
   try {
     const { res, data } = await fetchJsonWithTimeout(
@@ -257,23 +274,24 @@ async function testConnection() {
       20000
     );
     if (res.status === 401) {
-      sshConnectError.textContent = "登录已失效，请刷新页面后重试。";
+      sshConnectError.textContent = t("登录已失效，请刷新页面后重试。");
       sshConnectStatus.textContent = "";
       return "failed";
     }
     if (!res.ok) {
-      sshConnectError.textContent = `测试失败（HTTP ${res.status}）。`;
+      sshConnectError.textContent = t(`测试失败（HTTP {0}）。`, [res.status]);
       sshConnectStatus.textContent = "";
       return "failed";
     }
     if (data && data.ok === true) {
-      sshConnectStatus.textContent = "连接成功";
+      sshConnectStatus.textContent = t("连接成功");
       sshConnectStatus.className = "ssh-status ok";
+      testedKey = `${selectedHost}\0${keyAuth ? "" : password}`;
       return "ok";
     }
     sshConnectStatus.textContent = "";
     sshConnectError.textContent =
-      data && typeof data.error === "string" ? data.error : "连接失败。";
+      data && typeof data.error === "string" ? t(data.error) : t("连接失败。");
     if (
       data &&
       (data.reason === "unknown_host_key" ||
@@ -288,22 +306,27 @@ async function testConnection() {
     }
     return "failed";
   } catch (_) {
-    sshConnectError.textContent = "测试失败，请检查网络。";
+    sshConnectError.textContent = t("测试失败，请检查网络。");
     sshConnectStatus.textContent = "";
     return "failed";
   } finally {
-    busy = false;
-    updateConnectButtons();
+    if (epoch === modalEpoch) {
+      busy = false;
+      updateConnectButtons();
+    }
   }
 }
 
 async function connect(event) {
   event.preventDefault();
   if (!selectedHost) return;
+  const epoch = modalEpoch;
   const host = selectedHost;
   const pane = reconnectPane;
   const password = sshAuthKey.checked ? "" : sshPassword.value;
-  if ((await testConnection()) === "failed") return;
+  const key = `${host}\0${password}`;
+  if (testedKey !== key && (await testConnection()) === "failed") return;
+  if (epoch !== modalEpoch) return;
   closeModal();
   if (pane && pane.el && pane.el.isConnected) {
     pane.sessionId = "";
@@ -330,9 +353,18 @@ sshCancel.addEventListener("click", closeModal);
 sshAddForm.addEventListener("submit", saveAdd);
 sshConnectForm.addEventListener("submit", connect);
 sshTest.addEventListener("click", testConnection);
-sshAuthPassword.addEventListener("change", updatePasswordMode);
-sshAuthKey.addEventListener("change", updatePasswordMode);
-sshPassword.addEventListener("input", updateConnectButtons);
+sshAuthPassword.addEventListener("change", () => {
+  testedKey = "";
+  updatePasswordMode();
+});
+sshAuthKey.addEventListener("change", () => {
+  testedKey = "";
+  updatePasswordMode();
+});
+sshPassword.addEventListener("input", () => {
+  testedKey = "";
+  updateConnectButtons();
+});
 sshOverlay.addEventListener("click", (event) => {
   if (event.target === sshOverlay) closeModal();
 });
@@ -351,11 +383,10 @@ document.addEventListener("keydown", (event) => {
 });
 
 // “+ 分屏”打开侧栏；失效会话的状态点击直接打开该主机的密码弹窗。
-window.addEventListener("myttty:ssh-connect", (event) => {
-  const pane = event.detail;
+hooks.requestRemotePassword = (pane) => {
   if (pane && typeof pane.remoteTarget === "string" && pane.remoteTarget) {
     showConnect(pane.remoteTarget, pane);
   } else {
     openSidebar();
   }
-});
+};

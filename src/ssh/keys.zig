@@ -170,9 +170,12 @@ pub const PrivateKey = struct {
     pub fn deinit(self: *PrivateKey, alloc: std.mem.Allocator) void {
         alloc.free(self.blob);
         if (self.comment.len > 0) alloc.free(self.comment);
+        if (self.ed) |*k| std.crypto.secureZero(u8, std.mem.asBytes(k));
+        if (self.ecdsa) |*k| std.crypto.secureZero(u8, std.mem.asBytes(k));
         if (self.rsa) |k| {
             alloc.free(k.n);
             alloc.free(k.e);
+            std.crypto.secureZero(u8, @constCast(k.d));
             alloc.free(k.d);
         }
     }
@@ -185,7 +188,10 @@ const pem_end = "-----END OPENSSH PRIVATE KEY-----";
 /// 解析 OpenSSH 私钥文件。加密私钥支持 bcrypt KDF + aes*-ctr / chacha20-poly1305。
 pub fn parsePrivate(alloc: std.mem.Allocator, data: []const u8, passphrase: ?[]const u8) !PrivateKey {
     var owned: ?[]u8 = null;
-    defer if (owned) |o| alloc.free(o);
+    defer if (owned) |o| {
+        std.crypto.secureZero(u8, o);
+        alloc.free(o);
+    };
     var raw = data;
     if (std.mem.startsWith(u8, data, pem_begin)) {
         const body_start = std.mem.indexOfScalar(u8, data, '\n') orelse return error.UnsupportedPrivateKey;
@@ -213,7 +219,10 @@ pub fn parsePrivate(alloc: std.mem.Allocator, data: []const u8, passphrase: ?[]c
     const encrypted = try c.string();
 
     var decrypted: ?[]u8 = null;
-    defer if (decrypted) |d| alloc.free(d);
+    defer if (decrypted) |d| {
+        std.crypto.secureZero(u8, d);
+        alloc.free(d);
+    };
     var priv_section: []const u8 = encrypted;
     if (!std.mem.eql(u8, cipher, "none")) {
         const pass = passphrase orelse return error.EncryptedPrivateKey;
@@ -266,6 +275,7 @@ pub fn parsePrivate(alloc: std.mem.Allocator, data: []const u8, passphrase: ?[]c
             @memcpy(secret[32 - d.len ..], d);
             const sk = try Ecdsa.SecretKey.fromBytes(secret);
             key.ecdsa = try Ecdsa.KeyPair.fromSecretKey(sk);
+            std.crypto.secureZero(u8, &secret);
         },
     }
 
@@ -289,6 +299,7 @@ fn decryptSection(
     var kc = wire.Cursor.init(kdfopts);
     const salt = try kc.string();
     const rounds = try kc.u32be();
+    if (rounds > 1_000_000) return error.UnsupportedKeyCipher;
 
     var key_len: usize = 0;
     var iv_len: usize = 0;
@@ -304,7 +315,10 @@ fn decryptSection(
     } else return error.UnsupportedKeyCipher;
 
     const keyiv = try alloc.alloc(u8, key_len + iv_len);
-    defer alloc.free(keyiv);
+    defer {
+        std.crypto.secureZero(u8, keyiv);
+        alloc.free(keyiv);
+    }
     crypto.pwhash.bcrypt.opensshKdf(passphrase, salt, keyiv, rounds) catch return error.InvalidPrivateKey;
 
     const out = try alloc.dupe(u8, encrypted);
@@ -316,32 +330,28 @@ fn decryptSection(
     }
 
     const iv = keyiv[key_len..][0..16].*;
-    var counter: u128 = std.mem.readInt(u128, &iv, .big);
-    var offset: usize = 0;
     if (key_len == 32) {
-        const ctx = Aes256.initEnc(keyiv[0..32].*);
-        while (offset < out.len) : (offset += 16) {
-            var block: [16]u8 = undefined;
-            std.mem.writeInt(u128, &block, counter, .big);
-            var stream: [16]u8 = undefined;
-            ctx.encrypt(&stream, &block);
-            const n = @min(@as(usize, 16), out.len - offset);
-            for (out[offset..][0..n], stream[0..n]) |*b, k| b.* ^= k;
-            counter +%= 1;
-        }
+        decryptAesCtr(Aes256, keyiv[0..32].*, iv, out);
     } else {
-        const ctx = Aes128.initEnc(keyiv[0..16].*);
-        while (offset < out.len) : (offset += 16) {
-            var block: [16]u8 = undefined;
-            std.mem.writeInt(u128, &block, counter, .big);
-            var stream: [16]u8 = undefined;
-            ctx.encrypt(&stream, &block);
-            const n = @min(@as(usize, 16), out.len - offset);
-            for (out[offset..][0..n], stream[0..n]) |*b, k| b.* ^= k;
-            counter +%= 1;
-        }
+        decryptAesCtr(Aes128, keyiv[0..16].*, iv, out);
     }
     return out;
+}
+
+/// AES-CTR 解密（密钥流异或）；只用于解密本地私钥段。
+fn decryptAesCtr(comptime Aes: type, key: [Aes.key_bits / 8]u8, iv: [16]u8, out: []u8) void {
+    var counter: u128 = std.mem.readInt(u128, &iv, .big);
+    const ctx = Aes.initEnc(key);
+    var offset: usize = 0;
+    while (offset < out.len) : (offset += 16) {
+        var block: [16]u8 = undefined;
+        std.mem.writeInt(u128, &block, counter, .big);
+        var stream: [16]u8 = undefined;
+        ctx.encrypt(&stream, &block);
+        const n = @min(@as(usize, 16), out.len - offset);
+        for (out[offset..][0..n], stream[0..n]) |*b, k| b.* ^= k;
+        counter +%= 1;
+    }
 }
 
 const sha256_digest_info = "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20";

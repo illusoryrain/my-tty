@@ -29,7 +29,6 @@ pub fn download(io: Io, arena: Allocator, request: *http.Server.Request) !void {
         .{ .name = "content-type", .value = "application/octet-stream" },
         .{ .name = "content-disposition", .value = disposition },
         .{ .name = "cache-control", .value = "no-store" },
-        .{ .name = "x-content-type-options", .value = "nosniff" },
     };
 
     var stream_buf: [64 * 1024]u8 = undefined;

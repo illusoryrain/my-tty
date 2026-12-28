@@ -12,7 +12,7 @@ const ROOT_NAME = path.basename(ROOT);
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const errors = watchErrors(page);
 
-  await page.goto(process.env.BASE + "/");
+  await page.goto(process.env.BASE + "/?lang=zh");
   await page.waitForSelector("#login-overlay:not([hidden])");
   await page.fill("#login-password", "wrong-password");
   await page.click("#login-submit");

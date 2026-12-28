@@ -1,16 +1,25 @@
+import { t } from "./i18n.js";
 import { loginOverlay, promptOverlay, store, wsBase } from "./app-state.js";
 import { fetchWithTimeout } from "./http-client.js";
-import { showLogin, started, stopAuthKeepalive } from "./authentication.js";
+import { showLogin, started, stopAuthKeepalive } from "./auth-state.js";
 import { api, notice } from "./file-api.js";
-import { askConfirm, askLine, askSecret } from "./file-actions.js";
-import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
-import { takeCtrlSticky } from "./mobile-key-bar.js";
+import { askConfirm, askLine, askSecret } from "./prompt.js";
 import { fitPane } from "./pane-layout.js";
-import { activeTab, tabs } from "./tab-bar.js";
-import { activePane, markAuthStopped, saveSessions, setPaneStatus, syncFileSource, updateSummary } from "./terminal-pane.js";
+import { activePane, activeTab, cwdSyncEnabled, hooks, markAuthStopped, saveSessions, setPaneStatus, syncFileSource, tabs, takeCtrlSticky, updateSummary } from "./state.js";
+
+// 多个分屏同时掉线时共用一个 /api/auth/status 探测，避免 N 个并发请求。
+let authStatusProbe = null;
+function sharedAuthStatus() {
+  if (!authStatusProbe) {
+    authStatusProbe = fetchWithTimeout("/api/auth/status", { cache: "no-store" }, 5000).finally(() => {
+      authStatusProbe = null;
+    });
+  }
+  return authStatusProbe;
+}
 
 function requestRemotePassword(pane) {
-  window.dispatchEvent(new CustomEvent("myttty:ssh-connect", { detail: pane }));
+  hooks.requestRemotePassword?.(pane);
 }
 
 // WebSocket 连接、输出队列、心跳与重连。
@@ -24,7 +33,7 @@ export function connectPane(pane) {
   if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
     return;
   }
-  setPaneStatus(pane, "连接中…", "pending");
+  setPaneStatus(pane, t("连接中…"), "pending");
   pane.reconnect = () => connectPane(pane);
 
   // 先按当前布局算好行列，随握手带给服务端作为新 ConPTY 的初始尺寸；
@@ -46,7 +55,7 @@ export function connectPane(pane) {
   if (pane.remoteTarget && !pane.sessionId && pane.remotePassword === undefined) {
     pane.retryable = false;
     pane.reconnect = () => requestRemotePassword(pane);
-    setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
+    setPaneStatus(pane, t("远程会话已失效（点击重连）"), "error");
     return;
   }
 
@@ -75,7 +84,7 @@ export function connectPane(pane) {
       } catch (_) {}
     }
     startHeartbeat(pane);
-    setPaneStatus(pane, "已连接", "ok");
+    setPaneStatus(pane, t("已连接"), "ok");
     fitPane(pane);
     // 自动重连不能抢焦点/切活动分屏；只有本来就是当前分屏、且没有弹窗时才恢复焦点。
     if (pane.tab === activeTab && activePane === pane && promptOverlay.hidden && loginOverlay.hidden) {
@@ -105,21 +114,21 @@ export function connectPane(pane) {
       // 未知/变化的主机密钥必须由用户确认；拒绝就断开，不写 known_hosts。
       const changed = !!msg.changed;
       const message = changed
-        ? `警告：${msg.host} 的主机密钥已变化。\n新指纹：${msg.fingerprint}\n继续可能连到冒充的服务器。`
-        : `首次连接 ${msg.host}\n指纹：${msg.fingerprint}`;
-      askConfirm("确认主机密钥", message, changed ? "仍然信任" : "信任并连接", changed).then((ok) => {
+        ? t(`警告：{0} 的主机密钥已变化。\n新指纹：{1}\n继续可能连到冒充的服务器。`, [msg.host, msg.fingerprint])
+        : t(`首次连接 {0}\n指纹：{1}`, [msg.host, msg.fingerprint]);
+      askConfirm(t("确认主机密钥"), message, changed ? t("仍然信任") : t("信任并连接"), changed).then((ok) => {
         if (pane.ws !== ws) return;
         try {
           ws.send(JSON.stringify({ t: "hostkey", accept: ok }));
         } catch (_) {}
-        if (!ok) setPaneStatus(pane, "已拒绝主机密钥", "error");
+        if (!ok) setPaneStatus(pane, t("已拒绝主机密钥"), "error");
       });
       return;
     }
     if (msg.t === "authprompt") {
       if (msg.kind === "keyboard") {
         const message = msg.prompt || msg.instruction || "";
-        const ask = msg.echo ? askLine("SSH 认证", message) : askSecret("SSH 认证", message);
+        const ask = msg.echo ? askLine(t("SSH 认证"), message) : askSecret(t("SSH 认证"), message);
         ask.then((value) => {
           if (pane.ws !== ws) return;
           // 取消时也必须回一条，服务端在等这个提示。
@@ -131,17 +140,17 @@ export function connectPane(pane) {
         return;
       }
       if (msg.kind === "newpassword") {
-        askSecret("设置新密码", msg.prompt || "密码已过期，请输入新密码").then(async (first) => {
+        askSecret(t("设置新密码"), msg.prompt || t("密码已过期，请输入新密码")).then(async (first) => {
           if (pane.ws !== ws || typeof first !== "string") {
             try {
               ws.send(JSON.stringify({ t: "password", password: "" }));
             } catch (_) {}
             return;
           }
-          const second = await askSecret("再次输入新密码");
+          const second = await askSecret(t("再次输入新密码"));
           if (pane.ws !== ws) return;
           if (typeof second !== "string" || second !== first) {
-            notice("两次输入的新密码不一致", true);
+            notice(t("两次输入的新密码不一致"), true);
             try {
               ws.send(JSON.stringify({ t: "password", password: "" }));
             } catch (_) {}
@@ -154,7 +163,7 @@ export function connectPane(pane) {
         return;
       }
       if (msg.kind === "passphrase") {
-        askSecret("私钥口令", msg.path || "").then((pass) => {
+        askSecret(t("私钥口令"), msg.path || "").then((pass) => {
           if (pane.ws !== ws) return;
           // 取消也要回一条，否则服务端会一直等这个口令；空口令会让它跳过该密钥。
           const value = typeof pass === "string" ? pass : "";
@@ -164,14 +173,20 @@ export function connectPane(pane) {
         });
         return;
       }
-      // 服务器要求密码：有已输入的密码就直接回答；否则（密钥模式或第二因子）弹窗。
-      if (pane.remotePassword) {
+      // 服务器要求密码：有已输入的密码就直接回答；跳板机、密钥模式或第二因子弹窗。
+      if (pane.remotePassword && !msg.jump) {
         try {
           ws.send(JSON.stringify({ t: "password", password: pane.remotePassword }));
         } catch (_) {}
       } else {
         const who = [msg.user, msg.host].filter(Boolean).join("@");
-        askSecret("SSH 密码", who ? `输入 ${who} 的密码` : "请输入密码").then((value) => {
+        const title = msg.jump ? t("跳板机 SSH 密码") : t("SSH 密码");
+        const text = msg.jump
+          ? t(`输入跳板机 {0} 的密码`, [who])
+          : who
+            ? t(`输入 {0} 的密码`, [who])
+            : t("请输入密码");
+        askSecret(title, text).then((value) => {
           if (pane.ws !== ws) return;
           const password = typeof value === "string" ? value : "";
           try {
@@ -202,7 +217,7 @@ export function connectPane(pane) {
           // 这里直接重置终端状态，让新会话从正常的全屏缓冲开始。
           pane.term.reset();
           saveSessions();
-          if (replaced) setPaneStatus(pane, "已连接 · 原会话已失效", "pending");
+          if (replaced) setPaneStatus(pane, t("已连接 · 原会话已失效"), "pending");
         } else {
           pane.sessionId = msg.session;
         }
@@ -213,10 +228,10 @@ export function connectPane(pane) {
     } else if (msg.t === "cwd") {
       if (typeof msg.path === "string") {
         pane.cwd = msg.path;
-        if (cwdSyncEnabled && pane === activePane) syncFilesToCwd(msg.path);
+        if (cwdSyncEnabled && pane === activePane) hooks.syncFilesToCwd?.(msg.path);
       }
     } else if (msg.t === "gap") {
-      notice(`缓冲区已满，丢弃了 ${msg.lost} 字节历史输出`, true);
+      notice(t(`缓冲区已满，丢弃了 {0} 字节历史输出`, [msg.lost]), true);
     } else if (msg.t === "exit") {
       pane.sessionId = "";
       pane.offset = 0;
@@ -227,7 +242,11 @@ export function connectPane(pane) {
       }
       if (pane === activePane) syncFileSource();
       saveSessions();
-      setPaneStatus(pane, "Shell 已退出（点击重连）", "error");
+      const exitLabel =
+        typeof msg.code === "number"
+          ? t("Shell 已退出（退出码 {0}，点击重连）", [msg.code])
+          : t("Shell 已退出（点击重连）");
+      setPaneStatus(pane, exitLabel, "error");
     } else if (msg.t === "error") {
       if (msg.reason === "remote_session_expired") {
         pane.retryable = false;
@@ -236,7 +255,7 @@ export function connectPane(pane) {
         saveSessions();
         if (pane === activePane) syncFileSource();
         pane.reconnect = () => requestRemotePassword(pane);
-        setPaneStatus(pane, "远程会话已失效（点击重连）", "error");
+        setPaneStatus(pane, t("远程会话已失效（点击重连）"), "error");
         return;
       }
       // 会话数满了、认证被拒、主机密钥被拒、SSH 启动失败等确定性错误，
@@ -258,22 +277,22 @@ export function connectPane(pane) {
       }
       const statusText =
         {
-          too_many_sessions: "会话数已满（点击重试）",
-          session_busy: "会话正忙（点击重试）",
-          ssh_unavailable: "服务器没有可用的 ssh（点击重试）",
-          ssh_kex_failed: "SSH 算法不兼容（服务器版本过旧）",
-          ssh_channel_failed: "远程通道打开失败（服务器可能未启用 SFTP/PTY）",
-          ssh_failed: "SSH 启动失败（点击重试）",
-          hostkey_rejected: "已拒绝主机密钥（点击重试）",
-          auth_failed: "SSH 认证失败（点击重试）",
-          connect_failed: "SSH 连接失败（点击重试）",
-          ssh_config_unsupported: "SSH 配置包含不支持的选项（点击重试）",
-          pty_failed: "终端启动失败（点击重试）",
-          unauthorized: "登录已失效（点击重试）",
-        }[msg.reason] || "会话异常（点击重连）";
+          too_many_sessions: t("会话数已满（点击重试）"),
+          session_busy: t("会话正忙（点击重试）"),
+          ssh_unavailable: t("服务器没有可用的 ssh（点击重试）"),
+          ssh_kex_failed: t("SSH 算法不兼容（服务器版本过旧）"),
+          ssh_channel_failed: t("远程通道打开失败（服务器可能未启用 SFTP/PTY）"),
+          ssh_failed: t("SSH 启动失败（点击重试）"),
+          hostkey_rejected: t("已拒绝主机密钥（点击重试）"),
+          auth_failed: t("SSH 认证失败（点击重试）"),
+          connect_failed: t("SSH 连接失败（点击重试）"),
+          ssh_config_unsupported: t("SSH 配置包含不支持的选项（点击重试）"),
+          pty_failed: t("终端启动失败（点击重试）"),
+          unauthorized: t("登录已失效（点击重试）"),
+        }[msg.reason] || t("会话异常（点击重连）");
       setPaneStatus(pane, statusText, "error");
-      if (msg.reason === "auth_failed" && pane.remoteTarget && !pane.sessionId) {
-        // 密码错误后点击重试应该重新打开密码框，而不是拿旧密码反复重试。
+      if (pane.remoteTarget && !pane.sessionId) {
+        // 任何连接阶段错误都不再保留密码；重试时重新打开密码框。
         pane.remotePassword = undefined;
         pane.reconnect = () => requestRemotePassword(pane);
       }
@@ -289,20 +308,20 @@ export function connectPane(pane) {
     // 否则两个页面会互相踢来踢去。
     if (event && event.code === 4001) {
       pane.retryable = false;
-      setPaneStatus(pane, "已被其他窗口接管（点击重连）", "error");
+      setPaneStatus(pane, t("已被其他窗口接管（点击重连）"), "error");
       return;
     }
     if (!pane.el.isConnected || !started) return;
     // WebSocket 握手 401 在浏览器里只会变成 1006；用状态接口区分“掉线”和
     // “登录过期”，避免过期后无限重连。
     try {
-      const res = await fetchWithTimeout("/api/auth/status", { cache: "no-store" }, 5000);
+      const res = await sharedAuthStatus();
       if (pane.ws && pane.ws !== ws) return;
       if (!started || !pane.el.isConnected) return;
       if (res.status === 401) {
         markAuthStopped();
         stopAuthKeepalive();
-        showLogin("登录已失效，请重新登录");
+        showLogin(t("登录已失效，请重新登录"));
         return;
       }
     } catch (_) {}
@@ -312,13 +331,13 @@ export function connectPane(pane) {
     if (!started || !pane.el.isConnected) return;
     if (pane.retryable) {
       scheduleReconnect(pane);
-    } else if (pane.status.textContent === "连接中…" || pane.status.textContent === "已连接") {
-      setPaneStatus(pane, "已断开（点击重连）", "error");
+    } else if (pane.status.textContent === t("连接中…") || pane.status.textContent === t("已连接")) {
+      setPaneStatus(pane, t("已断开（点击重连）"), "error");
     }
   };
   ws.onerror = () => {
     if (pane.ws !== ws) return;
-    if (!pane.alive) setPaneStatus(pane, "连接被拒绝", "error");
+    if (!pane.alive) setPaneStatus(pane, t("连接被拒绝"), "error");
   };
 }
 
@@ -342,7 +361,7 @@ function queueOutput(pane, bytes) {
     pane.outHead = 0;
     pane.outQueued = 0;
     pane.dropping = true;
-    setPaneStatus(pane, "输出过快，正在重连", "pending");
+    setPaneStatus(pane, t("输出过快，正在重连"), "pending");
     try {
       pane.ws?.close();
     } catch (_) {}
@@ -447,7 +466,7 @@ function scheduleReconnect(pane) {
   const attempt = pane.retryAttempt || 0;
   pane.retryAttempt = attempt + 1;
   const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
-  setPaneStatus(pane, "已断开，正在重连…", "pending");
+  setPaneStatus(pane, t("已断开，正在重连…"), "pending");
   pane.retryTimer = setTimeout(() => {
     pane.retryTimer = null;
     if (!pane.el.isConnected || !started || !pane.retryable) return;

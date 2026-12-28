@@ -1,7 +1,7 @@
+import { t } from "./i18n.js";
 import { MAX_PANES, addPaneBtn, store, workspace } from "./app-state.js";
-import { activeTab } from "./tab-bar.js";
-import { sendResize } from "./terminal-connection.js";
-import { positionPaneBar, saveSessions, updateSummary } from "./terminal-pane.js";
+import { activeTab, hooks, saveSessions, updateSummary } from "./state.js";
+import { positionPaneBar } from "./pane-bar.js";
 
 // 分屏尺寸、分隔条拖拽与网格布局。
 export let splitX = parseFloat(store.get("myttty.splitX") || "0.5") || 0.5;
@@ -33,14 +33,15 @@ export function fitPane(pane) {
   if (!pane.el.isConnected || pane.el.offsetParent === null) return;
   try {
     fitTerminal(pane);
-  } catch (_) {
+  } catch (err) {
+    console.error("fitPane failed", err);
     return;
   }
-  sendResize(pane);
+  hooks.sendResize?.(pane);
   positionPaneBar(pane);
 }
 
-const SCROLLBAR_WIDTH = 14;
+const SCROLLBAR_WIDTH = 6;
 
 /// 终端只能按整格取行列。把取整后剩下的像素并进 pane 自身的 padding，
 /// 左右、上下各分一半，四条边就一样宽；不要把它们全留在右/下。
@@ -49,8 +50,8 @@ const SCROLLBAR_WIDTH = 14;
 /// 对称。普通缓冲区和 alternate 缓冲区用同一套尺寸，进出全屏 TUI 不跳动。
 function fitTerminal(pane) {
   const { term, termEl } = pane;
-  const cell = term._core._renderService.dimensions.css.cell;
-  if (!cell.width || !cell.height) return;
+  const cell = term._core?._renderService?.dimensions?.css?.cell;
+  if (!cell || !cell.width || !cell.height) return;
 
   const style = getComputedStyle(termEl);
   const padX = parseFloat(style.getPropertyValue("--pane-pad-x")) || 0;
@@ -80,7 +81,12 @@ function ensureSplitters() {
     const v = document.createElement("div");
     v.className = "splitter v";
     v.hidden = true;
+    v.setAttribute("role", "separator");
+    v.setAttribute("aria-orientation", "vertical");
+    v.tabIndex = 0;
+    v.title = t("左右拖动或方向键调整");
     v.addEventListener("pointerdown", (ev) => startSplitDrag(ev, "x"));
+    v.addEventListener("keydown", (ev) => nudgeSplit(ev, "x"));
     workspace.appendChild(v);
     splitters.v = v;
   }
@@ -88,7 +94,12 @@ function ensureSplitters() {
     const h = document.createElement("div");
     h.className = "splitter h";
     h.hidden = true;
+    h.setAttribute("role", "separator");
+    h.setAttribute("aria-orientation", "horizontal");
+    h.tabIndex = 0;
+    h.title = t("上下拖动或方向键调整");
     h.addEventListener("pointerdown", (ev) => startSplitDrag(ev, "y"));
+    h.addEventListener("keydown", (ev) => nudgeSplit(ev, "y"));
     workspace.appendChild(h);
     splitters.h = h;
   }
@@ -96,6 +107,31 @@ function ensureSplitters() {
 
 function clampSplit(v) {
   return Math.min(0.85, Math.max(0.15, v));
+}
+
+function nudgeSplit(ev, axis) {
+  if (!activeTab) return;
+  const step = 0.02;
+  let delta = 0;
+  if (axis === "x") {
+    if (ev.key === "ArrowLeft") delta = -step;
+    else if (ev.key === "ArrowRight") delta = step;
+  } else {
+    if (ev.key === "ArrowUp") delta = -step;
+    else if (ev.key === "ArrowDown") delta = step;
+  }
+  if (!delta) return;
+  ev.preventDefault();
+  if (axis === "x") {
+    splitX = clampSplit(splitX + delta);
+    activeTab.splitX = splitX;
+  } else {
+    splitY = clampSplit(splitY + delta);
+    activeTab.splitY = splitY;
+  }
+  applyGrid(activeTab);
+  store.set(axis === "x" ? "myttty.splitX" : "myttty.splitY", String(axis === "x" ? splitX : splitY));
+  saveSessions();
 }
 
 function startSplitDrag(ev, axis) {

@@ -24,12 +24,21 @@ fn decode64(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
 fn hostFieldMatches(alloc: std.mem.Allocator, field: []const u8, names: []const []const u8) bool {
     if (std.mem.startsWith(u8, field, "|1|")) return matchesHashed(alloc, field, names);
     var hs = std.mem.splitScalar(u8, field, ',');
-    while (hs.next()) |pattern| {
+    var matched = false;
+    while (hs.next()) |raw_pattern| {
+        var pattern = raw_pattern;
+        var negated = false;
+        if (pattern.len > 0 and pattern[0] == '!') {
+            negated = true;
+            pattern = pattern[1..];
+        }
         for (names) |name| {
-            if (glob.match(pattern, name)) return true;
+            if (!glob.match(pattern, name)) continue;
+            if (negated) return false;
+            matched = true;
         }
     }
-    return false;
+    return matched;
 }
 
 /// 本地 known_hosts 里的主机名：非 22 端口写作 [host]:port。
@@ -237,7 +246,16 @@ fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const
     defer alloc.free(name);
     const names = [_][]const u8{name};
 
-    const old = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+    // 写临时文件再 replace 会覆盖符号链接本身；先解析到真实目标，保留链接。
+    var owned_target: ?[]u8 = null;
+    defer if (owned_target) |t| alloc.free(t);
+    var target: []const u8 = path;
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, path, alloc)) |resolved| {
+        owned_target = resolved[0 .. resolved.len + 1];
+        target = resolved;
+    } else |_| {}
+
+    const old = std.Io.Dir.cwd().readFileAlloc(io, target, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => try alloc.dupe(u8, ""),
         else => return err,
     };
@@ -273,9 +291,14 @@ fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const
     defer alloc.free(line);
     try out.appendSlice(alloc, line);
 
-    _ = std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path) orelse ".") catch {};
-    var atomic = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch
-        return error.KnownHostsWriteFailed;
+    _ = std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(target) orelse ".") catch {};
+    const st = std.Io.Dir.cwd().statFile(io, target, .{}) catch null;
+    var atomic = if (st) |s|
+        std.Io.Dir.cwd().createFileAtomic(io, target, .{ .replace = true, .permissions = s.permissions }) catch
+            return error.KnownHostsWriteFailed
+    else
+        std.Io.Dir.cwd().createFileAtomic(io, target, .{ .replace = true }) catch
+            return error.KnownHostsWriteFailed;
     defer atomic.deinit(io);
     atomic.file.writeStreamingAll(io, out.items) catch return error.KnownHostsWriteFailed;
     atomic.replace(io) catch return error.KnownHostsWriteFailed;

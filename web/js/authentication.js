@@ -1,26 +1,15 @@
+import { t } from "./i18n.js";
 import { MAX_PANES, loginError, loginForm, loginOverlay, loginPassword, loginSubmit, logoutBtn, store } from "./app-state.js";
 import { fetchWithTimeout } from "./http-client.js";
-import { askConfirm } from "./file-actions.js";
-import { api, notice } from "./file-api.js";
+import { askConfirm } from "./prompt.js";
+import { notice } from "./file-api.js";
 import { refreshFiles } from "./file-browser.js";
 import { hideSplitters, layout, setTabSplit } from "./pane-layout.js";
-import { activateTab, addTab, layoutTabs, newTab, resetTabs, tabs } from "./tab-bar.js";
+import { activateTab, addTab, layoutTabs, newTab, resetTabs } from "./tab-bar.js";
 import { retryDeadPanes, sendPing } from "./terminal-connection.js";
-import { clearPanes, createPane, markAuthStopped, panes, removePane, restoreActivePane, updateSummary } from "./terminal-pane.js";
-
-export let started = false;
-
-export function showLogin(message) {
-  loginOverlay.hidden = false;
-  loginError.textContent = message || "";
-  loginPassword.value = "";
-  setTimeout(() => loginPassword.focus(), 30);
-}
-
-function hideLogin() {
-  loginOverlay.hidden = true;
-  loginError.textContent = "";
-}
+import { createPane, removePane } from "./terminal-pane.js";
+import { authEpoch, bumpAuthEpoch, hideLogin, setStarted, showLogin, startAuthKeepalive, started, stopAuthKeepalive } from "./auth-state.js";
+import { clearPanes, markAuthStopped, panes, restoreActivePane, tabs, updateSummary } from "./state.js";
 
 async function startApp() {
   hideLogin();
@@ -30,7 +19,7 @@ async function startApp() {
     retryDeadPanes();
     return;
   }
-  started = true;
+  setStarted(true);
   // 主字体决定单元格宽度，只需等它；两个回退字体异步加载，不阻塞终端。
   try {
     await document.fonts.load('14px "JetBrains Mono"');
@@ -99,7 +88,7 @@ function restoreTabs() {
 }
 
 function stopApp() {
-  started = false;
+  setStarted(false);
   stopAuthKeepalive();
   for (const tab of [...tabs]) {
     for (const pane of [...tab.panes]) removePane(pane, false);
@@ -116,41 +105,8 @@ function stopApp() {
   } catch (_) {}
 }
 
-const AUTH_CHECK_MS = 5 * 60 * 1000;
 const AUTH_STATUS_TIMEOUT_MS = 5000;
 const AUTH_REQUEST_TIMEOUT_MS = 15000;
-let authCheckTimer = null;
-
-/// 页面开着就一直保持登录会话活跃。
-///
-/// 服务端的空闲超时只被 HTTP 请求刷新，终端里的按键走 WebSocket 不算；
-/// 没有这个心跳，挂着一个终端但从不刷新页面也会在 session_idle_hours 后过期。
-function startAuthKeepalive() {
-  if (authCheckTimer) return;
-  authCheckTimer = setInterval(async () => {
-    const epoch = authEpoch;
-    try {
-      const res = await fetchWithTimeout("/api/auth/status", { cache: "no-store" }, AUTH_STATUS_TIMEOUT_MS);
-      if (epoch !== authEpoch || !started) return;
-      if (res.status === 401) {
-        markAuthStopped();
-        stopAuthKeepalive();
-        showLogin("登录已失效，请重新登录");
-      }
-    } catch (_) {
-      // 网络抖动不代表登录失效：保持现状，下一轮再试。
-    }
-  }, AUTH_CHECK_MS);
-}
-
-export function stopAuthKeepalive() {
-  if (authCheckTimer) {
-    clearInterval(authCheckTimer);
-    authCheckTimer = null;
-  }
-}
-
-export let authEpoch = 0;
 
 async function refreshAuth(attempt = 0, epoch = authEpoch) {
   if (epoch !== authEpoch) return;
@@ -170,13 +126,13 @@ async function refreshAuth(attempt = 0, epoch = authEpoch) {
       setTimeout(() => refreshAuth(attempt + 1, epoch), 300 * (attempt + 1));
       return;
     }
-    showLogin(`服务端错误（HTTP ${res.status}），正在重试…`);
+    showLogin(t(`服务端错误（HTTP {0}），正在重试…`, [res.status]));
     setTimeout(() => refreshAuth(0, epoch), 5000);
   } catch (_) {
     if (epoch !== authEpoch) return;
     // 请求失败可能只是网络还没恢复（手机刚解锁、Wi-Fi 正在重连），
     // 不代表密码失效：自动退避重试，恢复后会直接进入界面。
-    if (attempt === 0) showLogin("无法连接服务端，正在自动重试…");
+    if (attempt === 0) showLogin(t("无法连接服务端，正在自动重试…"));
     const delay = Math.min(5000, 400 * (attempt + 1));
     setTimeout(() => refreshAuth(attempt + 1, epoch), delay);
   }
@@ -196,15 +152,15 @@ loginForm.addEventListener("submit", async (ev) => {
     }, AUTH_REQUEST_TIMEOUT_MS);
     if (!res.ok) {
       loginError.textContent =
-        res.status === 401 ? "密码不正确" : `登录失败（HTTP ${res.status}）`;
+        res.status === 401 ? t("密码不正确") : t(`登录失败（HTTP {0}）`, [res.status]);
       loginPassword.select();
       return;
     }
     loginPassword.value = "";
-    authEpoch++;
+    bumpAuthEpoch();
     startApp();
   } catch (_) {
-    loginError.textContent = "网络错误，请重试";
+    loginError.textContent = t("网络错误，请重试");
   } finally {
     loginSubmit.disabled = false;
   }
@@ -213,9 +169,9 @@ loginForm.addEventListener("submit", async (ev) => {
 logoutBtn.addEventListener("click", async () => {
   const dirty = tabs.filter((t) => t.kind === "editor" && t.editor && t.editor.dirty);
   if (dirty.length && !(await askConfirm(
-    "退出登录？",
-    `有 ${dirty.length} 个未保存的编辑页，退出后会丢失。`,
-    "退出并丢弃",
+    t("退出登录？"),
+    t(`有 {0} 个未保存的编辑页，退出后会丢失。`, [dirty.length]),
+    t("退出并丢弃"),
     true
   ))) return;
 
@@ -226,22 +182,30 @@ logoutBtn.addEventListener("click", async () => {
   } catch (_) {}
   logoutBtn.disabled = false;
   if (!ok) {
-    notice("注销失败，请检查网络后重试", true);
+    notice(t("注销失败，请检查网络后重试"), true);
     return;
   }
-  authEpoch++;
+  bumpAuthEpoch();
   stopApp();
-  showLogin("已注销");
+  showLogin(t("已注销"));
 });
 
-// 浏览器回归测试用：?debug=1 时暴露只读的实时状态（不包含任何凭据）。
+// 浏览器回归测试用：?debug=1 时暴露只读的实时状态；屏蔽连接密码字段。
+const debugPane = (pane) =>
+  new Proxy(pane, {
+    get(target, prop) {
+      if (prop === "remotePassword") return undefined;
+      return target[prop];
+    },
+  });
+
 if (new URLSearchParams(location.search).has("debug")) {
   Object.defineProperty(window, "__myttyDebug", {
     value: {
       get panes() {
-        return panes;
+        return panes.map(debugPane);
       },
-      allPanes: () => tabs.flatMap((tab) => tab.panes),
+      allPanes: () => tabs.flatMap((tab) => tab.panes.map(debugPane)),
       ping: () => tabs.flatMap((tab) => tab.panes).forEach(sendPing),
       closeWs: () =>
         tabs.flatMap((tab) => tab.panes).forEach((pane) => {
@@ -254,4 +218,6 @@ if (new URLSearchParams(location.search).has("debug")) {
   });
 }
 
-refreshAuth();
+export function bootAuth() {
+  refreshAuth();
+}

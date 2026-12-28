@@ -1,19 +1,19 @@
+import { t } from "./i18n.js";
 import { coarsePointer, iconNode, tabAddBtn, tabListEl, tabMenuEl, tabMoreBtn, tabStripEl, workspace } from "./app-state.js";
 import { updateEditorGutter } from "./editor-line-numbers.js";
-import { askConfirm } from "./file-actions.js";
-import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
+import { askConfirm } from "./prompt.js";
+import { syncFilesToCwd } from "./file-browser.js";
 import { captureSplit, fitPane, layout, restoreSplit } from "./pane-layout.js";
 import { flushOutput } from "./terminal-connection.js";
-import { activePane, captureActivePane, clearPanes, createPane, panes, removePane, saveSessions, switchPanes, syncFileSource, updateSummary } from "./terminal-pane.js";
+import { createPane, removePane } from "./terminal-pane.js";
+import { activePane, activeTab, captureActivePane, clearPanes, cwdSyncEnabled, panes, resetTabs as resetTabsState, saveSessions, setActiveTab, switchPanes, syncFileSource, tabs, updateSummary } from "./state.js";
 import { setFileSource } from "./file-source.js";
 
-export const tabs = [];
-export let activeTab = null;
 let tabSeq = 0;
+let tabIdSeq = 0;
 
 export function resetTabs() {
-  tabs.length = 0;
-  activeTab = null;
+  resetTabsState();
   tabSeq = 0;
 }
 
@@ -53,7 +53,7 @@ function renderTabMenu(collapsedTabs) {
     const close = document.createElement("button");
     close.type = "button";
     close.className = "menu-close";
-    close.title = "关闭标签页";
+    close.title = t("关闭标签页");
     close.appendChild(iconNode("delete"));
     close.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -124,7 +124,7 @@ export function layoutTabs() {
     "active",
     activeTab !== null && collapsedTabs.includes(activeTab)
   );
-  tabMoreBtn.title = hasCollapsed ? `还有 ${collapsedTabs.length} 个标签页` : "";
+  tabMoreBtn.title = hasCollapsed ? t(`还有 {0} 个标签页`, [collapsedTabs.length]) : "";
 
   if (!hasCollapsed) {
     closeTabMenu();
@@ -138,6 +138,7 @@ export function layoutTabs() {
 export function addTab(kind = "terminal") {
   const el = document.createElement("div");
   el.className = "tab-workspace";
+  el.setAttribute("role", "tabpanel");
   if (kind === "editor") el.classList.add("editor-workspace");
   el.hidden = true;
   workspace.appendChild(el);
@@ -146,16 +147,23 @@ export function addTab(kind = "terminal") {
   btn.className = "tab";
   btn.setAttribute("role", "tab");
   btn.setAttribute("aria-selected", "false");
+  btn.tabIndex = 0;
+  const tabId = `myttty-tab-${++tabIdSeq}`;
+  btn.id = tabId;
+  el.setAttribute("aria-labelledby", tabId);
+  btn.setAttribute("aria-controls", `${tabId}-panel`);
+  el.id = `${tabId}-panel`;
 
   const label = document.createElement("button");
   label.type = "button";
   label.className = "tab-label";
-  if (kind === "terminal") label.textContent = `终端 ${++tabSeq}`;
+  if (kind === "terminal") label.textContent = t(`终端 {0}`, [++tabSeq]);
 
   const close = document.createElement("button");
   close.type = "button";
   close.className = "tab-close";
-  close.title = "关闭标签页";
+  close.title = t("关闭标签页");
+  close.setAttribute("aria-label", t("关闭标签页"));
   close.appendChild(iconNode("delete"));
 
   btn.appendChild(label);
@@ -176,6 +184,20 @@ export function addTab(kind = "terminal") {
   tabs.push(tab);
 
   btn.addEventListener("click", () => activateTab(tab));
+  btn.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      activateTab(tab);
+    } else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      ev.preventDefault();
+      const idx = tabs.indexOf(tab);
+      const next = tabs[idx + (ev.key === "ArrowLeft" ? -1 : 1)];
+      if (next) {
+        activateTab(next);
+        next.btn.focus();
+      }
+    }
+  });
   close.addEventListener("click", async (ev) => {
     ev.stopPropagation();
     await closeTab(tab);
@@ -187,18 +209,14 @@ export function addTab(kind = "terminal") {
 
 export function newTab() {
   const tab = addTab("terminal");
-  if (!tab) return;
   activateTab(tab);
   createPane("", tab);
 }
 
 export function newRemoteTab(target, password) {
   const tab = addTab("terminal");
-  if (!tab) return;
   activateTab(tab);
   createPane("", tab, target, password);
-  tab.label.textContent = target;
-  tab.label.title = `远程 ${target}`;
   return tab;
 }
 
@@ -228,7 +246,7 @@ export function activateTab(tab) {
     activeTab.btn.setAttribute("aria-selected", "false");
   }
 
-  activeTab = tab;
+  setActiveTab(tab);
   if (tab.kind === "terminal") {
     switchPanes(tab);
     restoreSplit(tab);
@@ -270,9 +288,9 @@ export async function closeTab(tab) {
   if (!tabs.includes(tab)) return;
   if (tab.kind === "editor" && tab.editor && tab.editor.dirty) {
     const ok = await askConfirm(
-      "放弃未保存的修改？",
-      `${tab.editor.path} 有未保存的修改，关闭后会丢失。`,
-      "放弃并关闭",
+      t("放弃未保存的修改？"),
+      t(`{0} 有未保存的修改，关闭后会丢失。`, [tab.editor.path]),
+      t("放弃并关闭"),
       true
     );
     if (!ok) {
@@ -294,7 +312,7 @@ export async function closeTab(tab) {
   if (tabs.length === 0) tabSeq = 0;
 
   if (activeTab === tab) {
-    activeTab = null;
+    setActiveTab(null);
     clearPanes();
     const next = tabs[Math.min(idx, tabs.length - 1)];
     if (next) activateTab(next);

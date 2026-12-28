@@ -97,6 +97,7 @@ jobs:
           cp web/vendor/fonts/LICENSE.NerdFonts.txt "dist/$pkg/licenses/NerdFonts.txt"
           cp web/vendor/fonts/LICENSE.JuliaMono.txt "dist/$pkg/licenses/JuliaMono.txt"
           cp licenses/zig.txt "dist/$pkg/licenses/zig.txt"
+          cp licenses/microsoft-conpty.txt "dist/$pkg/licenses/microsoft-conpty.txt"
           # 固定 mtime/owner/排序，让同一 tag 重建得到同样的 tar.gz。
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
@@ -108,8 +109,47 @@ jobs:
           path: dist/*.tar.gz*
           if-no-files-found: error
 
+  build-windows:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: build
+        run: ./scripts/build-release.sh x86_64-windows
+      - name: package
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          pkg="my-tty-${version}-windows-x86_64"
+          mkdir -p "dist/$pkg/deploy" "dist/$pkg/licenses"
+          cp zig-out/bin/my-tty.exe "dist/$pkg/my-tty.exe"
+          cp README.md README.en.md my-tty.example.json LICENSE THIRD_PARTY_NOTICES.md "dist/$pkg/"
+          cp deploy/my-tty.service "dist/$pkg/deploy/"
+          cp web/vendor/xterm/LICENSE "dist/$pkg/licenses/xterm.txt"
+          cp web/vendor/xterm/LICENSE.addon-search "dist/$pkg/licenses/xterm-addon-search.txt"
+          cp web/vendor/xterm/LICENSE.addon-web-links "dist/$pkg/licenses/xterm-addon-web-links.txt"
+          cp web/vendor/fonts/OFL.txt "dist/$pkg/licenses/JetBrainsMono-OFL.txt"
+          cp web/vendor/fonts/LICENSE.NerdFonts.txt "dist/$pkg/licenses/NerdFonts.txt"
+          cp web/vendor/fonts/LICENSE.JuliaMono.txt "dist/$pkg/licenses/JuliaMono.txt"
+          cp licenses/zig.txt "dist/$pkg/licenses/zig.txt"
+          cp licenses/microsoft-conpty.txt "dist/$pkg/licenses/microsoft-conpty.txt"
+          (cd dist && zip -qr "$pkg.zip" "$pkg")
+          (cd dist && sha256sum "$pkg.zip" > "$pkg.zip.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-windows-x86_64
+          path: dist/*.zip*
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -118,6 +158,7 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
+          fetch-depth: 0
       - name: check tag
         run: |
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -138,10 +179,21 @@ jobs:
           cat ./*.sha256 > SHA256SUMS
           rm -f ./*.sha256
           title="my-tty $RELEASE_TAG"
+          notes="$(mktemp)"
+          cp ../.github/release-notes.md "$notes"
+          prev="$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)"
+          if [ -n "$prev" ]; then
+            {
+              echo
+              echo "### 提交"
+              echo
+              git log --no-merges --format='- %s' "$prev..$RELEASE_TAG"
+            } >> "$notes"
+          fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" ./*.tar.gz SHA256SUMS --clobber
-            gh release edit "$RELEASE_TAG" --title "$title" --notes-file ../.github/release-notes.md
+            gh release upload "$RELEASE_TAG" ./*.tar.gz ./*.zip SHA256SUMS --clobber
+            gh release edit "$RELEASE_TAG" --title "$title" --notes-file "$notes"
           else
-            gh release create "$RELEASE_TAG" ./*.tar.gz SHA256SUMS \
-              --verify-tag --title "$title" --notes-file ../.github/release-notes.md
+            gh release create "$RELEASE_TAG" ./*.tar.gz ./*.zip SHA256SUMS \
+              --verify-tag --title "$title" --notes-file "$notes"
           fi

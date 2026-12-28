@@ -43,7 +43,6 @@ pub const Transport = struct {
     local: (if (is_windows) ?pty.Handle else void) = if (is_windows) null else {},
     rx: Rx = .{},
     chacha: ?wire.Chacha = null,
-    strict: bool = false,
     /// 未消费的字节；start 之前是已经消费的前缀。
     in: std.ArrayList(u8) = .empty,
     in_start: usize = 0,
@@ -54,15 +53,13 @@ pub const Transport = struct {
     plain_recv_seq: u32 = 0,
 
     pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, timeout_ms: u32) ConnectError!Transport {
+        // Zig 0.17 的 std.Io.Threaded 在 POSIX 和 Windows 上对带 timeout 的
+        // connect 都是 @panic TODO，这里始终按阻塞 connect 处理。
+        _ = timeout_ms;
         const options: net.IpAddress.ConnectOptions = .{
             .mode = .stream,
             .protocol = .tcp,
-            // std.Io.Threaded 的 Windows netConnectIpWindows 对带 timeout 的连接
-            // 直接 panic（上游 TODO），因此 Windows 上按阻塞 connect 处理。
-            .timeout = if (timeout_ms > 0 and !is_windows)
-                .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(timeout_ms)) } }
-            else
-                .none,
+            .timeout = .none,
         };
 
         // 先按字面地址处理（含带 zone 的 IPv6），不要把 IP 当域名走 DNS。
@@ -312,9 +309,14 @@ pub const Transport = struct {
             try self.pullRx();
             return;
         }
+        if (!is_windows) {
+            var pfd = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+            const ready = posix.poll(&pfd, 30_000) catch return error.ConnectFailed;
+            if (ready == 0) return error.ReadTimeout;
+        }
         const dest = self.in.unusedCapacitySlice();
         const n = self.readRawBlocking(dest[0..read_chunk]) catch |err| switch (err) {
-            error.WouldBlock => return,
+            error.WouldBlock => return error.ReadTimeout,
             else => return err,
         };
         if (n == 0) return error.ConnectionClosed;
@@ -426,7 +428,9 @@ pub const Transport = struct {
     pub fn writePacket(self: *Transport, payload: []const u8) !void {
         self.send_out.clearRetainingCapacity();
         if (self.chacha) |*c| {
-            try c.seal(payload, wire.paddingForAead(payload.len), &self.send_out, self.gpa);
+            var pad_random: [32]u8 = undefined;
+            self.io.random(&pad_random);
+            try c.seal(payload, wire.paddingForAead(payload.len), pad_random, &self.send_out, self.gpa);
         } else {
             const pad = wire.paddingForPlain(payload.len);
             const plain_len: u32 = @intCast(1 + payload.len + pad);
@@ -435,11 +439,18 @@ pub const Transport = struct {
             try self.send_out.appendSlice(self.gpa, &len_buf);
             try self.send_out.append(self.gpa, pad);
             try self.send_out.appendSlice(self.gpa, payload);
-            var i: usize = 0;
-            while (i < pad) : (i += 1) try self.send_out.append(self.gpa, 0);
+            var pad_buf: [255]u8 = undefined;
+            self.io.random(pad_buf[0..pad]);
+            try self.send_out.appendSlice(self.gpa, pad_buf[0..pad]);
             self.plain_send_seq +%= 1;
         }
         try self.writeRaw(self.send_out.items);
+    }
+
+    /// 最近一次成功读出的包的序号（用于 UNIMPLEMENTED 回包）。
+    pub fn lastReceivedSeq(self: *const Transport) u32 {
+        if (self.chacha) |c| return c.recv_seq -% 1;
+        return self.plain_recv_seq -% 1;
     }
 
     /// 上一次 read 可能一次读进多个包；这些包要优先处理，不能等下一次 poll。

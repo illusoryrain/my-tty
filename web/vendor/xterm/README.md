@@ -8,6 +8,13 @@
 | `addon-search.js` | `@xterm/addon-search` | 0.16.0 | MIT（见 `LICENSE.addon-search`） |
 | `addon-web-links.js` | `@xterm/addon-web-links` | 0.12.0 | MIT（见 `LICENSE.addon-web-links`） |
 
+SHA-256：
+
+- `xterm.js`: `14903579ff54664cd72f8e8699e6961a6272c21863ec1c3b118cdc8af5d4a972`
+- `xterm.css`: `854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6`
+- `addon-search.js`: `7bc1b8c7b3549411f6f6f779524c4ded6ca621fd80d64b40a70ae7c78aefbf55`
+- `addon-web-links.js`: `b74864125ef3889753b94e61eb4dabb99b2a27f920f0c9a7bd53cbe6d10f032a`
+
 ## 为什么只需要这几个
 
 - xterm 6 的默认渲染器就是 **DOM renderer**（`CoreBrowserTerminal._createRenderer()` 直接

@@ -28,7 +28,6 @@ pub fn archive(io: Io, arena: Allocator, request: *http.Server.Request) !void {
         .{ .name = "content-type", .value = "application/x-tar" },
         .{ .name = "content-disposition", .value = disposition },
         .{ .name = "cache-control", .value = "no-store" },
-        .{ .name = "x-content-type-options", .value = "nosniff" },
     };
 
     var stream_buf: [64 * 1024]u8 = undefined;
@@ -42,7 +41,7 @@ pub fn archive(io: Io, arena: Allocator, request: *http.Server.Request) !void {
 
     var tw: std.tar.Writer = .{ .underlying_writer = &body.writer };
     tw.setRoot(root_name) catch return error.WriteFailed;
-    var state: TarState = .{};
+    var state: TarState = .{ .skipped_names = .empty };
     try walkTar(io, arena, &tw, &state, abs, "", 0, &file_buf);
     if (state.truncated) {
         // 不能中途直接断流（客户端会当成损坏的 tar）；写完截止点再补一个说明文件。
@@ -53,6 +52,15 @@ pub fn archive(io: Io, arena: Allocator, request: *http.Server.Request) !void {
             .{},
         ) catch return error.WriteFailed;
     }
+    if (state.skipped_names.items.len > 0) {
+        var note: std.ArrayList(u8) = .empty;
+        try note.appendSlice(arena, "归档时以下条目无法读取，已跳过：\n");
+        for (state.skipped_names.items) |name| {
+            try note.appendSlice(arena, name);
+            try note.append(arena, '\n');
+        }
+        tw.writeFileBytes("MY-TTY-SKIPPED.txt", note.items, .{}) catch return error.WriteFailed;
+    }
     tw.finishPedantically() catch return error.WriteFailed;
     return body.end();
 }
@@ -61,6 +69,7 @@ const TarState = struct {
     entries: usize = 0,
     bytes: u64 = 0,
     truncated: bool = false,
+    skipped_names: std.ArrayList([]const u8) = .empty,
 };
 
 fn walkTar(
@@ -79,11 +88,17 @@ fn walkTar(
         return;
     }
 
-    var dir = Dir.cwd().openDir(io, dir_abs, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    var dir = Dir.cwd().openDir(io, dir_abs, .{ .iterate = true, .follow_symlinks = false }) catch {
+        state.skipped_names.append(alloc, try alloc.dupe(u8, if (prefix.len == 0) "." else prefix)) catch {};
+        return;
+    };
     defer dir.close(io);
 
     var it = dir.iterate();
-    while (it.next(io) catch return) |entry| {
+    while (it.next(io) catch {
+        state.skipped_names.append(alloc, try alloc.dupe(u8, if (prefix.len == 0) "." else prefix)) catch {};
+        return;
+    }) |entry| {
         if (state.truncated) return;
         if (state.entries >= limits.max_tar_entries) {
             state.truncated = true;
@@ -103,9 +118,15 @@ fn walkTar(
                 try walkTar(io, alloc, tw, state, child_abs, sub, depth + 1, file_buf);
             },
             .file => {
-                var file = dir.openFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+                var file = dir.openFile(io, entry.name, .{ .follow_symlinks = false }) catch {
+                    state.skipped_names.append(alloc, sub) catch {};
+                    continue;
+                };
                 defer file.close(io);
-                const st = file.stat(io) catch continue;
+                const st = file.stat(io) catch {
+                    state.skipped_names.append(alloc, sub) catch {};
+                    continue;
+                };
                 // 流式 tar 的头部要预先写长度，不能一边超限一边回头改。
                 // tar 的八进制 size 字段最大只能表示 limits.max_tar_bytes - 1。
                 if (st.size > limits.max_tar_bytes - 1 - state.bytes) {

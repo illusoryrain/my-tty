@@ -2,13 +2,17 @@
 
 const std = @import("std");
 
+fn charEql(a: u8, b: u8) bool {
+    return std.ascii.toLower(a) == std.ascii.toLower(b);
+}
+
 pub fn match(pattern: []const u8, text: []const u8) bool {
     var pi: usize = 0;
     var ti: usize = 0;
     var star: ?usize = null;
     var mark: usize = 0;
     while (ti < text.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
+        if (pi < pattern.len and (pattern[pi] == '?' or charEql(pattern[pi], text[ti]))) {
             pi += 1;
             ti += 1;
         } else if (pi < pattern.len and pattern[pi] == '*') {

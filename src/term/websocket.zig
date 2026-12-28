@@ -94,14 +94,15 @@ const WsPrompt = struct {
         }
     }
 
-    fn password(ctx: *anyopaque, host: []const u8, user: []const u8) ?[]const u8 {
+    fn password(ctx: *anyopaque, host: []const u8, user: []const u8, proxy: bool) ?[]const u8 {
         const self: *WsPrompt = @ptrCast(@alignCast(ctx));
         const Payload = struct {
             t: []const u8 = "authprompt",
             host: []const u8,
             user: []const u8,
+            jump: bool = false,
         };
-        if (!self.sendJson(Payload, Payload{ .host = host, .user = user })) return null;
+        if (!self.sendJson(Payload, Payload{ .host = host, .user = user, .jump = proxy })) return null;
         while (true) {
             const msg = self.ws.readSmallMessage() catch return null;
             if (msg.opcode != .text) continue;
@@ -206,8 +207,15 @@ pub fn serve(
             // 远程连接只有一次握手：第一帧必须带密码（密钥认证传空字符串）。
             var password_scratch: [8192]u8 = undefined;
             var password_buf: [8192]u8 = undefined;
+            defer std.crypto.secureZero(u8, &password_scratch);
+            defer std.crypto.secureZero(u8, &password_buf);
             const password = readPassword(ws, &password_scratch, &password_buf) catch break :blk error.InvalidSshParams;
             var prompt = WsPrompt{ .ws = ws };
+            defer {
+                std.crypto.secureZero(u8, &prompt.scratch);
+                std.crypto.secureZero(u8, &prompt.pw);
+                std.crypto.secureZero(u8, &prompt.newpw);
+            }
             const iface = ssh_client.Prompt{
                 .ctx = &prompt,
                 .hostKey = WsPrompt.hostKey,
@@ -270,6 +278,7 @@ pub fn serve(
 
     // 控制消息都很小，用固定栈缓冲解析，避免每条心跳都走 page_allocator。
     var control_scratch: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &control_scratch);
 
     while (true) {
         const msg = ws.readSmallMessage() catch return;
@@ -310,7 +319,9 @@ pub fn serve(
                     if (s.remote) |r| {
                         r.resize(r.ctx, cols, rows);
                     } else {
+                        s.mutex.lockUncancelable(io);
                         pty.resize(s.master, cols, rows);
+                        s.mutex.unlock(io);
                     }
                 }
             },

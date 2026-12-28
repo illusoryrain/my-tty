@@ -42,8 +42,13 @@ fn onSignal(_: posix.SIG) callconv(.c) void {
 }
 
 fn onConsoleCtrl(ctrl_type: win.DWORD) callconv(.winapi) win.BOOL {
+    const ctrl_c: win.DWORD = 0;
+    const ctrl_break: win.DWORD = 1;
+    const ctrl_close: win.DWORD = 2;
+    const ctrl_logoff: win.DWORD = 5;
+    const ctrl_shutdown: win.DWORD = 6;
     switch (ctrl_type) {
-        0, 1, 2, 5, 6 => {},
+        ctrl_c, ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown => {},
         else => return win.BOOL.FALSE,
     }
     shutting_down.store(true, .release);
@@ -141,7 +146,7 @@ fn acceptConnections(ctx: *AcceptCtx) void {
 }
 
 pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
-    var auth_state = auth.Auth.init(io, cfg.password orelse unreachable, cfg.session_ttl_days, cfg.session_idle_hours);
+    var auth_state = try auth.Auth.init(io, gpa, cfg.password orelse unreachable, cfg.session_ttl_days, cfg.session_idle_hours);
     var manager = session.Manager.init(io, gpa, cfg);
     manager.auth_state = &auth_state;
     defer manager.deinit();
@@ -172,9 +177,9 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     }
     installSignalHandlers();
 
-    const maint = std.Thread.spawn(.{ .stack_size = maint_stack }, maintenance, .{ io, &auth_state, &manager }) catch null;
+    const maint = std.Thread.spawn(.{ .stack_size = maint_stack }, maintenance, .{ io, &auth_state, &manager }) catch return error.SystemResources;
 
-    std.debug.print("my-tty listening on http://{s}:{d}  shell={s}  login={d}d/{d}h  max_tcp_connections={d}  max_terminals={d}  pty_idle={d}m (0=unlimited)\n", .{
+    std.debug.print("my-tty listening on http://{s}:{d}  shell={s}  login={d}d/{d}h  max_tcp_connections={d}  max_terminals={d}  pty_idle={d}m (0=reap on disconnect)\n", .{
         cfg.host,
         cfg.port,
         cfg.shell,
@@ -206,7 +211,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     // 必须先唤醒连接，再 join 维护线程：维护线程可能在 sweep() 里等一个
     // 卡在慢客户端写入上的 session 锁；连接不先 shutdown，就会永远 join 不返回。
     conn.shutdownAllConnections(io);
-    if (maint) |t| t.join();
+    maint.join();
 
     std.debug.print("shutting down: reaping shells...\n", .{});
     // auth_state/manager 都在本函数的栈上，绝不能在线程还在使用时返回。

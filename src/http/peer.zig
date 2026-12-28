@@ -5,7 +5,7 @@ const Io = std.Io;
 const conn = @import("connection_pool.zig");
 
 const AuthLogSlot = struct {
-    addr: u32 = 0,
+    addr: u64 = 0,
     last_ns: i96 = 0,
     used: bool = false,
 };
@@ -14,9 +14,9 @@ var auth_log_mutex: Io.Mutex = .init;
 var auth_log_slots: [max_auth_log_ips]AuthLogSlot = @splat(.{});
 
 pub fn shouldLogAuthFailure(io: Io, peer: net.IpAddress) bool {
-    const addr: u32 = switch (peer) {
+    const addr: u64 = switch (peer) {
         .ip4 => |a| std.mem.readInt(u32, &a.bytes, .big),
-        .ip6 => 0,
+        .ip6 => |a| std.hash.Wyhash.hash(0, &a.bytes),
     };
     auth_log_mutex.lockUncancelable(io);
     defer auth_log_mutex.unlock(io);
@@ -83,6 +83,10 @@ pub fn originAllowed(request: *const http.Server.Request, trust_forwarded: bool)
         if (std.ascii.eqlIgnoreCase(header.name, "x-forwarded-host")) forwarded_host = header.value;
     }
     if (!trust_forwarded) forwarded_host = null;
+    return originAllowedParts(origin, host, forwarded_host);
+}
+
+fn originAllowedParts(origin: ?[]const u8, host: ?[]const u8, forwarded_host: ?[]const u8) bool {
     const o = origin orelse return true;
     const expected = blk: {
         if (host) |h| {
@@ -105,4 +109,15 @@ pub fn originAllowed(request: *const http.Server.Request, trust_forwarded: bool)
         return false;
     const trimmed = std.mem.trimEnd(u8, rest, "/");
     return std.ascii.eqlIgnoreCase(trimmed, expected);
+}
+
+test "origin matching follows host and trusted forwarded host" {
+    try std.testing.expect(originAllowedParts(null, "example.com", null));
+    try std.testing.expect(originAllowedParts("http://example.com", "example.com", null));
+    try std.testing.expect(originAllowedParts("https://Example.com/", "example.com", null));
+    try std.testing.expect(!originAllowedParts("https://evil.example", "example.com", null));
+    try std.testing.expect(!originAllowedParts("null", "example.com", null));
+    try std.testing.expect(originAllowedParts("https://public.example", "127.0.0.1:7387", "public.example, proxy"));
+    try std.testing.expect(!originAllowedParts("https://evil.example", "127.0.0.1:7387", "public.example"));
+    try std.testing.expect(!originAllowedParts("http://example.com", null, null));
 }

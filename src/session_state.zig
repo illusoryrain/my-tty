@@ -263,8 +263,6 @@ pub const Session = struct {
     /// 唯一的生命周期引用计数：sessions 列表、每个 Attachment、每次 stop
     /// 各持有一个；最后一个 release 负责 join pump、reap 并释放内存。
     refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
-    /// 已决定销毁，但还有引用未释放。
-    closing: bool = false,
     /// destroy 时置位，让 pump 的 poll 循环尽快退出。
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop_mutex: Io.Mutex = .init,
@@ -361,6 +359,7 @@ pub const Remote = struct {
     /// 立刻向远端查询一次 cwd（而不是只读 owner 线程的缓存）。
     refresh_cwd: *const fn (ctx: *anyopaque) void,
     resize: *const fn (ctx: *anyopaque, cols: u16, rows: u16) void,
+    exit_status: ?*const fn (ctx: *anyopaque) ?u32 = null,
     stop: *const fn (ctx: *anyopaque) void,
     destroy: *const fn (ctx: *anyopaque) void,
 };
@@ -462,7 +461,7 @@ pub fn pump(s: *Session) void {
 
     const is_windows = builtin.os.tag == .windows;
     var close_thread: ?std.Thread = null;
-    outer: while (!s.stopping.load(.acquire) or close_thread != null) {
+    outer: while (!s.stopping.load(.acquire)) {
         const ready = if (is_windows) blk: {
             // 本地 ConPTY 的 conhost 不会因 shell 退出自行关闭输出管道；同时等
             // shell 进程句柄，退出后关闭伪控制台让 conhost 刷出收尾输出并关闭管道。
@@ -472,8 +471,11 @@ pub fn pump(s: *Session) void {
                 .wake => break :blk pty.WaitResult.wake,
                 .timeout => break :blk pty.WaitResult.timeout,
                 .process => {
-                    if (s.master.hpc) |h| {
-                        s.master.hpc = null;
+                    s.mutex.lockUncancelable(s.io);
+                    const maybe_hpc = s.master.hpc;
+                    s.master.hpc = null;
+                    s.mutex.unlock(s.io);
+                    if (maybe_hpc) |h| {
                         if (std.Thread.spawn(.{}, pty.closePseudoConsole, .{h})) |t| {
                             close_thread = t;
                         } else |_| {
@@ -534,7 +536,11 @@ pub fn pump(s: *Session) void {
             refreshCwd(s, false);
         }
     }
-    if (close_thread) |t| t.join();
+    if (close_thread) |t| {
+        // 销毁路径不能因为 conhost 卡在 ClosePseudoConsole 而永久 join 卡死；
+        // 该线程只持有 HPCON 句柄，detach 后自行收尾是安全的。
+        if (s.stopping.load(.acquire)) t.detach() else t.join();
+    }
 
     const io = s.io;
     s.mutex.lockUncancelable(io);
@@ -543,7 +549,16 @@ pub fn pump(s: *Session) void {
     if (!s.stopping.load(.acquire)) {
         if (s.attachment) |att| {
             if (att.alive.load(.acquire)) {
-                att.sendText("{\"t\":\"exit\"}") catch {};
+                var exit_buf: [64]u8 = undefined;
+                const exit_frame = if (s.remote) |r| blk: {
+                    if (r.exit_status) |get_status| {
+                        if (get_status(r.ctx)) |code| {
+                            break :blk std.fmt.bufPrint(&exit_buf, "{{\"t\":\"exit\",\"code\":{d}}}", .{code}) catch "{\"t\":\"exit\"}";
+                        }
+                    }
+                    break :blk "{\"t\":\"exit\"}";
+                } else "{\"t\":\"exit\"}";
+                att.sendText(exit_frame) catch {};
                 // 退出帧和 close 帧都走写线程；这里不能先 shutdown，否则慢一步
                 // 的写线程还没 flush，浏览器只会看到一个没有原因的断开。
                 att.sendRaw("", .connection_close) catch {};

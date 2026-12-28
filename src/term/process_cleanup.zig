@@ -4,23 +4,6 @@ const linux = std.os.linux;
 const posix = std.posix;
 const Io = std.Io;
 const pty = @import("../pty.zig");
-const win = @import("../platform/win.zig");
-
-/// 结束直接子进程；Windows 上会话还会通过 ConPTY 句柄里的 Job Object 终止整棵进程树。
-pub fn killChild(child: pty.ProcessId) void {
-    if (builtin.os.tag == .windows) {
-        const pid: win.DWORD = @intCast(child);
-        const h = win.OpenProcess(0x00100001, 0, pid) orelse return;
-        defer win.CloseHandle(h);
-        _ = win.TerminateProcess(h, 1);
-        _ = win.WaitForSingleObject(h, 500);
-        return;
-    }
-    _ = linux.kill(-child, .KILL);
-    _ = linux.kill(child, .KILL);
-    var status: i32 = 0;
-    _ = linux.waitpid(child, &status, 0);
-}
 
 /// 杀掉同一 session（sid == shell pid）里的所有进程，包括 job control 拆出去的
 /// 后台作业。只读 /proc/<pid>/stat 的第 6 个字段，Linux 专用。

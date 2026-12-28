@@ -1,12 +1,13 @@
-import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, fontDecBtn, fontIncBtn, fontPopover, fontSizeBtn, fontSlider, fontValue, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
+import { addPaneBtn, cwdSyncBtn, filesBtn, filesEl, filesResizeEl, fontDecBtn, fontIncBtn, fontPopover, fontSizeBtn, fontSlider, fontValue, interruptBtn, keysBar, loginOverlay, promptOverlay, remoteEl, sshOverlay, tabAddBtn, tabMenuEl, tabMoreBtn, uploadBtn, uploadInput, uprogCancel, workspace } from "./app-state.js";
 import { newDir, newFile } from "./file-actions.js";
-import { cwdSyncEnabled, filesWidth, refreshFiles, renderWindow, resetTreeViewport, scrollTreeToSelected, setCwdSync, setFilesWidth, startFilesResize, treeExpanded } from "./file-browser.js";
+import { filesWidth, refreshFiles, renderWindow, resetTreeViewport, scrollTreeToSelected, setCwdSync, setFilesWidth, startFilesResize, treeExpanded } from "./file-browser.js";
 import { uploadFiles, uploader } from "./file-transfer.js";
 import { sendKey } from "./mobile-key-bar.js";
 import { fitPane } from "./pane-layout.js";
-import { activeTab, closeTab, closeTabMenu, layoutTabs, newTab, openTabMenu, tabs } from "./tab-bar.js";
+import { closeTabMenu, layoutTabs, newTab, openTabMenu } from "./tab-bar.js";
 import { flushOutput, reconnectWaitingPanes, sendPing } from "./terminal-connection.js";
-import { activePane, createPane, fontsize, panes, setFontSize } from "./terminal-pane.js";
+import { createPane, fontsize, setFontSize } from "./terminal-pane.js";
+import { activePane, activeTab, cwdSyncEnabled, panes, tabs } from "./state.js";
 
 let resizeFrame = 0;
 window.addEventListener("resize", () => {
@@ -128,14 +129,6 @@ window.addEventListener("keydown", (ev) => {
     applyFontSize(fontsize - 1);
     return;
   }
-  if (ev.key === "Escape") {
-    if (!promptOverlay.hidden || !loginOverlay.hidden) return;
-    // 焦点在编辑器工具栏（例如刚点过保存）时，Esc 也要能关闭编辑标签。
-    if (activeTab && activeTab.kind === "editor") {
-      ev.preventDefault();
-      closeTab(activeTab);
-    }
-  }
 });
 filesBtn.addEventListener("click", () => {
   filesEl.hidden = !filesEl.hidden;
@@ -157,6 +150,12 @@ document.getElementById("files-new-file").addEventListener("click", newFile);
 document.getElementById("files-new-dir").addEventListener("click", newDir);
 filesResizeEl.addEventListener("pointerdown", startFilesResize);
 filesResizeEl.addEventListener("dblclick", () => setFilesWidth(300, true));
+filesResizeEl.addEventListener("keydown", (ev) => {
+  const delta = ev.key === "ArrowLeft" ? -16 : ev.key === "ArrowRight" ? 16 : 0;
+  if (!delta) return;
+  ev.preventDefault();
+  setFilesWidth(filesWidth + delta, true);
+});
 setFilesWidth(filesWidth);
 
 uploadBtn.addEventListener("click", () => uploadInput.click());
@@ -202,7 +201,7 @@ const ro = new ResizeObserver(() => {
 });
 ro.observe(workspace);
 
-// 窗口尺寸统一在 boot 里的一个 rAF 处理器中处理，避免拖动时重复布局。
+// 字体加载完成后重新适配终端和标签栏。
 if (document.fonts && document.fonts.ready) {
   document.fonts.ready.then(() => {
     panes.forEach(fitPane);
@@ -238,3 +237,39 @@ window.addEventListener("focus", () => {
 if (window.matchMedia && window.matchMedia("(max-width: 820px)").matches) {
   filesEl.hidden = true;
 }
+
+// 弹窗焦点陷阱：Tab 只在当前最上层弹窗内循环。
+const modalStacks = [loginOverlay, sshOverlay, promptOverlay];
+function activeModal() {
+  for (let i = modalStacks.length - 1; i >= 0; i -= 1) {
+    if (!modalStacks[i].hidden) return modalStacks[i];
+  }
+  return null;
+}
+document.addEventListener(
+  "keydown",
+  (ev) => {
+    if (ev.key !== "Tab") return;
+    const overlay = activeModal();
+    if (!overlay) return;
+    const list = [...overlay.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")]
+      .filter((el) => !el.disabled && el.tabIndex >= 0 && !el.hidden && el.offsetParent !== null);
+    if (list.length === 0) {
+      ev.preventDefault();
+      return;
+    }
+    const first = list[0];
+    const last = list[list.length - 1];
+    const idx = list.indexOf(document.activeElement);
+    if (ev.shiftKey) {
+      if (idx <= 0) {
+        ev.preventDefault();
+        last.focus();
+      }
+    } else if (idx === -1 || idx === list.length - 1) {
+      ev.preventDefault();
+      first.focus();
+    }
+  },
+  true
+);

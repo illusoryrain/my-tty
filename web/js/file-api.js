@@ -1,7 +1,8 @@
+import { t } from "./i18n.js";
 import { noticeEl } from "./app-state.js";
-import { authEpoch, showLogin } from "./authentication.js";
+import { authEpoch, showLogin } from "./auth-state.js";
 import { fetchJsonWithTimeout } from "./http-client.js";
-import { markAuthStopped } from "./terminal-pane.js";
+import { markAuthStopped } from "./state.js";
 import { fileSource } from "./file-source.js";
 
 // 文件 API 与路径/通知辅助；file-browser、file-transfer、file-actions、text-editor 共用。
@@ -27,13 +28,14 @@ export async function api(method, action, query, body, src = fileSource()) {
     // 请求发出后用户可能已经重新登录；旧的 401 不能把登录框再弹出来。
     if (epoch === authEpoch) {
       markAuthStopped();
-      showLogin("登录已失效，请重新登录");
+      showLogin(t("登录已失效，请重新登录"));
     }
     throw new Error("unauthorized");
   }
   if (!res.ok) {
-    const err = new Error(data.error || `HTTP ${res.status}`);
-    err.code = data.error || "";
+    const code = data && typeof data.error === "string" ? data.error : "";
+    const err = new Error(code || `HTTP ${res.status}`);
+    err.code = code;
     throw err;
   }
   return data;

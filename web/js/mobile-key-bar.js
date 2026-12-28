@@ -1,16 +1,5 @@
-import { keysBar } from "./app-state.js";
 import { sendInput } from "./terminal-connection.js";
-import { activePane } from "./terminal-pane.js";
-
-let ctrlSticky = false;
-
-// 粘滞 Ctrl 只应消费一次：由终端输入路径调用，读走状态并清掉按钮高亮。
-export function takeCtrlSticky() {
-  if (!ctrlSticky) return false;
-  ctrlSticky = false;
-  keysBar.querySelector('[data-key="ctrl"]').classList.remove("active");
-  return true;
-}
+import { activePane, takeCtrlSticky, toggleCtrlSticky } from "./state.js";
 
 const keySequences = {
   esc: "\x1b",
@@ -28,8 +17,7 @@ export function sendKey(name) {
   const pane = activePane;
   if (!pane) return;
   if (name === "ctrl") {
-    ctrlSticky = !ctrlSticky;
-    keysBar.querySelector('[data-key="ctrl"]').classList.toggle("active", ctrlSticky);
+    toggleCtrlSticky();
     pane.term.focus();
     return;
   }

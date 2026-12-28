@@ -75,8 +75,8 @@ export const uprogCancel = document.getElementById("uprog-cancel");
 export const scheme = location.protocol === "https:" ? "wss:" : "ws:";
 export const wsBase = `${scheme}//${location.host}/ws`;
 
-// 触摸设备把可打印字符统一交给浏览器的 input 事件：xterm 的 keydown/keypress
-// 和 input 各发一次，是手机端 ls → llss 的根因。桌面（细指针）完全不受影响。
+// 触摸设备信息；用于跳过自动聚焦终端（避免弹出软键盘），输入去重逻辑在
+// terminal-pane.js 中按事件来源处理。
 export const coarsePointer =
   typeof window.matchMedia === "function" &&
   window.matchMedia("(pointer: coarse)").matches;

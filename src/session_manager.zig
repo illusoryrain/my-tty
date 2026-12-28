@@ -574,11 +574,12 @@ pub const Manager = struct {
         return self.session_map.get(id);
     }
 
-    /// 优先淘汰已退出/最久没活动的空闲会话。
-    fn evictOneLocked(self: *Manager) ?*Session {
+    /// 优先淘汰同一登录会话下已退出/最久没活动的空闲终端。
+    fn evictOneLocked(self: *Manager, auth_session: [16]u8) ?*Session {
         var victim: ?*Session = null;
         var victim_score: i96 = std.math.maxInt(i96);
         for (self.sessions.items) |s| {
+            if (!std.mem.eql(u8, &s.auth_session, &auth_session)) continue;
             if (!s.mutex.tryLock()) continue;
             const free = s.attachment == null and s.refs.load(.acquire) == 1;
             const score: i96 = if (s.lifecycle != .active) 0 else s.last_activity_ns;
@@ -606,7 +607,7 @@ pub const Manager = struct {
     fn createLocked(self: *Manager, auth_session: [16]u8, size: ?Size) !*Session {
         const cap = self.cfg.max_terminals;
         if (cap != 0 and self.sessions.items.len >= cap) {
-            if (self.evictOneLocked()) |victim| {
+            if (self.evictOneLocked(auth_session)) |victim| {
                 self.destroyLocked(victim);
             } else {
                 return error.TooManySessions;
@@ -681,7 +682,7 @@ pub const Manager = struct {
     fn createRemoteLocked(self: *Manager, auth_session: [16]u8, conn: *ssh_conn.Conn) !*Session {
         const cap = self.cfg.max_terminals;
         if (cap != 0 and self.sessions.items.len >= cap) {
-            if (self.evictOneLocked()) |victim| {
+            if (self.evictOneLocked(auth_session)) |victim| {
                 self.destroyLocked(victim);
             } else {
                 return error.TooManySessions;

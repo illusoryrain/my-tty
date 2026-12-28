@@ -1,5 +1,6 @@
+import { t } from "./i18n.js";
 import { scheme, store, themeBtn } from "./app-state.js";
-import { tabs } from "./tab-bar.js";
+import { tabs } from "./state.js";
 
 // 主题色板只定义在 CSS 变量里；JS 读取变量，避免两套颜色定义漂移。
 const schemeMeta = document.querySelector('meta[name="color-scheme"]');
@@ -65,7 +66,7 @@ export function applyTheme(persist) {
   }
   if (themeBtn) {
     const light = theme === "light";
-    themeBtn.title = light ? "切换主题：当前浅色" : "切换主题：当前深色";
+    themeBtn.title = light ? t("切换主题：当前浅色") : t("切换主题：当前深色");
     themeBtn.setAttribute("aria-pressed", light ? "true" : "false");
   }
   window.dispatchEvent(new Event("myttty:theme"));

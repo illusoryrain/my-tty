@@ -2,9 +2,10 @@
 
 [简体中文](README.md)
 
-A single-binary web terminal: Zig serves HTTP/WebSocket and drives a Linux PTY;
-the browser renders the terminal with xterm.js's **DOM renderer**. Static assets
-are embedded at build time, so there is no Node/npm at runtime.
+A single-binary web terminal: Zig serves HTTP/WebSocket and drives a Linux PTY or
+Windows ConPTY; the browser renders the terminal with xterm.js's **DOM renderer**.
+Static assets are embedded at build time, so there is no Node/npm at runtime. The
+UI supports Chinese and English (browser language, or `?lang=en` / `?lang=zh`).
 
 Status:
 
@@ -12,11 +13,11 @@ Status:
 |---|---|
 | Login (modal / 7-day session / idle timeout / logout) | ✅ |
 | Connection limit, Origin checks, graceful shutdown | ✅ |
-| WebSocket ⇄ Linux PTY, real shell | ✅ |
+| WebSocket ⇄ PTY, real shell (Linux PTY / Windows ConPTY) | ✅ |
 | Built-in session persistence (refresh/automatic reconnect to the same shell, incremental replay) | ✅ |
 | Multiple tabs, each with independent 1–4 panes and draggable splitters | ✅ |
 | Font size adjustment | ✅ |
-| Remote SSH: list hosts from `~/.ssh/config`, add and connect in a dialog (requires system `ssh`) | ✅ |
+| Remote SSH: list hosts from `~/.ssh/config`, add and connect in a dialog (built-in client, no system `ssh`) | ✅ |
 | Terminal search / links / mobile key bar | ✅ |
 | File manager, text editor, single-PUT upload / download / directory tar | ✅ |
 | Config file / environment / command-line precedence | ✅ |
@@ -29,8 +30,9 @@ zig test src/tests.zig
 ./zig-out/bin/my-tty --port 7387 --password 'my-tty-please-change-this'
 # open http://127.0.0.1:7387/ and enter the password in the dialog
 
-./scripts/build-release.sh                # release: ReleaseSafe + strip, ~1.4 MiB
+./scripts/build-release.sh                # release: ReleaseSafe + strip, ~3.9 MiB
 ./scripts/build-release.sh aarch64-linux  # cross-compile for ARM64
+zig build -Dtarget=x86_64-windows -Doptimize=safe  # Windows x64 (ConPTY)
 ```
 
 `build-release.sh` is equivalent to `zig build -Doptimize=safe -Dstrip=true` and
@@ -39,11 +41,11 @@ the host `strip` does not need to understand the target format. Deploy the
 stripped binary; do not install the Debug build (tens of MiB).
 
 Official releases are built by GitHub Actions on `v*` tags: static x86_64 and
-aarch64 binaries, each compiled on a native runner of that architecture and
-launched once (`--check-config`), then published automatically. CI passes an
-explicit `-Dtarget` so the binaries use the architecture's baseline CPU, not the
-runner's instruction set. There is no 32-bit ARM runner; use the cross-compile
-target above if you need one.
+aarch64 Linux binaries (each compiled on a native runner of that architecture
+and launched once with `--check-config`) plus an `x86_64-windows` zip, then
+published automatically. CI passes an explicit `-Dtarget` so the binaries use
+the architecture's baseline CPU, not the runner's instruction set. There is no
+32-bit ARM runner; use the cross-compile target above if you need one.
 
 Frontend assets are embedded at compile time, pre-compressed to gzip at startup
 (about 730 KiB -> 218 KiB overall; the font is already compressed), and tagged with a per-process ETag.
@@ -422,7 +424,10 @@ in query strings never reach the log. The "unauthenticated" line distinguishes a
 real 401 from a plain network failure: it only appears when the server actually
 rejected the request, and it is limited to one line per source IP per second so
 anonymous requests cannot flood the journal. Behind a local reverse proxy the
-source IP is logged as `127.0.0.1` (`X-Forwarded-For` is not read).
+source IP is logged as `127.0.0.1` (`X-Forwarded-For` is not read). The
+application does not log query strings, but the reverse proxy's own access log
+will record paths and query strings (`conn=`, `session=`, ...); disable or
+redact query logging there if that matters.
 
 ## Security model
 
@@ -494,7 +499,7 @@ and unclipped.
 zig test src/tests.zig        # config, auth/sessions, PTY env, protocol, file paths
 ./scripts/smoke.sh            # real process: auth, files/upload/archive, WS+PTY, graceful shutdown
 ./scripts/browser-test.sh     # browser regression (npm --prefix tests/browser ci + chromium first)
-./scripts/build-release.sh    # ReleaseSafe + strip, ~3.4 MiB
+./scripts/build-release.sh    # ReleaseSafe + strip, ~3.9 MiB
 ```
 
 CI lives in `.github/workflows/ci.yml`: format check, build, unit tests, smoke,

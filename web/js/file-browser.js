@@ -1,8 +1,9 @@
+import { t } from "./i18n.js";
 import { crumbEl, cwdSyncBtn, fileList, filesEl, filesResizeEl, store } from "./app-state.js";
 import { api, joinPath, notice, parentOf } from "./file-api.js";
 import { requestCwd } from "./terminal-connection.js";
-import { activePane } from "./terminal-pane.js";
-import { baseName } from "./text-editor.js";
+import { activePane, cwdSyncEnabled, setCwdSyncEnabled } from "./state.js";
+import { baseName } from "./paths.js";
 import { onFileSource } from "./file-source.js";
 
 export let currentDir = "";
@@ -109,7 +110,7 @@ function evictTreeCache(keepPath) {
     evictTreePath(victim);
   }
 }
-export let cwdSyncEnabled = store.get("myttty.cwdSync") !== "0";
+
 export let filesWidth = parseInt(store.get("myttty.filesWidth") || "300", 10);
 if (!Number.isFinite(filesWidth)) filesWidth = 300;
 
@@ -134,10 +135,10 @@ export function setFilesWidth(next, persist = false) {
 }
 
 export function setCwdSync(enabled, persist = true) {
-  cwdSyncEnabled = enabled;
+  setCwdSyncEnabled(enabled);
   cwdSyncBtn.classList.toggle("off", !enabled);
   cwdSyncBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
-  cwdSyncBtn.title = enabled ? "目录跟随：开（点击关闭）" : "目录跟随：关（点击开启）";
+  cwdSyncBtn.title = enabled ? t("目录跟随：开（点击关闭）") : t("目录跟随：关（点击开启）");
   if (persist) store.set("myttty.cwdSync", enabled ? "1" : "0");
   if (!enabled || !activePane) return;
   // 重新开启时立即对齐；请求一次 cwd 覆盖关闭期间发生的 cd。
@@ -203,8 +204,8 @@ export async function refreshFiles(touched) {
     }
     notice(
       item.err.code === "not_found"
-        ? `目录已不存在: ${item.dir || "/"}`
-        : `列目录失败: ${item.err.message}`,
+        ? t(`目录已不存在: {0}`, [item.dir || "/"])
+        : t(`列目录失败: {0}`, [item.err.message]),
       true
     );
   }
@@ -214,7 +215,7 @@ export async function refreshFiles(touched) {
 
   renderCrumbs();
   renderTree();
-  if (truncated) notice("部分目录条目过多，仅显示前 1 万项");
+  if (truncated) notice(t("部分目录条目过多，仅显示前 1 万项"));
 }
 
 function sameEntries(a, b) {
@@ -297,16 +298,16 @@ async function ensureTreeLoaded(path, force = false) {
   const task = (async () => {
     try {
       const data = await loadDir(path);
-      if (data.truncated) notice(`目录 ${path || "/"} 条目过多，仅显示前 1 万项`);
+      if (data.truncated) notice(t(`目录 {0} 条目过多，仅显示前 1 万项`, [path || "/"]));
       return true;
     } catch (err) {
       if (err.code === "not_found") {
         removeMissingDir(path);
-        notice(`目录已不存在: ${path || "/"}`, true);
+        notice(t(`目录已不存在: {0}`, [path || "/"]), true);
       } else {
         if (!treeChildren.has(path)) treeExpanded.delete(path);
         treeDirty = true;
-        notice(`列目录失败: ${err.message}`, true);
+        notice(t(`列目录失败: {0}`, [err.message]), true);
       }
       return false;
     }
@@ -606,20 +607,15 @@ let flatRows = [];
 let windowStart = -1;
 let windowEnd = -1;
 
-const htmlEscapes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-function htmlEscape(text) {
-  return String(text).replace(/[&<>"']/g, (c) => htmlEscapes[c]);
-}
-
 function ensureFlat() {
   if (!treeDirty) return;
   treeDirty = false;
   const rows = [];
   const root = treeChildren.get("");
   if (!root) {
-    rows.push({ kind: "status", text: treeRootError ? "无法读取目录" : "加载中…", depth: 0 });
+    rows.push({ kind: "status", text: treeRootError ? t("无法读取目录") : t("加载中…"), depth: 0 });
   } else if (root.entries.length === 0) {
-    rows.push({ kind: "status", text: "（空目录）", depth: 0 });
+    rows.push({ kind: "status", text: t("（空目录）"), depth: 0 });
   } else {
     flatten(rows, "", 0);
   }
@@ -639,11 +635,11 @@ function flatten(rows, parentPath, depth) {
     if (!children) {
       rows.push({
         kind: "status",
-        text: treeLoading.has(path) ? "加载中…" : "（未加载）",
+        text: treeLoading.has(path) ? t("加载中…") : t("（未加载）"),
         depth: depth + 1,
       });
     } else if (children.entries.length === 0) {
-      rows.push({ kind: "status", text: "（空目录）", depth: depth + 1 });
+      rows.push({ kind: "status", text: t("（空目录）"), depth: depth + 1 });
     } else {
       flatten(rows, path, depth + 1);
     }
@@ -814,7 +810,7 @@ function updateEntryNode(li, row) {
   if (row.isDir) {
     const caret = entry.firstChild;
     caret.className = `caret${row.open ? " open" : ""}`;
-    const title = row.open ? "折叠" : "展开";
+    const title = row.open ? t("折叠") : t("展开");
     caret.title = title;
     caret.setAttribute("aria-label", title);
   }
@@ -828,13 +824,13 @@ function updateEntryNode(li, row) {
 
   const actions = entry.children[3];
   const download = actions.children[0];
-  const downloadTitle = row.isDir ? "下载目录（tar）" : "下载";
+  const downloadTitle = row.isDir ? t("下载目录（tar）") : t("下载");
   download.title = downloadTitle;
   download.setAttribute("aria-label", downloadTitle);
-  actions.children[1].title = "重命名";
-  actions.children[1].setAttribute("aria-label", "重命名");
-  actions.children[2].title = "删除";
-  actions.children[2].setAttribute("aria-label", "删除");
+  actions.children[1].title = t("重命名");
+  actions.children[1].setAttribute("aria-label", t("重命名"));
+  actions.children[2].title = t("删除");
+  actions.children[2].setAttribute("aria-label", t("删除"));
 }
 
 export function scrollTreeToSelected(alignTop = false) {

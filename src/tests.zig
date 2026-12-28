@@ -26,6 +26,7 @@ test {
     _ = @import("session_manager.zig");
     _ = @import("session_state.zig");
     _ = @import("http_request.zig");
+    _ = @import("http/peer.zig");
     _ = @import("http/connection_pool.zig");
     _ = @import("compression.zig");
     _ = @import("content_hash.zig");

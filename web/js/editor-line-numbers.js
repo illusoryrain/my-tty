@@ -1,4 +1,4 @@
-import { tabs } from "./tab-bar.js";
+import { tabs } from "./state.js";
 
 // 大文件（上限 1 MiB，可能几万行）每按一个键都重建行号会明显卡顿：
 // 输入事件按帧合并，行数没变就不动 DOM。

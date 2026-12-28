@@ -95,6 +95,10 @@
   line-height: 1.5;
   tab-size: 4;
 }
+.editor-text:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 
 /* 未保存的编辑页在标签上留一个标记，切走后也能看到。 */
 .tab.dirty .tab-label::after {

@@ -33,6 +33,8 @@ pub const SpawnError = error{
     OpenSlaveFailed,
     ForkFailed,
     EmptyArgv,
+    TooManyArgs,
+    TooManyEnvironment,
 } || std.mem.Allocator.Error;
 
 pub const EnvVar = struct {
@@ -81,7 +83,7 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
     if (opts.argv) |args| {
         if (args.len == 0) return error.EmptyArgv;
         for (args) |arg| {
-            if (argv_len + 1 >= argv.len) return error.EmptyArgv;
+            if (argv_len + 1 >= argv.len) return error.TooManyArgs;
             const arg_z = try gpa.dupeSentinel(u8, arg, 0);
             owned_argv.append(gpa, arg_z) catch {
                 gpa.free(arg_z);
@@ -178,8 +180,8 @@ const EnvBuilder = struct {
     n: usize = 0,
     owned: std.ArrayList([:0]u8) = .empty,
 
-    fn addRaw(self: *EnvBuilder, entry: [*:0]const u8) void {
-        if (self.n + 4 >= self.slots.len) return;
+    fn addRaw(self: *EnvBuilder, entry: [*:0]const u8) !void {
+        if (self.n + 4 >= self.slots.len) return error.TooManyEnvironment;
         self.slots[self.n] = entry;
         self.n += 1;
     }
@@ -187,7 +189,7 @@ const EnvBuilder = struct {
     fn addPair(self: *EnvBuilder, key: []const u8, value: []const u8) !void {
         const text = try std.fmt.allocPrintSentinel(self.gpa, "{s}={s}", .{ key, value }, 0);
         try self.owned.append(self.gpa, text);
-        self.addRaw(text.ptr);
+        try self.addRaw(text.ptr);
     }
 
     fn setPair(self: *EnvBuilder, key: []const u8, value: []const u8) !void {
@@ -204,7 +206,7 @@ const EnvBuilder = struct {
                 return;
             }
         }
-        self.addRaw(text.ptr);
+        try self.addRaw(text.ptr);
     }
 
     fn hasKey(self: *const EnvBuilder, key: []const u8) bool {
@@ -252,14 +254,14 @@ const EnvBuilder = struct {
             {
                 continue;
             }
-            self.addRaw(entry);
+            try self.addRaw(entry);
         }
 
         if (!self.hasKey("PATH")) try self.addPair("PATH", default_path);
         // 固定值必须先放进去，/etc/environment 才不会补出第二个 TERM/COLORTERM。
         try self.addPair("TERM", "xterm-256color");
         try self.addPair("COLORTERM", "truecolor");
-        self.addEnvironmentFile(io) catch {};
+        try self.addEnvironmentFile(io);
         if (!self.hasKey("LANG") and !self.hasKey("LC_ALL")) try self.addPair("LANG", "C.UTF-8");
         if (extra_env) |vars| {
             for (vars) |var_| try self.setPair(var_.key, var_.value);
@@ -534,12 +536,6 @@ pub fn terminateHandle(handle: Handle, child: ProcessId) void {
 pub fn releaseHandle(handle: Handle, child: ProcessId) void {
     if (handle >= 0) _ = linux.close(handle);
     if (child > 0) reap(child);
-}
-
-pub fn waitReadable(handle: Handle, timeout_ms: i32) bool {
-    var fds = [_]posix.pollfd{.{ .fd = handle, .events = posix.POLL.IN, .revents = 0 }};
-    const n = posix.poll(&fds, timeout_ms) catch return false;
-    return n > 0 and (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0;
 }
 
 pub fn isValid(handle: Handle) bool {

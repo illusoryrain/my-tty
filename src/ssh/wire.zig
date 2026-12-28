@@ -205,7 +205,8 @@ pub const Chacha = struct {
     }
 
     /// 加密一个完整负载：4 字节密文长度 + 密文包体 + 标签，写进 out。
-    pub fn seal(self: *Chacha, payload: []const u8, pad_len: u8, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+    pub fn seal(self: *Chacha, payload: []const u8, pad_len: u8, pad_random: [32]u8, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        if (self.send_seq == std.math.maxInt(u32)) return error.NonceExhausted;
         if (payload.len > max_payload) return error.PacketTooLarge;
         const plain_len: u32 = @intCast(1 + payload.len + pad_len);
         const n = nonce(self.send_seq);
@@ -218,9 +219,7 @@ pub const Chacha = struct {
         const buf = out.items[start..];
         buf[4] = pad_len;
         @memcpy(buf[5..][0..payload.len], payload);
-        var filler: [4]u8 = undefined;
-        std.mem.writeInt(u32, &filler, self.send_seq, .big);
-        for (buf[5 + payload.len ..][0..pad_len], 0..) |*b, i| b.* = filler[i % filler.len];
+        for (buf[5 + payload.len ..][0..pad_len], 0..) |*b, i| b.* = pad_random[i % pad_random.len];
 
         const body = buf[4..][0..body_len];
         ChaCha20.xor(body, body, 1, self.send_main, n);
@@ -250,6 +249,7 @@ pub const Chacha = struct {
 
     /// 校验并解密一个包体（不含 4 字节长度）。len_ct 是加密后的长度字段。
     pub fn open(self: *Chacha, len_ct: [4]u8, cipher_and_tag: []u8) ![]u8 {
+        if (self.recv_seq == std.math.maxInt(u32)) return error.NonceExhausted;
         if (cipher_and_tag.len < tag_len) return error.Truncated;
         const body = cipher_and_tag[0 .. cipher_and_tag.len - tag_len];
         const tag_bytes = cipher_and_tag[cipher_and_tag.len - tag_len ..];
@@ -369,7 +369,7 @@ test "chacha seal/open round trip" {
     const payload = "the quick brown fox";
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
-    try sender.seal(payload, paddingForAead(payload.len), &out, std.testing.allocator);
+    try sender.seal(payload, paddingForAead(payload.len), @splat(0), &out, std.testing.allocator);
 
     var len_buf: [4]u8 = undefined;
     @memcpy(&len_buf, out.items[0..4]);

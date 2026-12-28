@@ -73,6 +73,36 @@ pub var all = [_]Asset{
         .body = web.js_http_client,
     },
     .{
+        .path = "/js/i18n.js",
+        .mime = js,
+        .body = web.js_i18n,
+    },
+    .{
+        .path = "/js/state.js",
+        .mime = js,
+        .body = web.js_state,
+    },
+    .{
+        .path = "/js/auth-state.js",
+        .mime = js,
+        .body = web.js_auth_state,
+    },
+    .{
+        .path = "/js/prompt.js",
+        .mime = js,
+        .body = web.js_prompt,
+    },
+    .{
+        .path = "/js/paths.js",
+        .mime = js,
+        .body = web.js_paths,
+    },
+    .{
+        .path = "/js/pane-bar.js",
+        .mime = js,
+        .body = web.js_pane_bar,
+    },
+    .{
         .path = "/js/tab-bar.js",
         .mime = js,
         .body = web.js_tab_bar,

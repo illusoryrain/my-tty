@@ -12,8 +12,8 @@ const net = std.Io.net;
 pub const default_config_path = "my-tty.json";
 const default_shell = if (builtin.os.tag == .windows) "C:\\Windows\\System32\\cmd.exe" else "/bin/bash";
 
-/// 当前版本；发布时必须与 build.zig.zon 和 git tag 一致。
-pub const version = "0.1.7";
+/// 当前版本：构建时从 build.zig.zon 注入（直接 `zig test` 时用测试占位）。
+pub const version = if (builtin.is_test) "test" else @import("build_options").version;
 
 pub const Config = struct {
     /// 监听地址。默认只绑回环：TLS 由外部反向代理终结，本进程不吃公网流量。
@@ -38,6 +38,7 @@ pub const Config = struct {
 
     pub const ParseError = error{
         UnknownArgument,
+        MissingValue,
         InvalidPort,
         InvalidNumber,
         InvalidHost,
@@ -68,7 +69,7 @@ pub const Config = struct {
         \\  --max-tcp-connections <n> max concurrent TCP connections (default 0 = unlimited)
         \\  --check-config           validate config and exit
         \\  --max-terminals <n>      max live terminals (default 0 = unlimited)
-        \\  --pty-idle-minutes <n>   minutes to keep a shell after disconnect (default 30; 0 disables)
+        \\  --pty-idle-minutes <n>   minutes to keep a shell after disconnect (default 30; 0 reaps immediately)
         \\  -h, --help               show this help
         \\
         \\Config file example (my-tty.json; all fields optional):
@@ -170,6 +171,10 @@ pub const Config = struct {
                 cfg.max_terminals = try parseCount(v);
             } else if (optionValue(args, &i, "--pty-idle-minutes")) |v| {
                 cfg.pty_idle_minutes = try parseCount(v);
+            } else if (std.mem.startsWith(u8, arg, "--") and
+                std.mem.indexOfScalar(u8, arg, '=') == null and i + 1 >= args.len)
+            {
+                return error.MissingValue;
             } else {
                 return error.UnknownArgument;
             }

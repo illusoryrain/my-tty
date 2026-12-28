@@ -1,5 +1,6 @@
+import { t } from "./i18n.js";
 import { fontPopover, loginOverlay, promptOverlay, remoteEl, sshOverlay } from "./app-state.js";
-import { positionPaneBar } from "./terminal-pane.js";
+import { positionPaneBar } from "./pane-bar.js";
 import { currentSearchDecorations } from "./theme.js";
 
 let searchingPane = null;
@@ -44,7 +45,7 @@ export function runPaneSearch(pane, backwards, incremental) {
   const found = backwards
     ? pane.search.findPrevious(query, options)
     : pane.search.findNext(query, options);
-  pane.searchStatus.textContent = found ? "" : "无结果";
+  pane.searchStatus.textContent = found ? "" : t("无结果");
 }
 
 // decorations 在创建时就把颜色定死了；主题切换后重建高亮，并保持当前匹配。
@@ -52,15 +53,17 @@ function refreshPaneSearch(pane) {
   const query = pane.searchInput.value;
   if (!query) return;
   const decorations = currentSearchDecorations();
-  const match = pane.search._resultTracker._selectedDecoration?.match;
+  const resultTracker = pane.search._resultTracker;
+  if (!resultTracker || typeof pane.search._highlightAllMatches !== "function") return;
+  const match = resultTracker._selectedDecoration?.match;
   pane.search._highlightAllMatches(query, {
     caseSensitive: false,
     incremental: false,
     decorations,
   });
-  if (!match) return;
+  if (!match || !pane.search._decorationManager) return;
   const active = pane.search._decorationManager.createActiveDecoration(match, decorations);
-  if (active) pane.search._resultTracker.selectedDecoration = active;
+  if (active) resultTracker.selectedDecoration = active;
 }
 
 window.addEventListener("myttty:theme", () => {

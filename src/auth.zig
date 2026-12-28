@@ -15,7 +15,9 @@ pub const max_sessions = 256;
 
 pub const Auth = struct {
     io: Io,
-    /// 只保留密码的 SHA-256，启动后不再持有明文。
+    gpa: std.mem.Allocator,
+    /// Argon2id 加盐哈希；启动后不再持有明文。
+    password_salt: [16]u8,
     password_hash: [32]u8,
     ttl_days: u32,
     idle_hours: u32,
@@ -119,15 +121,27 @@ pub const Auth = struct {
         expires_at_s: i64,
     };
 
-    pub fn init(io: Io, password: []const u8, ttl_days: u32, idle_hours: u32) Auth {
+    const argon_params: std.crypto.pwhash.argon2.Params = .{ .t = 1, .m = 8 * 1024, .p = 1 };
+
+    pub fn init(io: Io, gpa: std.mem.Allocator, password: []const u8, ttl_days: u32, idle_hours: u32) !Auth {
+        var salt: [16]u8 = undefined;
+        io.random(&salt);
         var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(password, &hash, .{});
+        try std.crypto.pwhash.argon2.kdf(gpa, &hash, password, &salt, argon_params, .argon2id, io);
         return .{
             .io = io,
+            .gpa = gpa,
+            .password_salt = salt,
             .password_hash = hash,
             .ttl_days = ttl_days,
             .idle_hours = idle_hours,
         };
+    }
+
+    fn hashCode(self: *Auth, candidate: []const u8) ?[32]u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.pwhash.argon2.kdf(self.gpa, &digest, candidate, &self.password_salt, argon_params, .argon2id, self.io) catch return null;
+        return digest;
     }
 
     fn idleNs(self: *const Auth) i96 {
@@ -146,9 +160,8 @@ pub const Auth = struct {
 
     /// 密码正确时分配一个会话；返回 Cookie 值与绝对过期时间（Unix 秒）。
     pub fn login(self: *Auth, candidate: []const u8) ?Login {
-        // 先做定长哈希再比较，避免长度不同时提前返回泄露密码长度。
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(candidate, &digest, .{});
+        // 每次都用同一组 Argon2id 参数算完整哈希再比较，不泄露密码长度。
+        const digest = self.hashCode(candidate) orelse return null;
         if (!std.crypto.timing_safe.eql([32]u8, digest, self.password_hash)) return null;
 
         self.mutex.lockUncancelable(self.io);
@@ -422,7 +435,7 @@ test "cookie header parsing" {
 
 test "login validate logout" {
     const io = std.testing.io;
-    var auth = Auth.init(io, "correct horse", 7, 24);
+    var auth = try Auth.init(io, std.testing.allocator, "correct horse", 7, 24);
 
     try std.testing.expect(auth.login("wrong") == null);
 
@@ -441,7 +454,7 @@ test "login validate logout" {
 
 test "full session table evicts the least recently used session" {
     const io = std.testing.io;
-    var auth = Auth.init(io, "pw", 7, 24);
+    var auth = try Auth.init(io, std.testing.allocator, "pw", 7, 24);
 
     var cookies: [max_sessions][32]u8 = undefined;
     for (&cookies) |*c| c.* = auth.login("pw").?.cookie;
@@ -458,7 +471,7 @@ test "full session table evicts the least recently used session" {
 
 test "validate switches between two sessions" {
     const io = std.testing.io;
-    var auth = Auth.init(io, "pw", 7, 24);
+    var auth = try Auth.init(io, std.testing.allocator, "pw", 7, 24);
     const a = auth.login("pw").?.cookie;
     const b = auth.login("pw").?.cookie;
     try std.testing.expect(auth.validate(&a));
@@ -468,14 +481,14 @@ test "validate switches between two sessions" {
 
 test "zero ttl expires immediately" {
     const io = std.testing.io;
-    var auth = Auth.init(io, "pw", 0, 24);
+    var auth = try Auth.init(io, std.testing.allocator, "pw", 0, 24);
     const session = auth.login("pw").?;
     try std.testing.expect(!auth.validate(&session.cookie));
 }
 
 test "ticket is one time and bound to a live session" {
     const io = std.testing.io;
-    var auth = Auth.init(io, "pw", 7, 24);
+    var auth = try Auth.init(io, std.testing.allocator, "pw", 7, 24);
     const login = auth.login("pw").?;
     const session = rawSessionFromCookie(&login.cookie).?;
     const ticket = auth.issueTicket(session).?;

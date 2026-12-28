@@ -35,7 +35,9 @@ async function waitConnected(page) {
 }
 
 async function login(page, url = BASE + "/") {
-  await page.goto(url);
+  const target = new URL(url);
+  if (!target.searchParams.has("lang")) target.searchParams.set("lang", "zh");
+  await page.goto(target.toString());
   await page.waitForSelector("#login-overlay:not([hidden])");
   await page.fill("#login-password", PASSWORD);
   await page.click("#login-submit");

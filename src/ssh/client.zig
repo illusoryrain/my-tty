@@ -16,8 +16,8 @@ pub const Prompt = struct {
     ctx: *anyopaque,
     /// 未知/变化的主机密钥。返回 true 表示接受（未知时会被写入 known_hosts）。
     hostKey: *const fn (ctx: *anyopaque, host: []const u8, fingerprint: []const u8, changed: bool) bool,
-    /// 需要密码时调用；返回 null 表示用户取消。
-    password: *const fn (ctx: *anyopaque, host: []const u8, user: []const u8) ?[]const u8,
+    /// 需要密码时调用；返回 null 表示用户取消。proxy 为 true 表示这是 ProxyJump 跳板机。
+    password: *const fn (ctx: *anyopaque, host: []const u8, user: []const u8, proxy: bool) ?[]const u8,
     /// 加密私钥的 passphrase；返回 null 表示跳过这把密钥。
     passphrase: *const fn (ctx: *anyopaque, path: []const u8) ?[]const u8,
     /// keyboard-interactive 的额外提示（OTP 等）；为空时所有提示都用密码回答。
@@ -127,7 +127,8 @@ fn openAuthed(
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         const target = try parseJump(arena_state.allocator(), pj);
-        const j = try openAuthed(io, alloc, environ, target.alias, prompt, password_hint, depth + 1, target.user, target.port);
+        // 目标主机的密码不能复用到跳板机；跳板机的凭据另行提示或走密钥/agent。
+        const j = try openAuthed(io, alloc, environ, target.alias, prompt, null, depth + 1, target.user, target.port);
         // 交给 errdefer 管理，失败路径不会泄漏跳板连接。
         jump = j;
         _ = j.openDirectTcpip(cfg.host_name, port) catch return error.ConnectFailed;
@@ -159,7 +160,7 @@ fn openAuthed(
     try verifyHostKey(io, alloc, environ, &cfg, c, prompt, port);
     try c.service();
 
-    const authed = try authenticate(io, alloc, environ, &cfg, c, user, password_hint, prompt, true);
+    const authed = try authenticate(io, alloc, environ, &cfg, c, user, password_hint, prompt, true, depth > 0);
     if (!authed) return error.AuthFailed;
     c.setKeepalive(cfg.server_alive_interval, cfg.server_alive_count_max);
 
@@ -225,6 +226,7 @@ fn authenticate(
     password_hint: ?[]const u8,
     prompt: Prompt,
     allow_prompt: bool,
+    is_proxy: bool,
 ) !bool {
     if (try c.beginAuth(user)) return true;
 
@@ -253,7 +255,7 @@ fn authenticate(
                 progress.mark(.password);
                 if (password == null) {
                     if (!allow_prompt) return error.AuthPromptRequired;
-                    password = prompt.password(prompt.ctx, cfg.host_name, user) orelse return false;
+                    password = prompt.password(prompt.ctx, cfg.host_name, user, is_proxy) orelse return false;
                 }
                 break :blk try passwordOnce(c, user, password.?, prompt);
             },
@@ -332,6 +334,38 @@ fn collectKnownHostsPaths(
     }
 }
 
+const HostKeyStatus = enum { trusted, unknown, changed, revoked };
+
+/// 按 known_hosts 与 StrictHostKeyChecking 规则判断主机密钥/证书是否可信。
+fn evaluateHostKey(
+    io: Io,
+    alloc: std.mem.Allocator,
+    files: []const []const u8,
+    name: []const u8,
+    port: u16,
+    c: *conn_mod.Conn,
+    strict: config.Strict,
+) HostKeyStatus {
+    const verdict = known_hosts.check(io, alloc, files, name, port, c.host_key) catch .unknown;
+    if (c.host_ca.len > 0) {
+        // @revoked 的钥匙任何情况下都不接受，连 StrictHostKeyChecking=no 也不行。
+        if (verdict == .revoked) return .revoked;
+        if ((known_hosts.check(io, alloc, files, name, port, c.host_ca) catch .unknown) == .revoked)
+            return .revoked;
+        if (verdict == .match) return .trusted;
+        if (known_hosts.checkAuthority(io, alloc, files, name, port, c.host_ca) catch false)
+            return .trusted;
+        if (strict == .no) return .trusted;
+        return if (verdict == .changed) .changed else .unknown;
+    }
+    return switch (verdict) {
+        .match => .trusted,
+        .revoked => .revoked,
+        .changed => if (strict == .no) .trusted else .changed,
+        .unknown => if (strict == .no) .trusted else .unknown,
+    };
+}
+
 fn verifyHostKey(
     io: Io,
     alloc: std.mem.Allocator,
@@ -349,53 +383,41 @@ fn verifyHostKey(
     }
     try collectKnownHostsPaths(io, alloc, environ, cfg, &files);
 
-    const verdict = known_hosts.check(io, alloc, files.items, name, port, c.host_key) catch .unknown;
-
-    // 主机证书：信任锚是 @cert-authority 里的 CA 公钥。
-    if (c.host_ca.len > 0) {
-        // @revoked 的钥匙任何情况下都不接受，连 StrictHostKeyChecking=no 也不行。
-        if (verdict == .revoked) return error.HostKeyRejected;
-        if ((known_hosts.check(io, alloc, files.items, name, port, c.host_ca) catch .unknown) == .revoked)
-            return error.HostKeyRejected;
-        if (verdict == .match) return;
-        const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, port, c.host_ca) catch false;
-        if (trusted) return;
-        if (cfg.strict == .no) return;
-        if (cfg.strict == .yes) return error.HostKeyRejected;
-        const fp = try keys.fingerprint(alloc, c.host_key);
-        defer alloc.free(fp);
-        if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, verdict == .changed)) return error.HostKeyRejected;
-        // 用户已确认主机密钥；known_hosts 不可写（服务用户没有 home、只读挂载）
-        // 只影响下次是否还要确认，不能因此阻断已经确认的连接。
-        appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca) catch |err|
-            std.debug.print("failed to write known_hosts: {t}\n", .{err});
-        return;
-    }
-
-    switch (verdict) {
-        .match => return,
+    const status = evaluateHostKey(io, alloc, files.items, name, port, c, cfg.strict);
+    const is_cert = c.host_ca.len > 0;
+    switch (status) {
+        .trusted => return,
         .revoked => return error.HostKeyRejected,
         .changed => {
-            if (cfg.strict == .no) return;
-            if (cfg.strict == .yes) return error.HostKeyChanged;
-            const fp = try keys.fingerprint(alloc, c.host_key);
+            if (cfg.strict == .yes) return if (is_cert) error.HostKeyRejected else error.HostKeyChanged;
+            const blob = if (is_cert) c.host_ca else c.host_key;
+            const fp = try keys.fingerprint(alloc, blob);
             defer alloc.free(fp);
-            if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, true)) return error.HostKeyChanged;
-            // 用户确认后必须把新 key 写回去，否则每次连接都会拿旧 key 比对，
-            // 永远弹“主机密钥已变化”。
-            replaceKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
-                std.debug.print("failed to update known_hosts: {t}\n", .{err});
-            return;
+            if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, true))
+                return if (is_cert) error.HostKeyRejected else error.HostKeyChanged;
+            if (is_cert) {
+                appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca) catch |err|
+                    std.debug.print("failed to write known_hosts: {t}\n", .{err});
+            } else {
+                // 用户确认后必须把新 key 写回去，否则每次连接都会拿旧 key 比对；
+                replaceKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
+                    std.debug.print("failed to update known_hosts: {t}\n", .{err});
+            }
         },
         .unknown => {
-            if (cfg.strict == .no) return;
             if (cfg.strict == .yes) return error.HostKeyRejected;
-            const fp = try keys.fingerprint(alloc, c.host_key);
+            // 证书首次信任写入 CA，因此展示给用户的是 CA 的指纹。
+            const blob = if (is_cert) c.host_ca else c.host_key;
+            const fp = try keys.fingerprint(alloc, blob);
             defer alloc.free(fp);
             if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, false)) return error.HostKeyRejected;
-            appendKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
-                std.debug.print("failed to write known_hosts: {t}\n", .{err});
-            return;
+            if (is_cert) {
+                appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca) catch |err|
+                    std.debug.print("failed to write known_hosts: {t}\n", .{err});
+            } else {
+                appendKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
+                    std.debug.print("failed to write known_hosts: {t}\n", .{err});
+            }
         },
     }
 }
@@ -528,6 +550,7 @@ fn authenticateIdentities(
 
     for (paths.items) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
+        defer std.crypto.secureZero(u8, data);
         const key = keys.parsePrivate(arena, data, null) catch |err| switch (err) {
             error.EncryptedPrivateKey => blk: {
                 const pass = prompt.passphrase(prompt.ctx, path) orelse continue;
@@ -599,30 +622,29 @@ fn sigAlgoForBlob(blob: []const u8) ?[]const u8 {
 }
 
 fn openTerminalWithCwd(c: *conn_mod.Conn, term: []const u8, cols: u16, rows: u16) !void {
-    // 远程 cwd 依赖 SFTP 读 pid 文件；服务器没开 sftp 子系统就直接报错。
-    const home = try c.sftpRealpath(".");
-    defer c.alloc.free(home);
+    // 远程 cwd 依赖 SFTP 读 pid 文件，但缺少 SFTP 不能阻断终端本身。
+    const home: ?[]u8 = c.sftpRealpath(".") catch null;
+    defer if (home) |h| c.alloc.free(h);
 
     var rand: [16]u8 = undefined;
     c.io.random(&rand);
     const hex = std.fmt.bytesToHex(rand, .lower);
-    const dir = try std.fmt.allocPrint(c.alloc, "{s}/.cache/my-tty", .{home});
-    defer c.alloc.free(dir);
-    const pid_path = try std.fmt.allocPrint(c.alloc, "{s}/{s}.pid", .{ dir, hex[0..] });
-    defer c.alloc.free(pid_path);
-
-    const dir_q = try shellQuote(c.alloc, dir);
-    defer c.alloc.free(dir_q);
-    const pid_q = try shellQuote(c.alloc, pid_path);
-    defer c.alloc.free(pid_q);
-
-    const cmd = try std.fmt.allocPrint(
+    const inner = try std.fmt.allocPrint(
         c.alloc,
-        "umask 077; d={s}; mkdir -p \"$d\" && chmod 700 \"$d\"; printf %s $$ > {s}; exec \"${{SHELL:-/bin/sh}}\" -l",
-        .{ dir_q, pid_q },
+        "umask 077; d=\"${{HOME:-/tmp}}/.cache/my-tty\"; mkdir -p \"$d\" && chmod 700 \"$d\"; printf %s $$ > \"$d/{s}.pid\"; exec \"${{SHELL:-/bin/sh}}\" -l",
+        .{hex[0..]},
     );
+    defer c.alloc.free(inner);
+    const quoted = try shellQuote(c.alloc, inner);
+    defer c.alloc.free(quoted);
+    // 外层统一用 sh -c：即使远端默认 shell 是 fish/csh，也按 POSIX 语法执行。
+    const cmd = try std.fmt.allocPrint(c.alloc, "sh -c {s}", .{quoted});
     defer c.alloc.free(cmd);
-    try c.setPidFile(pid_path);
+    if (home) |h| {
+        const pid_path = try std.fmt.allocPrint(c.alloc, "{s}/.cache/my-tty/{s}.pid", .{ h, hex[0..] });
+        defer c.alloc.free(pid_path);
+        try c.setPidFile(pid_path);
+    }
     try c.openTerminalExec(term, cols, rows, cmd);
 }
 
@@ -715,6 +737,7 @@ fn hasEncryptedIdentity(
     collectIdentityPaths(arena, io, alloc, environ, cfg, &paths) catch return false;
     for (paths.items) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
+        defer std.crypto.secureZero(u8, data);
         _ = keys.parsePrivate(arena, data, null) catch |err| switch (err) {
             error.EncryptedPrivateKey => return true,
             else => continue,
@@ -758,22 +781,11 @@ pub fn probe(
     };
 
     const name = cfg.host_key_alias orelse cfg.host_name;
-    const host_verdict = known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_key) catch .unknown;
-    if (c.host_ca.len > 0) {
-        if (host_verdict == .revoked or
-            (known_hosts.check(io, alloc, files.items, name, cfg.port, c.host_ca) catch .unknown) == .revoked)
-            return .revoked_host_key;
-        if (host_verdict != .match) {
-            const trusted = known_hosts.checkAuthority(io, alloc, files.items, name, cfg.port, c.host_ca) catch false;
-            if (!trusted and cfg.strict != .no) return .unknown_host_key;
-        }
-    } else {
-        switch (host_verdict) {
-            .match => {},
-            .unknown => if (cfg.strict != .no) return .unknown_host_key,
-            .changed => if (cfg.strict != .no) return .changed_host_key,
-            .revoked => return .revoked_host_key,
-        }
+    switch (evaluateHostKey(io, alloc, files.items, name, cfg.port, c, cfg.strict)) {
+        .trusted => {},
+        .unknown => return .unknown_host_key,
+        .changed => return .changed_host_key,
+        .revoked => return .revoked_host_key,
     }
 
     c.service() catch return .{ .failed = "认证服务不可用" };
@@ -785,7 +797,7 @@ pub fn probe(
         .password = undefined,
         .passphrase = noPassphrase,
     };
-    const authed = authenticate(io, alloc, environ, &cfg, c, cfg.user, password, probe_prompt, false) catch |err| switch (err) {
+    const authed = authenticate(io, alloc, environ, &cfg, c, cfg.user, password, probe_prompt, false, false) catch |err| switch (err) {
         error.PasswordChangeRequired => return .password_change_required,
         error.AuthPromptRequired => return if (encrypted_identity) .auth_prompt_required else .auth_interactive_required,
         else => return .{ .failed = "认证失败" },

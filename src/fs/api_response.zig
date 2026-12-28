@@ -115,7 +115,10 @@ pub fn failMapped(request: *http.Server.Request, alloc: Allocator, err: anyerror
         error.IsDir => fail(request, alloc, .conflict, "is_a_directory"),
         error.AccessDenied => fail(request, alloc, .forbidden, "access_denied"),
         error.OutOfMemory => fail(request, alloc, .internal_server_error, "out_of_memory"),
-        else => fail(request, alloc, .internal_server_error, "io_error"),
+        else => {
+            std.debug.print("fs io error: {t}\n", .{err});
+            return fail(request, alloc, .internal_server_error, "io_error");
+        },
     };
 }
 

@@ -2,8 +2,93 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const Dir = std.Io.Dir;
 const win = @import("platform/win.zig");
 const Waker = @import("platform/waker.zig").Waker;
+
+const conpty_version = "1.25.261109001";
+const conpty_dll_bytes = switch (builtin.cpu.arch) {
+    .x86_64 => @embedFile("win_conpty/x64/conpty.dll"),
+    .aarch64 => @embedFile("win_conpty/arm64/conpty.dll"),
+    else => @compileError("bundled ConPTY supports x86_64 and arm64 Windows"),
+};
+const openconsole_bytes = switch (builtin.cpu.arch) {
+    .x86_64 => @embedFile("win_conpty/x64/OpenConsole.exe"),
+    .aarch64 => @embedFile("win_conpty/arm64/OpenConsole.exe"),
+    else => @compileError("bundled ConPTY supports x86_64 and arm64 Windows"),
+};
+
+const CreatePseudoConsoleFn = *const fn (size: win.COORD, hInput: win.HANDLE, hOutput: win.HANDLE, dwFlags: win.DWORD, phPC: *win.HPCON) callconv(.winapi) win.HRESULT;
+const ResizePseudoConsoleFn = *const fn (hPC: win.HPCON, size: win.COORD) callconv(.winapi) win.HRESULT;
+const ClosePseudoConsoleFn = *const fn (hPC: win.HPCON) callconv(.winapi) void;
+
+var conpty_mutex: Io.Mutex = .init;
+var conpty_loaded = false;
+var conpty_create: ?CreatePseudoConsoleFn = null;
+var conpty_resize: ?ResizePseudoConsoleFn = null;
+var conpty_close: ?ClosePseudoConsoleFn = null;
+
+fn installFile(io: Io, gpa: std.mem.Allocator, dir: []const u8, name: []const u8, bytes: []const u8) !void {
+    const path = try std.fs.path.join(gpa, &.{ dir, name });
+    defer gpa.free(path);
+    const replace = if (Dir.cwd().statFile(io, path, .{})) |_| blk: {
+        const existing = Dir.cwd().readFileAlloc(io, path, gpa, .limited(bytes.len)) catch break :blk true;
+        defer gpa.free(existing);
+        if (std.mem.eql(u8, existing, bytes)) return;
+        break :blk true;
+    } else |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+    var atomic = try Dir.cwd().createFileAtomic(io, path, .{ .replace = replace });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, bytes);
+    if (replace) {
+        try atomic.replace(io);
+    } else {
+        atomic.link(io) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+    }
+}
+
+fn ensureConpty(io: Io, gpa: std.mem.Allocator) !void {
+    conpty_mutex.lockUncancelable(io);
+    defer conpty_mutex.unlock(io);
+    if (conpty_loaded) return;
+
+    var local_buf: [std.fs.max_path_bytes]u16 = undefined;
+    const local_w = envVar("LOCALAPPDATA", &local_buf) orelse envVar("TEMP", &local_buf) orelse
+        return error.NoConptyDirectory;
+    const local = try std.unicode.wtf16LeToWtf8Alloc(gpa, local_w);
+    defer gpa.free(local);
+    const arch_name = switch (builtin.cpu.arch) {
+        .x86_64 => "x64",
+        .aarch64 => "arm64",
+        else => "unknown",
+    };
+    const dir_name = try std.fmt.allocPrint(gpa, "conpty-{s}-{s}", .{ conpty_version, arch_name });
+    defer gpa.free(dir_name);
+    const dir = try std.fs.path.join(gpa, &.{ local, "my-tty", dir_name });
+    defer gpa.free(dir);
+    try Dir.cwd().createDirPath(io, dir);
+    try installFile(io, gpa, dir, "conpty.dll", conpty_dll_bytes);
+    try installFile(io, gpa, dir, "OpenConsole.exe", openconsole_bytes);
+
+    const dll_path = try std.fs.path.join(gpa, &.{ dir, "conpty.dll" });
+    defer gpa.free(dll_path);
+    const dll_w = try std.unicode.utf8ToUtf16LeAllocZ(gpa, dll_path);
+    defer gpa.free(dll_w);
+    const module = win.LoadLibraryExW(dll_w.ptr, null, 0) orelse return error.ConptyLoadFailed;
+    const proc_create = win.GetProcAddress(module, "ConptyCreatePseudoConsole") orelse return error.ConptyLoadFailed;
+    const proc_resize = win.GetProcAddress(module, "ConptyResizePseudoConsole") orelse return error.ConptyLoadFailed;
+    const proc_close = win.GetProcAddress(module, "ConptyClosePseudoConsole") orelse return error.ConptyLoadFailed;
+    conpty_create = @ptrCast(@alignCast(proc_create));
+    conpty_resize = @ptrCast(@alignCast(proc_resize));
+    conpty_close = @ptrCast(@alignCast(proc_close));
+    conpty_loaded = true;
+}
 
 pub const ProcessId = i64;
 
@@ -277,14 +362,18 @@ fn buildEnvironmentBlock(alloc: std.mem.Allocator, shell: []const u8, home: []co
 }
 
 pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty {
+    ensureConpty(io, gpa) catch |err| {
+        std.debug.print("conpty init failed: {t}\n", .{err});
+        return error.OpenPtyFailed;
+    };
     var input_read: win.HANDLE = undefined;
     var input_write: win.HANDLE = undefined;
     var output_read: win.HANDLE = undefined;
     var output_write: win.HANDLE = undefined;
-    pipePair(&input_read, &input_write) catch return error.OpenPtyFailed;
+    pipePair(&input_read, &input_write) catch return error.SystemResources;
     errdefer win.CloseHandle(input_read);
     errdefer win.CloseHandle(input_write);
-    pipePair(&output_read, &output_write) catch return error.OpenPtyFailed;
+    pipePair(&output_read, &output_write) catch return error.SystemResources;
     errdefer win.CloseHandle(output_read);
     errdefer win.CloseHandle(output_write);
 
@@ -293,9 +382,9 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
         .X = @intCast(@min(opts.cols, std.math.maxInt(i16))),
         .Y = @intCast(@min(opts.rows, std.math.maxInt(i16))),
     };
-    const hr = win.CreatePseudoConsole(size, input_read, output_write, 0, &hpc);
+    const hr = conpty_create.?(size, input_read, output_write, 0, &hpc);
     if (hr < 0) return error.OpenPtyFailed;
-    errdefer win.ClosePseudoConsole(hpc);
+    errdefer closePseudoConsole(hpc);
 
     const cmd = buildCommandLine(gpa, opts) catch |err| return err;
     defer gpa.free(cmd);
@@ -356,13 +445,24 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
     var job: ?win.HANDLE = null;
     if (win.CreateJobObjectW(null, null)) |j| {
         if (win.AssignProcessToJobObject(j, pi.hProcess).toBool()) {
+            var info = std.mem.zeroes(win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+            info.BasicLimitInformation.LimitFlags = win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            _ = win.SetInformationJobObject(
+                j,
+                win.JobObjectExtendedLimitInformation,
+                @ptrCast(&info),
+                @sizeOf(win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+            );
             job = j;
         } else {
+            std.debug.print("AssignProcessToJobObject failed: {d}\n", .{@backingInt(win.GetLastError())});
             win.CloseHandle(j);
         }
     }
     errdefer if (job) |j| win.CloseHandle(j);
 
+    const is_powershell = opts.argv == null and isPowerShellShell(opts.shell);
+    if (is_powershell and pi.dwProcessId != 0) deletePowerShellCwd(pi.dwProcessId);
     _ = win.ResumeThread(pi.hThread);
     win.CloseHandle(pi.hThread);
     win.CloseHandle(input_read);
@@ -377,7 +477,7 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
             .process = pi.hProcess,
             .job = job,
             .pid = pi.dwProcessId,
-            .powershell = opts.argv == null and isPowerShellShell(opts.shell),
+            .powershell = is_powershell,
         },
         .child = @intCast(pi.dwProcessId),
     };
@@ -388,23 +488,87 @@ pub fn isValid(handle: Handle) bool {
 }
 
 pub fn resize(handle: Handle, cols: u16, rows: u16) void {
+    if (cols < 2 or rows < 1) return;
     if (handle.hpc) |hpc| {
-        _ = win.ResizePseudoConsole(hpc, .{
-            .X = @intCast(@min(cols, std.math.maxInt(i16))),
-            .Y = @intCast(@min(rows, std.math.maxInt(i16))),
-        });
+        if (conpty_resize) |resize_console| {
+            _ = resize_console(hpc, .{
+                .X = @intCast(@min(cols, std.math.maxInt(i16))),
+                .Y = @intCast(@min(rows, std.math.maxInt(i16))),
+            });
+        }
     }
+}
+
+const WriteWatch = struct {
+    event: win.HANDLE,
+    thread: win.HANDLE,
+    timed_out: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+fn writeWatch(watch: *WriteWatch) void {
+    if (win.WaitForSingleObject(watch.event, 10_000) == win.WAIT_TIMEOUT) {
+        watch.timed_out.store(true, .release);
+        _ = win.CancelSynchronousIo(watch.thread);
+    }
+}
+
+fn writeChunk(handle: Handle, ptr: [*]const u8, len: usize) !void {
+    var written: win.DWORD = 0;
+    var thread: ?win.HANDLE = null;
+    var event: ?win.HANDLE = null;
+    var watch: WriteWatch = undefined;
+    var watcher: ?std.Thread = null;
+    if (len > 4096) {
+        var thread_handle: win.HANDLE = undefined;
+        if (win.DuplicateHandle(win.GetCurrentProcess(), win.GetCurrentThread(), win.GetCurrentProcess(), &thread_handle, 0, .FALSE, win.DUPLICATE_SAME_ACCESS).toBool()) {
+            thread = thread_handle;
+        }
+        if (thread != null) {
+            event = win.CreateEventW(null, .TRUE, .FALSE, null) orelse null;
+            if (event == null) {
+                win.CloseHandle(thread.?);
+                thread = null;
+            }
+        }
+        if (thread != null and event != null) {
+            watch = .{ .event = event.?, .thread = thread.? };
+            watcher = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, writeWatch, .{&watch}) catch null;
+            if (watcher == null) {
+                win.CloseHandle(event.?);
+                win.CloseHandle(thread.?);
+                event = null;
+                thread = null;
+            }
+        }
+    }
+    const ok = win.WriteFile(handle.write, ptr, @intCast(len), &written, null).toBool();
+    const timed_out = if (watcher != null) watch.timed_out.load(.acquire) else false;
+    if (watcher) |t| {
+        if (event) |ev| _ = win.SetEvent(ev);
+        t.join();
+    }
+    if (event) |ev| win.CloseHandle(ev);
+    if (thread) |th| win.CloseHandle(th);
+    if (!ok) return if (timed_out) error.WriteTimeout else error.WriteFailed;
+    if (written == 0) return error.WriteFailed;
 }
 
 pub fn writeAll(handle: Handle, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
-        var written: win.DWORD = 0;
-        const n: usize = @min(data.len - off, std.math.maxInt(win.DWORD));
-        if (!win.WriteFile(handle.write, data[off..].ptr, @intCast(n), &written, null).toBool())
-            return error.WriteFailed;
-        if (written == 0) return error.WriteFailed;
-        off += written;
+        const remaining = data.len - off;
+        // 大块输入才需要可取消：小写入不会填满管道缓冲。
+        if (remaining <= 4096) {
+            var written: win.DWORD = 0;
+            if (!win.WriteFile(handle.write, data[off..].ptr, @intCast(remaining), &written, null).toBool())
+                return error.WriteFailed;
+            if (written == 0) return error.WriteFailed;
+            off += written;
+            continue;
+        }
+        const n: usize = @min(remaining, @as(usize, std.math.maxInt(win.DWORD)));
+        try writeChunk(handle, data[off..].ptr, n);
+        off += n;
     }
 }
 
@@ -439,13 +603,6 @@ pub fn readBlocking(handle: Handle, buf: []u8) !usize {
 }
 
 pub fn hasMoreReadable(handle: Handle) bool {
-    var avail: win.DWORD = 0;
-    peekAvailable(handle.read, &avail) catch return false;
-    return avail > 0;
-}
-
-pub fn waitReadable(handle: Handle, timeout_ms: i32) bool {
-    _ = timeout_ms;
     var avail: win.DWORD = 0;
     peekAvailable(handle.read, &avail) catch return false;
     return avail > 0;
@@ -496,7 +653,7 @@ pub fn releaseHandle(handle: Handle, child: ProcessId) void {
     // 避免没有读端时 ClosePseudoConsole 阻塞在未刷出的终端输出上。
     win.CloseHandle(handle.read);
     win.CloseHandle(handle.write);
-    if (handle.hpc) |h| win.ClosePseudoConsole(h);
+    if (handle.hpc) |h| closePseudoConsole(h);
     if (handle.process) |p| {
         _ = win.WaitForSingleObject(p, 5000);
         win.CloseHandle(p);
@@ -505,7 +662,7 @@ pub fn releaseHandle(handle: Handle, child: ProcessId) void {
 }
 
 pub fn closePseudoConsole(hpc: win.HPCON) void {
-    win.ClosePseudoConsole(hpc);
+    if (conpty_close) |close_console| close_console(hpc);
 }
 
 pub fn closeHandle(handle: Handle) void {
@@ -570,17 +727,45 @@ fn toVirtualPath(utf8: []const u8, buf: []u8) ?usize {
 /// 把 shell 报出的绝对路径解析成磁盘上的真实大小写（GetLongPathNameW），
 /// 再转成虚拟路径。Windows 文件树按实际目录名显示，shell 里 `cd c:\windows`
 /// 保留输入大小写时也能对上 C:/Windows。
+threadlocal var cwd_cache_raw: [std.fs.max_path_bytes]u8 = undefined;
+threadlocal var cwd_cache_raw_len: usize = 0;
+threadlocal var cwd_cache_out: [std.fs.max_path_bytes]u8 = undefined;
+threadlocal var cwd_cache_out_len: usize = 0;
+
 fn canonicalVirtualPath(raw_utf8: []const u8, buf: []u8) ?usize {
+    // 输出 cwd 时每 100ms 轮询一次；网络目录上的 GetLongPathNameW 可能阻塞，
+    // 路径未变时直接用本线程上一次的结果。
+    if (raw_utf8.len <= cwd_cache_raw.len and
+        raw_utf8.len == cwd_cache_raw_len and
+        std.mem.eql(u8, cwd_cache_raw[0..raw_utf8.len], raw_utf8))
+    {
+        const n = @min(cwd_cache_out_len, buf.len);
+        @memcpy(buf[0..n], cwd_cache_out[0..n]);
+        return n;
+    }
     var raw_w: [std.fs.max_path_bytes]u16 = undefined;
-    const raw_len = std.unicode.utf8ToUtf16Le(&raw_w, raw_utf8) catch return toVirtualPath(raw_utf8, buf);
-    if (raw_len >= raw_w.len) return toVirtualPath(raw_utf8, buf);
-    raw_w[raw_len] = 0;
-    var long_w: [std.fs.max_path_bytes]u16 = undefined;
-    const n = win.GetLongPathNameW(raw_w[0..raw_len :0].ptr, &long_w, @intCast(long_w.len));
-    const chosen_w = if (n > 0 and n < long_w.len) long_w[0..@intCast(n)] else raw_w[0..raw_len];
-    var utf8_buf: [3 * std.fs.max_path_bytes]u8 = undefined;
-    const n8 = std.unicode.wtf16LeToWtf8(&utf8_buf, chosen_w);
-    return toVirtualPath(utf8_buf[0..n8], buf);
+    var n: ?usize = null;
+    if (std.unicode.utf8ToUtf16Le(&raw_w, raw_utf8)) |raw_len| {
+        if (raw_len < raw_w.len) {
+            raw_w[raw_len] = 0;
+            var long_w: [std.fs.max_path_bytes]u16 = undefined;
+            const got = win.GetLongPathNameW(raw_w[0..raw_len :0].ptr, &long_w, @intCast(long_w.len));
+            const chosen_w = if (got > 0 and got < long_w.len) long_w[0..@intCast(got)] else raw_w[0..raw_len];
+            var utf8_buf: [3 * std.fs.max_path_bytes]u8 = undefined;
+            const n8 = std.unicode.wtf16LeToWtf8(&utf8_buf, chosen_w);
+            n = toVirtualPath(utf8_buf[0..n8], buf);
+        }
+    } else |_| {}
+    if (n == null) n = toVirtualPath(raw_utf8, buf);
+    if (n) |len| {
+        if (raw_utf8.len <= cwd_cache_raw.len and len <= cwd_cache_out.len) {
+            @memcpy(cwd_cache_raw[0..raw_utf8.len], raw_utf8);
+            cwd_cache_raw_len = raw_utf8.len;
+            @memcpy(cwd_cache_out[0..len], buf[0..len]);
+            cwd_cache_out_len = len;
+        }
+    }
+    return n;
 }
 
 fn powershellSidecarPath(alloc: std.mem.Allocator, pid: u32) ![]u8 {
@@ -634,7 +819,9 @@ pub fn readCwd(io: Io, handle: Handle, child: ProcessId, buf: []u8) ?usize {
     const st = win.NtQueryInformationProcess(process, 0, &pbi, @sizeOf(win.PROCESS_BASIC_INFORMATION), null);
     if (st != .SUCCESS) return null;
     const peb = pbi.PebBaseAddress orelse return null;
-    const is64 = @sizeOf(usize) == 8;
+    var wow64: win.BOOL = .FALSE;
+    const child32 = win.IsWow64Process(process, &wow64).toBool() and wow64.toBool();
+    const is64 = @sizeOf(usize) == 8 and !child32;
     const params_off: usize = if (is64) 0x20 else 0x10;
     const curdir_off: usize = if (is64) 0x38 else 0x24;
     const buffer_off: usize = if (is64) 0x40 else 0x28;

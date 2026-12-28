@@ -4,7 +4,13 @@
 |---|---|---|---|
 | `JetBrainsMono-Regular.woff2` | JetBrains Mono v2.304，完整字体 | SIL OFL 1.1（`OFL.txt`） | 约 82 KB |
 | `JetBrainsMonoNerdFontMono.woff2` | JetBrainsMono Nerd Font Mono v3.4.0，完整字体 | SIL OFL 1.1（`LICENSE.NerdFonts.txt`） | 约 975 KB |
-| `JuliaMono-Regular.woff2` | JuliaMono，完整字体 | SIL OFL 1.1（`LICENSE.JuliaMono.txt`） | 约 995 KB |
+| `JuliaMono-Regular.woff2` | JuliaMono（字体元数据 version 4129），完整字体 | SIL OFL 1.1（`LICENSE.JuliaMono.txt`） | 约 995 KB |
+
+SHA-256：
+
+- `JetBrainsMono-Regular.woff2`: `75ffddf831d3ad71189c53dfde769a6532a9d9e12be1a58e3981ac8faa3ee708`
+- `JetBrainsMonoNerdFontMono.woff2`: `d4579739549132a24040fadca76975c4c9c9b00dc13e2a47f561e4bf1a276431`
+- `JuliaMono-Regular.woff2`: `62b9cdb2a33750bff202be0714610901fe50c9b200e29b8a6d0e2229cda4ee55`
 
 ## 为什么有三套
 

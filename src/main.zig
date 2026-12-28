@@ -63,6 +63,7 @@ fn argsContain(args: []const [:0]const u8, needle: []const u8) bool {
 fn describe(err: config.Config.ParseError) []const u8 {
     return switch (err) {
         error.UnknownArgument => "unknown argument",
+        error.MissingValue => "option requires a value",
         error.InvalidPort => "invalid port",
         error.InvalidNumber => "invalid number (expected a non-negative integer)",
         error.InvalidHost => "listen host must be an IPv4 literal",

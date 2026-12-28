@@ -1,75 +1,24 @@
-import { MAX_PANES, clampFont, interruptBtn, keysBar, statusEl, store } from "./app-state.js";
-import { started } from "./authentication.js";
+import { t } from "./i18n.js";
+import { MAX_PANES, clampFont, store } from "./app-state.js";
+import { started } from "./auth-state.js";
 import { copyText } from "./clipboard.js";
-import { cwdSyncEnabled, syncFilesToCwd } from "./file-browser.js";
 import { fitPane, layout } from "./pane-layout.js";
-import { setFileSource } from "./file-source.js";
-import { activateTab, activeTab, closeTab, tabs } from "./tab-bar.js";
+import { activePane, activeTab, clearPanes, cwdSyncEnabled, hooks, panes, saveSessions, setActivePane, setPanes, setPaneStatus, syncFileSource, tabs, updateSummary } from "./state.js";
+import { positionPaneBar, startPaneBarDrag } from "./pane-bar.js";
 import { connectPane, sendInput, sendResize, stopHeartbeat } from "./terminal-connection.js";
 import { closePaneSearch, openPaneSearch, runPaneSearch } from "./terminal-search.js";
 import { currentMinContrast, currentTerminalTheme, theme } from "./theme.js";
 
-export let panes = [];
-export let activePane = null;
-// 终端内悬浮状态栏的位置（0..1，按可移动空间归一化），所有分屏共用。
-let paneBarPos = (() => {
-  try {
-    const v = JSON.parse(store.get("myttty.paneBar") || "null");
-    if (!v || !Number.isFinite(v.x) || !Number.isFinite(v.y)) return { x: 1, y: 0 };
-    return { x: Math.min(1, Math.max(0, v.x)), y: Math.min(1, Math.max(0, v.y)) };
-  } catch (_) {
-    return { x: 1, y: 0 };
-  }
-})();
 export let fontsize = clampFont(parseInt(store.get("myttty.fontsize") || "14", 10) || 14);
 
-/// 切标签时由 tab-bar 调用：只在这里改 panes/activePane。
-export function switchPanes(tab) {
-  panes = tab ? tab.panes : [];
-  activePane = tab
-    ? tab.activePane && tab.panes.includes(tab.activePane)
-      ? tab.activePane
-      : tab.panes[tab.panes.length - 1] || null
-    : null;
-}
-
-/// 文件面板跟随当前分屏：远程分屏（已完成握手）操作远程文件，其余操作本地。
-export function syncFileSource() {
-  const pane = activePane;
-  // 恢复出来的远程会话要等 WebSocket 确认存活后再绑定文件源，否则会拿旧会话 id 去请求。
-  if (pane && pane.remoteTarget && pane.sessionId && pane.alive) {
-    setFileSource({ kind: "ssh", conn: pane.sessionId, path: pane.cwd || "" });
-  } else {
-    setFileSource({ kind: "local" });
-  }
-}
-
-export function captureActivePane(tab) {
-  if (tab && tab.kind === "terminal") tab.activePane = activePane;
-}
-
-/// 恢复保存的标签页时使用：按索引取回 activePane，越界或未保存时落到最后一个分屏。
-export function restoreActivePane(tab, index) {
-  if (!tab) return;
-  const i = Number.isInteger(index) ? index : tab.panes.length - 1;
-  tab.activePane = tab.panes[Math.min(Math.max(i, 0), tab.panes.length - 1)] || null;
-}
-
-export function clearPanes() {
-  panes = [];
-  activePane = null;
-}
-
-export function createPane(initialSession = "", tab = activeTab, remoteTarget = "", remotePassword = undefined) {
-  if (!tab || tab.panes.length >= MAX_PANES) return;
-
+function createPaneDom() {
   const el = document.createElement("section");
   el.className = "pane";
   el.innerHTML = `
     <div class="pane-bar">
       <span class="pane-grip" title="拖动调整位置" aria-hidden="true"></span>
       <span class="pane-dot"></span>
-      <span class="pane-status">连接中…</span>
+      <span class="pane-status" role="button" tabindex="0">连接中…</span>
       <button class="pane-search-toggle" type="button" title="搜索当前分屏" aria-label="搜索当前分屏" aria-expanded="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="3.5"/><path d="M9.6 9.6 13 13"/></svg></button>
       <div class="pane-search" hidden>
         <input class="pane-search-input" type="text" placeholder="搜索" autocomplete="off" spellcheck="false" aria-label="搜索当前分屏" />
@@ -81,7 +30,6 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
       <button class="pane-close" type="button" title="关闭此分屏" aria-label="关闭此分屏"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg></button>
     </div>
     <div class="pane-term"></div>`;
-  tab.el.appendChild(el);
 
   const termEl = el.querySelector(".pane-term");
   const bar = el.querySelector(".pane-bar");
@@ -92,6 +40,15 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
   const searchInput = bar.querySelector(".pane-search-input");
   const searchStatus = bar.querySelector(".pane-search-status");
 
+
+  return { el, termEl, bar, status, dot, searchToggle, searchBox, searchInput, searchStatus };
+}
+
+function createTerminal(termEl) {
+  if (typeof Terminal !== "function") {
+    console.error(t("xterm.js 未加载"));
+    return null;
+  }
   const term = new Terminal({
     cursorBlink: true,
     cursorStyle: "block",
@@ -104,11 +61,17 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     minimumContrastRatio: currentMinContrast(),
     theme: currentTerminalTheme(),
   });
+  if (!term._core || !term._core._renderService || !term._core._compositionHelper) {
+    console.warn("xterm private API mismatch");
+  }
   const search = new SearchAddon.SearchAddon();
   term.loadAddon(search);
   term.loadAddon(new WebLinksAddon.WebLinksAddon());
   term.open(termEl);
+  return { term, search };
+}
 
+function attachTouchScroll(termEl, term) {
   // xterm 的 DOM renderer 把 .xterm-screen 和 .xterm-viewport 放在同一层，
   // 触摸落在 screen 上不会滚动 viewport。把单指纵向拖动换算成滚动。
   let touchY = 0;
@@ -159,6 +122,9 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     { passive: false }
   );
 
+}
+
+function attachInputHandling(termEl, term) {
   // 一个字符只能有一个发送者。
   //
   // 键盘事件（keydown/keypress）正常时 xterm 已经发过字符；随后浏览器可能再派发
@@ -173,18 +139,6 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
   if (helperTextarea && term._core) {
     const core = term._core;
     const composing = () => Boolean(core._compositionHelper?.isComposing);
-
-    // TUI 应用经常隐藏终端光标，并把光标停在最后一行行尾；IME 预编辑层
-    // 仍会按这个光标坐标渲染，长拼音就会冲出终端右边界被裁掉。每次
-    // composition 布局更新后把它和输入锚点一起左移到可见区域内。
-    const compositionHelper = core._compositionHelper;
-    if (compositionHelper) {
-      const updateComposition = compositionHelper.updateCompositionElements.bind(compositionHelper);
-      compositionHelper.updateCompositionElements = (force) => {
-        updateComposition(force);
-        keepCompositionInView(term, termEl);
-      };
-    }
 
     // 键盘路径在这一键里实际发出的数据。
     let keyEventActive = false;
@@ -342,6 +296,18 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
     }
   }
 
+}
+
+export function createPane(initialSession = "", tab = activeTab, remoteTarget = "", remotePassword = undefined) {
+  if (!tab || tab.panes.length >= MAX_PANES) return;
+
+  const { el, termEl, bar, status, dot, searchToggle, searchBox, searchInput, searchStatus } = createPaneDom();
+  tab.el.appendChild(el);
+  const created = createTerminal(termEl);
+  if (!created) return;
+  const { term, search } = created;
+  attachTouchScroll(termEl, term);
+  attachInputHandling(termEl, term);
   const pane = {
     el,
     tab,
@@ -383,14 +349,13 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
   };
   tab.panes.push(pane);
   tab.activePane = pane;
-  if (tab === activeTab) panes = tab.panes;
+  if (tab === activeTab) setPanes(tab.panes);
   if (remoteTarget) {
     tab.label.textContent = remoteTarget;
-    tab.label.title = `远程 ${remoteTarget}`;
+    tab.label.title = t(`远程 {0}`, [remoteTarget]);
   }
 
   term.attachCustomKeyEventHandler((event) => handleTermKey(event, pane));
-  term.attachCustomWheelEventHandler((event) => handleWheel(event, pane));
   term.onData((data) => sendInput(pane, data));
   term.onResize(() => sendResize(pane));
 
@@ -429,6 +394,11 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
   status.addEventListener("click", () => {
     if (!pane.alive && pane.reconnect) pane.reconnect();
   });
+  status.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    ev.preventDefault();
+    if (!pane.alive && pane.reconnect) pane.reconnect();
+  });
 
   // 先把网格布局落到 DOM，connectPane 里的 fitPane 才能量到真实分屏尺寸，
   // 新会话直接按该尺寸创建 PTY。
@@ -441,12 +411,12 @@ export function createPane(initialSession = "", tab = activeTab, remoteTarget = 
 
 function focusPane(pane) {
   if (!pane) return;
-  if (pane.tab && pane.tab !== activeTab) activateTab(pane.tab);
-  activePane = pane;
+  if (pane.tab && pane.tab !== activeTab) hooks.activateTab?.(pane.tab);
+  setActivePane(pane);
   if (pane.tab) pane.tab.activePane = pane;
   for (const p of panes) p.el.classList.toggle("active", p === pane);
   syncFileSource();
-  if (cwdSyncEnabled && pane.cwd) syncFilesToCwd(pane.cwd);
+  if (cwdSyncEnabled && pane.cwd) hooks.syncFilesToCwd?.(pane.cwd);
   pane.term.focus();
 }
 
@@ -485,7 +455,7 @@ export function removePane(pane, respawn = true) {
 
   if (tab && tab.activePane === pane) tab.activePane = null;
   if (tab === activeTab && activePane === pane) {
-    activePane = list[Math.min(idx, list.length - 1)] || null;
+    setActivePane(list[Math.min(idx, list.length - 1)] || null);
     if (tab) tab.activePane = activePane;
     if (activePane) focusPane(activePane);
     else for (const p of panes) p.el.classList.remove("active");
@@ -495,7 +465,7 @@ export function removePane(pane, respawn = true) {
   saveSessions();
   if (list.length === 0) {
     if (respawn && started && tab) {
-      if (closing_remote) closeTab(tab);
+      if (closing_remote) hooks.closeTab?.(tab);
       else createPane("", tab);
     }
   } else if (tab === activeTab) {
@@ -504,173 +474,9 @@ export function removePane(pane, respawn = true) {
   if (tab === activeTab) updateSummary();
 }
 
-export function saveSessions() {
-  try {
-    // 只持久化终端标签；文件编辑标签不恢复内容，刷新后重新打开即可。
-    const termTabs = tabs.filter((t) => t.kind === "terminal");
-    sessionStorage.setItem(
-      "myttty.tabs",
-      JSON.stringify({
-        active: Math.max(0, termTabs.indexOf(activeTab)),
-        tabs: termTabs.map((t) => ({
-          x: t.splitX,
-          y: t.splitY,
-          a: Math.max(0, t.panes.indexOf(t.activePane)),
-          s: t.panes.map((p) => p.sessionId || ""),
-          r: t.panes.map((p) => p.remoteTarget || ""),
-        })),
-      })
-    );
-  } catch (_) {}
-}
-
-export function markAuthStopped() {
-  for (const t of tabs) for (const p of t.panes) p.authStopped = true;
-}
-export function positionPaneBar(pane) {
-  const bar = pane.bar;
-  if (!bar || !pane.el.isConnected) return;
-  const w = pane.el.clientWidth;
-  const h = pane.el.clientHeight;
-  const bw = bar.offsetWidth;
-  const bh = bar.offsetHeight;
-  if (!w || !h || !bw || !bh) return;
-  // 状态栏位置按“可移动空间”归一化（0..1），窗口/分屏尺寸变化后仍然成立。
-  const maxX = Math.max(0, w - bw - 6);
-  const maxY = Math.max(0, h - bh - 6);
-  const x = Math.min(maxX, Math.max(0, paneBarPos.x * maxX));
-  const y = Math.min(maxY, Math.max(0, paneBarPos.y * maxY));
-  bar.style.left = `${Math.round(x)}px`;
-  bar.style.top = `${Math.round(y)}px`;
-  bar.style.right = "auto";
-}
-
-function startPaneBarDrag(ev, pane) {
-  if (ev.button !== 0 || !pane.bar) return;
-  // 触摸布局里状态栏固定在 pane 顶部（position: static），不需要也不能拖。
-  if (getComputedStyle(pane.bar).position === "static") return;
-  const handle = ev.currentTarget;
-  const bar = pane.bar;
-  const pr = pane.el.getBoundingClientRect();
-  const br = bar.getBoundingClientRect();
-  const grabX = ev.clientX - br.left;
-  const grabY = ev.clientY - br.top;
-  let moved = false;
-
-  const move = (e) => {
-    if (!moved && Math.hypot(e.clientX - ev.clientX, e.clientY - ev.clientY) < 3) return;
-    moved = true;
-    bar.classList.add("dragging");
-    const maxX = Math.max(0, pr.width - bar.offsetWidth - 6);
-    const maxY = Math.max(0, pr.height - bar.offsetHeight - 6);
-    const left = Math.min(maxX, Math.max(0, e.clientX - pr.left - grabX));
-    const top = Math.min(maxY, Math.max(0, e.clientY - pr.top - grabY));
-    bar.style.left = `${Math.round(left)}px`;
-    bar.style.top = `${Math.round(top)}px`;
-    bar.style.right = "auto";
-    paneBarPos = { x: maxX ? left / maxX : 0, y: maxY ? top / maxY : 0 };
-  };
-  const up = () => {
-    handle.removeEventListener("pointermove", move);
-    handle.removeEventListener("pointerup", up);
-    handle.removeEventListener("pointercancel", up);
-    bar.classList.remove("dragging");
-    try {
-      handle.releasePointerCapture(ev.pointerId);
-    } catch (_) {}
-    if (!moved) return;
-    store.set("myttty.paneBar", JSON.stringify(paneBarPos));
-    for (const t of tabs) {
-      for (const p of t.panes) positionPaneBar(p);
-    }
-  };
-
-  try {
-    handle.setPointerCapture(ev.pointerId);
-  } catch (_) {}
-  handle.addEventListener("pointermove", move);
-  handle.addEventListener("pointerup", up);
-  handle.addEventListener("pointercancel", up);
-}
-
-export function setPaneStatus(pane, text, kind) {
-  pane.status.textContent = text;
-  pane.status.className = `pane-status ${kind || ""}`;
-  pane.dot.className = `pane-dot ${kind || ""}`;
-  // 悬浮标题栏默认隐藏；出错时常驻，方便点击重连/关闭。
-  pane.bar.classList.toggle("attention", kind === "error");
-  positionPaneBar(pane);
-  if (pane.tab) {
-    pane.tab.btn.classList.toggle(
-      "down",
-      pane.tab.panes.some((p) => p.status.classList.contains("error"))
-    );
-  }
-  updateSummary();
-}
-
-export function updateSummary() {
-  if (activeTab && activeTab.kind === "editor") {
-    const ed = activeTab.editor;
-    keysBar.hidden = true;
-    interruptBtn.disabled = true;
-    statusEl.textContent = ed ? (ed.dirty ? `${ed.name} · 未保存` : ed.name) : "文件";
-    statusEl.title = ed ? ed.path : "";
-    statusEl.className = ed && ed.dirty ? "pending" : "";
-    return;
-  }
-  keysBar.hidden = false;
-  interruptBtn.disabled = false;
-  const total = panes.length;
-  const alive = panes.filter((p) => p.alive).length;
-  // 全部正常时只显示“已连接”；只有分屏掉线时才显示 alive/total，
-  // 避免出现 1/1、2/2 这种没有信息量的分数。
-  statusEl.textContent =
-    total === 0 ? "无会话" : alive === total ? "已连接" : `${alive}/${total} 已连接`;
-  statusEl.title = statusEl.textContent;
-  statusEl.className = alive === total && total > 0 ? "ok" : total ? "pending" : "";
-}
-
 function consumeKey(event) {
   event.preventDefault();
   event.stopPropagation();
-}
-
-// Windows ConPTY 会吞掉 TUI 写出的鼠标追踪模式，xterm 因此以为应用没有
-// 开启鼠标上报，把滚轮降级成上下箭头（在 pi 这类全屏 TUI 中变成翻输入历史）。
-// 直接在 alt screen 里把滚轮作为 SGR 鼠标滚轮上报发给应用。
-function handleWheel(event, pane) {
-  if (!pane.windows || event.deltaY === 0) return true;
-  if (pane.term.buffer.active.type !== "alternate") return true;
-  if (pane.term.modes.mouseTrackingMode !== "none") return true;
-  const screen = pane.termEl.querySelector(".xterm-screen");
-  if (!screen) return true;
-  const rect = screen.getBoundingClientRect();
-  if (!rect.width || !rect.height) return true;
-  const col = Math.min(
-    pane.term.cols,
-    Math.max(1, Math.floor(((event.clientX - rect.left) / rect.width) * pane.term.cols) + 1)
-  );
-  const row = Math.min(
-    pane.term.rows,
-    Math.max(1, Math.floor(((event.clientY - rect.top) / rect.height) * pane.term.rows) + 1)
-  );
-  sendInput(pane, `\x1b[<${event.deltaY < 0 ? 64 : 65};${col};${row}M`);
-  consumeKey(event);
-  return false;
-}
-
-function keepCompositionInView(term, termEl) {
-  const helper = term._core && term._core._compositionHelper;
-  if (!helper || !helper.isComposing) return;
-  const view = termEl.querySelector(".composition-view");
-  const screen = term.element && term.element.querySelector(".xterm-screen");
-  if (!view || !view.classList.contains("active") || !screen) return;
-  const maxLeft = Math.max(0, screen.getBoundingClientRect().width - view.getBoundingClientRect().width);
-  const left = parseFloat(view.style.left);
-  if (!Number.isFinite(left) || left <= maxLeft) return;
-  view.style.left = `${maxLeft}px`;
-  if (term.textarea) term.textarea.style.left = `${maxLeft}px`;
 }
 
 // 可打印字符（不含 Ctrl/Alt/Meta 和功能键）。IME 组合期间也返回 true：

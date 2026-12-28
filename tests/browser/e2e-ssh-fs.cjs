@@ -75,6 +75,21 @@ const BASE = "http://127.0.0.1:8099";
   });
 
   console.log(JSON.stringify(result, null, 2));
-  console.log("page errors:", errors);
+  const checks = [
+    [result.listOk, "list returns entries"],
+    [result.listCount > 0, "remote directory is not empty"],
+    [typeof result.readPath === "string", "read returns a path"],
+    [result.writeStatus === 200, "write succeeds"],
+    [result.readBack === "hello-remote\n", "read back equals written content"],
+    [result.rename && result.rename.ok === true, "rename succeeds"],
+    [result.del && result.del.ok === true, "delete succeeds"],
+    [errors.length === 0, `no page errors (${errors.join("; ")})`],
+  ];
+  const failed = checks.filter(([ok]) => !ok).map(([, name]) => name);
   await browser.close();
+  if (failed.length > 0) {
+    console.error("e2e-ssh-fs FAILED:", failed.join(", "));
+    process.exit(1);
+  }
+  console.log("e2e-ssh-fs: PASS");
 })();
