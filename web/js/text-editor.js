@@ -74,8 +74,7 @@ function buildEditorTab(tab, path, source) {
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
-      // 焦点在编辑器里时 Esc 先退出编辑器焦点，不直接关闭标签页。
-      textarea.blur();
+      closeTab(tab);
       return;
     }
     if (ev.key === "Tab") {

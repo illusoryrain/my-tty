@@ -4,7 +4,7 @@ import { filesWidth, refreshFiles, renderWindow, resetTreeViewport, scrollTreeTo
 import { uploadFiles, uploader } from "./file-transfer.js";
 import { sendKey } from "./mobile-key-bar.js";
 import { fitPane } from "./pane-layout.js";
-import { closeTabMenu, layoutTabs, newTab, openTabMenu } from "./tab-bar.js";
+import { closeTab, closeTabMenu, layoutTabs, newTab, openTabMenu } from "./tab-bar.js";
 import { flushOutput, reconnectWaitingPanes, sendPing } from "./terminal-connection.js";
 import { createPane, fontsize, setFontSize } from "./terminal-pane.js";
 import { activePane, activeTab, cwdSyncEnabled, panes, tabs } from "./state.js";
@@ -118,6 +118,13 @@ keysBar.addEventListener("click", (ev) => {
 
 window.addEventListener("keydown", (ev) => {
   if (!promptOverlay.hidden) return;
+  if (ev.key === "Escape" && activeTab && activeTab.kind === "editor") {
+    if (loginOverlay.hidden) {
+      ev.preventDefault();
+      closeTab(activeTab);
+      return;
+    }
+  }
   const mod = ev.ctrlKey || ev.metaKey;
   if (mod && ev.shiftKey && (ev.key === "+" || ev.key === "=" || ev.code === "Equal")) {
     ev.preventDefault();
