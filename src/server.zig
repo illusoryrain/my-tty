@@ -27,6 +27,7 @@ const connection_stack = 1024 * 1024;
 const maint_stack = 128 * 1024;
 
 var shutting_down = std.atomic.Value(bool).init(false);
+var console_ctrl_count = std.atomic.Value(u32).init(0);
 var listen_handle = if (builtin.os.tag == .windows)
     std.atomic.Value(usize).init(0)
 else
@@ -51,6 +52,15 @@ fn onConsoleCtrl(ctrl_type: win.DWORD) callconv(.winapi) win.BOOL {
         ctrl_c, ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown => {},
         else => return win.BOOL.FALSE,
     }
+    if (ctrl_type == ctrl_c or ctrl_type == ctrl_break) {
+        // 第一次 Ctrl+C 走正常退出；再按一次直接强制结束，防止清理路径
+        // 被卡住的子进程/连接拖住。
+        const n = console_ctrl_count.fetchAdd(1, .acq_rel) +% 1;
+        if (n >= 2) {
+            std.debug.print("Ctrl+C repeated, exiting immediately\n", .{});
+            std.process.exit(130);
+        }
+    }
     shutting_down.store(true, .release);
     const raw = win_shutdown_event.load(.acquire);
     if (raw != 0) _ = win.SetEvent(@ptrFromInt(raw));
@@ -59,6 +69,8 @@ fn onConsoleCtrl(ctrl_type: win.DWORD) callconv(.winapi) win.BOOL {
 
 fn installSignalHandlers() void {
     if (builtin.os.tag == .windows) {
+        // 父进程可能继承了“忽略 Ctrl+C”的标志，先恢复默认处理再安装自己的。
+        _ = win.SetConsoleCtrlHandler(null, win.BOOL.FALSE);
         _ = win.SetConsoleCtrlHandler(onConsoleCtrl, win.BOOL.TRUE);
         return;
     }
@@ -208,6 +220,13 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     }
 
     shutting_down.store(true, .release);
+    if (builtin.os.tag == .windows) {
+        // Windows 不等待连接/泵线程 join，避免慢客户端或卡住的 ConPTY 拖住退出；
+        // 直接终止本地 shell 进程树后退出，Job Object 的 KILL_ON_JOB_CLOSE 兜底。
+        std.debug.print("shutting down (Windows): terminating shells...\n", .{});
+        manager.killChildrenForExit();
+        std.process.exit(0);
+    }
     // 必须先唤醒连接，再 join 维护线程：维护线程可能在 sweep() 里等一个
     // 卡在慢客户端写入上的 session 锁；连接不先 shutdown，就会永远 join 不返回。
     conn.shutdownAllConnections(io);

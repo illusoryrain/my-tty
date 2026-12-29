@@ -451,6 +451,21 @@ pub const Manager = struct {
         for (victims.items) |s| self.release(s);
     }
 
+    /// Windows 快速退出：拿不到 manager 锁就直接放弃（进程退出后 Job Object
+    /// 会回收本地进程树），不阻塞 Ctrl+C 退出路径。
+    pub fn killChildrenForExit(self: *Manager) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock(self.io);
+        for (self.sessions.items) |s| {
+            s.stopping.store(true, .release);
+            if (s.remote) |r| {
+                r.stop(r.ctx);
+            } else {
+                pty.terminateHandle(s.master, s.child);
+            }
+        }
+    }
+
     /// 退出兜底：只杀 shell（连同后台作业），不释放任何会话结构。
     /// 只应在连接线程可能还引用 manager 时使用。
     pub fn killChildren(self: *Manager) void {

@@ -361,11 +361,50 @@ fn buildEnvironmentBlock(alloc: std.mem.Allocator, shell: []const u8, home: []co
     return out.toOwnedSlice(alloc);
 }
 
+/// ConPTY（OpenConsole）在启动时有一个竞态：首个客户端如果在 VtIo 初始化完成前
+/// 连上，伪终端会永久没有 VT 输出/输入（microsoft/terminal#20970）。健康实例在
+/// 首个客户端接入后会立刻通过输出管道发送启动序列；如果 1 秒内一个字节都没有，
+/// 就销毁并重试。
+fn conptyOutputReady(handle: Handle) bool {
+    if (handle.kind != .conpty) return true;
+    var tries: u32 = 0;
+    while (tries < 100) : (tries += 1) {
+        var avail: win.DWORD = 0;
+        if (!win.PeekNamedPipe(handle.read, null, 0, null, &avail, null).toBool()) {
+            switch (win.GetLastError()) {
+                .BROKEN_PIPE, .PIPE_NOT_CONNECTED => return true,
+                else => return true,
+            }
+        }
+        if (avail > 0) return true;
+        if (handle.process) |proc| {
+            if (win.WaitForSingleObject(proc, 0) == win.WAIT_OBJECT_0) return true;
+        }
+        win.Sleep(10);
+    }
+    return false;
+}
+
 pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty {
     ensureConpty(io, gpa) catch |err| {
         std.debug.print("conpty init failed: {t}\n", .{err});
         return error.OpenPtyFailed;
     };
+    const max_attempts: u8 = 3;
+    var attempt: u8 = 0;
+    while (attempt < max_attempts) : (attempt += 1) {
+        const pty = try spawnOnce(io, gpa, opts);
+        const last = attempt + 1 >= max_attempts;
+        if (last or conptyOutputReady(pty.master)) return pty;
+        std.debug.print("conpty startup produced no output, retrying ({d}/{d})\n", .{ attempt + 1, max_attempts });
+        terminateHandle(pty.master, pty.child);
+        releaseHandle(pty.master, pty.child);
+        win.Sleep(20);
+    }
+    return error.OpenPtyFailed;
+}
+
+fn spawnOnce(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty {
     var input_read: win.HANDLE = undefined;
     var input_write: win.HANDLE = undefined;
     var output_read: win.HANDLE = undefined;
@@ -385,6 +424,9 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
     const hr = conpty_create.?(size, input_read, output_write, 0, &hpc);
     if (hr < 0) return error.OpenPtyFailed;
     errdefer closePseudoConsole(hpc);
+    // 给 OpenConsole 一点时间完成 VtIo 初始化，降低首个客户端过早接入触发
+    // microsoft/terminal#20970 竞态的概率；真正兜底靠上面的输出探测重试。
+    win.Sleep(25);
 
     const cmd = buildCommandLine(gpa, opts) catch |err| return err;
     defer gpa.free(cmd);
