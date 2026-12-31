@@ -1,0 +1,32 @@
+--- a/src/host/srvinit.cpp
++++ b/src/host/srvinit.cpp
+@@ -353,6 +353,13 @@
+         connectMessage = heapConnectMessage.get();
+     }
+ 
++    // Initialize the VT I/O engine before the driver message IO thread can
++    // process the first client connection. Otherwise a client that connects
++    // before VtIo::Initialize() completes makes StartIfNeeded() skip starting
++    // the VT input/render threads permanently (microsoft/terminal#20970).
++    auto& gci = g.getConsoleInformation();
++    RETURN_IF_FAILED(gci.GetVtIo()->Initialize(args));
++
+     const auto hThread = CreateThread(nullptr, 0, ConsoleIoThread, connectMessage, 0, nullptr);
+     RETURN_HR_IF(E_HANDLE, hThread == nullptr);
+ 
+@@ -366,15 +373,6 @@
+     }
+     LOG_IF_WIN32_BOOL_FALSE(CloseHandle(hThread)); // The thread will run on its own and close itself. Free the associated handle.
+ 
+-    // See MSFT:19918626
+-    // Make sure to always set up the signal thread if we need to.
+-    // Do this first, because breaking the signal pipe is used by the conpty API
+-    //  to indicate that we should close.
+-    // The conpty i/o threads need an actual client to be connected before they
+-    //      can start, so they're started below, in ConsoleAllocateConsole
+-    auto& gci = g.getConsoleInformation();
+-    RETURN_IF_FAILED(gci.GetVtIo()->Initialize(args));
+-
+     return S_OK;
+ }
+ 

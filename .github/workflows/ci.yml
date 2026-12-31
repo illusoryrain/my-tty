@@ -45,7 +45,7 @@ jobs:
       - name: script syntax
         run: |
           for f in web/app.js web/js/*.js; do node --check "$f"; done
-          for f in tests/browser/*.cjs scripts/*.mjs; do node --check "$f"; done
+          for f in tests/browser/*.cjs tests/windows-conpty-smoke.mjs scripts/*.mjs; do node --check "$f"; done
           for f in scripts/*.sh; do bash -n "$f"; done
       - name: build
         run: zig build
@@ -71,6 +71,9 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
       - name: cache zig
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -86,6 +89,8 @@ jobs:
         run: zig test src/tests.zig
       - name: runtime check
         run: ./zig-out/bin/my-tty.exe --version; ./zig-out/bin/my-tty.exe --check-config
+      - name: ConPTY session smoke
+        run: node tests/windows-conpty-smoke.mjs
 
   browser:
     runs-on: ubuntu-latest
