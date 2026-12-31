@@ -196,6 +196,10 @@ pub fn serve(
     // 先启动写线程：attach 的 hello/回放也走队列，attach 本身不必等 socket。
     try att.startWriter();
     defer att.stopWriter();
+    // 握手后的等待阶段（读密码、SSH 握手/主机密钥确认）也要受登录会话
+    // 注销/过期约束；和已 attach 的会话一样在 Manager 里登记。
+    try manager.registerPending(&att);
+    defer manager.unregisterPending(&att);
 
     // 远程连接要先读密码帧。升级响应还在缓冲里没 flush 时，浏览器不会触发
     // onopen，也就不会发密码，双方会一直等到超时。
@@ -233,8 +237,7 @@ pub fn serve(
                 if (password.len > 0) password else null,
             ) catch |err| break :blk err;
             manager.attachRemote(&att, conn, offset) catch |err| {
-                conn.deinit();
-                manager.gpa.destroy(conn);
+                // attachRemote 接管 conn 所有权，失败路径由它负责销毁。
                 break :blk err;
             };
             break :blk {};
@@ -247,6 +250,9 @@ pub fn serve(
             size,
         );
     };
+    // attach（无论成功失败）后就不再是 pending：成功时已进入 sessions 列表，
+    // 失败时直接返回。之后的注销由 revokeSessions 通过 sessions/retiring 处理。
+    manager.unregisterPending(&att);
     attach_result catch |err| {
         const body = switch (err) {
             error.HostKeyRejected, error.HostKeyChanged => "{\"t\":\"error\",\"reason\":\"hostkey_rejected\"}",
@@ -289,7 +295,7 @@ pub fn serve(
             .ping => att.sendRaw(msg.data, .pong) catch return,
             .binary => {
                 const s = att.session orelse return;
-                pty.writeAll(s.master, msg.data) catch return;
+                pty.writeAll(s.masterSnapshot(), msg.data) catch return;
             },
             .text => {
                 const control = parseControl(&control_scratch, msg.data) catch continue;

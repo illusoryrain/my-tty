@@ -633,6 +633,8 @@ fn download(arena: Allocator, manager: *session_mod.Manager, auth_session: [16]u
 }
 
 fn failMapped(request: *http.Server.Request, arena: Allocator, err: anyerror) !void {
+    if (err == error.TooManyEntries)
+        return respond.fail(request, arena, .payload_too_large, "too_many_entries");
     const status: http.Status = switch (err) {
         error.FileNotFound => .not_found,
         error.AccessDenied => .forbidden,

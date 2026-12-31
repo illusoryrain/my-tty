@@ -193,9 +193,20 @@ logoutBtn.addEventListener("click", async () => {
 // 浏览器回归测试用：?debug=1 时暴露只读的实时状态；屏蔽连接密码字段。
 const debugPane = (pane) =>
   new Proxy(pane, {
-    get(target, prop) {
+    get(target, prop, receiver) {
       if (prop === "remotePassword") return undefined;
-      return target[prop];
+      return Reflect.get(target, prop, receiver);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === "remotePassword") return undefined;
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+    has(target, prop) {
+      if (prop === "remotePassword") return false;
+      return Reflect.has(target, prop);
+    },
+    ownKeys(target) {
+      return Reflect.ownKeys(target).filter((key) => key !== "remotePassword");
     },
   });
 

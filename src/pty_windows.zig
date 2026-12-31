@@ -513,63 +513,34 @@ fn writeWatch(watch: *WriteWatch) void {
     }
 }
 
-fn writeChunk(handle: Handle, ptr: [*]const u8, len: usize) !void {
+fn writeChunk(handle: Handle, ptr: [*]const u8, len: usize) !usize {
+    var thread_handle: win.HANDLE = undefined;
+    if (!win.DuplicateHandle(win.GetCurrentProcess(), win.GetCurrentThread(), win.GetCurrentProcess(), &thread_handle, 0, .FALSE, win.DUPLICATE_SAME_ACCESS).toBool())
+        return error.WriteFailed;
+    defer win.CloseHandle(thread_handle);
+    const event = win.CreateEventW(null, .TRUE, .FALSE, null) orelse return error.WriteFailed;
+    defer win.CloseHandle(event);
+    var watch: WriteWatch = .{ .event = event, .thread = thread_handle };
+    const watcher = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, writeWatch, .{&watch}) catch
+        return error.WriteFailed;
+
     var written: win.DWORD = 0;
-    var thread: ?win.HANDLE = null;
-    var event: ?win.HANDLE = null;
-    var watch: WriteWatch = undefined;
-    var watcher: ?std.Thread = null;
-    if (len > 4096) {
-        var thread_handle: win.HANDLE = undefined;
-        if (win.DuplicateHandle(win.GetCurrentProcess(), win.GetCurrentThread(), win.GetCurrentProcess(), &thread_handle, 0, .FALSE, win.DUPLICATE_SAME_ACCESS).toBool()) {
-            thread = thread_handle;
-        }
-        if (thread != null) {
-            event = win.CreateEventW(null, .TRUE, .FALSE, null) orelse null;
-            if (event == null) {
-                win.CloseHandle(thread.?);
-                thread = null;
-            }
-        }
-        if (thread != null and event != null) {
-            watch = .{ .event = event.?, .thread = thread.? };
-            watcher = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, writeWatch, .{&watch}) catch null;
-            if (watcher == null) {
-                win.CloseHandle(event.?);
-                win.CloseHandle(thread.?);
-                event = null;
-                thread = null;
-            }
-        }
-    }
     const ok = win.WriteFile(handle.write, ptr, @intCast(len), &written, null).toBool();
-    const timed_out = if (watcher != null) watch.timed_out.load(.acquire) else false;
-    if (watcher) |t| {
-        if (event) |ev| _ = win.SetEvent(ev);
-        t.join();
-    }
-    if (event) |ev| win.CloseHandle(ev);
-    if (thread) |th| win.CloseHandle(th);
-    if (!ok) return if (timed_out) error.WriteTimeout else error.WriteFailed;
+    _ = win.SetEvent(event);
+    watcher.join();
+    if (!ok) return if (watch.timed_out.load(.acquire)) error.WriteTimeout else error.WriteFailed;
     if (written == 0) return error.WriteFailed;
+    return written;
 }
 
 pub fn writeAll(handle: Handle, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
+        // 所有写入都带 10 秒取消超时：即使小块写入或管道暂时写满，也不能
+        // 让连接线程/SSH owner 线程永久卡在 WriteFile 上。
         const remaining = data.len - off;
-        // 大块输入才需要可取消：小写入不会填满管道缓冲。
-        if (remaining <= 4096) {
-            var written: win.DWORD = 0;
-            if (!win.WriteFile(handle.write, data[off..].ptr, @intCast(remaining), &written, null).toBool())
-                return error.WriteFailed;
-            if (written == 0) return error.WriteFailed;
-            off += written;
-            continue;
-        }
         const n: usize = @min(remaining, @as(usize, std.math.maxInt(win.DWORD)));
-        try writeChunk(handle, data[off..].ptr, n);
-        off += n;
+        off += try writeChunk(handle, data[off..].ptr, n);
     }
 }
 
@@ -744,19 +715,33 @@ fn canonicalVirtualPath(raw_utf8: []const u8, buf: []u8) ?usize {
         @memcpy(buf[0..n], cwd_cache_out[0..n]);
         return n;
     }
-    var raw_w: [std.fs.max_path_bytes]u16 = undefined;
+    const pa = std.heap.page_allocator;
+    var raw_w: ?[]u16 = null;
+    defer if (raw_w) |w| pa.free(w);
+    if (raw_utf8.len < std.fs.max_path_bytes) {
+        if (pa.alloc(u16, raw_utf8.len + 1)) |w| {
+            raw_w = w;
+        } else |_| {}
+    }
     var n: ?usize = null;
-    if (std.unicode.utf8ToUtf16Le(&raw_w, raw_utf8)) |raw_len| {
-        if (raw_len < raw_w.len) {
-            raw_w[raw_len] = 0;
-            var long_w: [std.fs.max_path_bytes]u16 = undefined;
-            const got = win.GetLongPathNameW(raw_w[0..raw_len :0].ptr, &long_w, @intCast(long_w.len));
-            const chosen_w = if (got > 0 and got < long_w.len) long_w[0..@intCast(got)] else raw_w[0..raw_len];
-            var utf8_buf: [3 * std.fs.max_path_bytes]u8 = undefined;
-            const n8 = std.unicode.wtf16LeToWtf8(&utf8_buf, chosen_w);
-            n = toVirtualPath(utf8_buf[0..n8], buf);
-        }
-    } else |_| {}
+    if (raw_w) |w| {
+        if (std.unicode.utf8ToUtf16Le(w, raw_utf8)) |raw_len| {
+            w[raw_len] = 0;
+            var chosen_w: []const u16 = w[0..raw_len];
+            var long_w: ?[]u16 = null;
+            defer if (long_w) |lw| pa.free(lw);
+            if (pa.alloc(u16, std.fs.max_path_bytes)) |lw| {
+                long_w = lw;
+                const got = win.GetLongPathNameW(w[0..raw_len :0].ptr, lw.ptr, @intCast(lw.len));
+                if (got > 0 and got < lw.len) chosen_w = lw[0..@intCast(got)];
+            } else |_| {}
+            if (pa.alloc(u8, chosen_w.len * 3)) |utf8_buf| {
+                defer pa.free(utf8_buf);
+                const n8 = std.unicode.wtf16LeToWtf8(utf8_buf, chosen_w);
+                n = toVirtualPath(utf8_buf[0..n8], buf);
+            } else |_| {}
+        } else |_| {}
+    }
     if (n == null) n = toVirtualPath(raw_utf8, buf);
     if (n) |len| {
         if (raw_utf8.len <= cwd_cache_raw.len and len <= cwd_cache_out.len) {
@@ -796,9 +781,10 @@ fn readPowerShellCwd(pid: u32, buf: []u8) ?usize {
     const file = win.CreateFileW(path_w.ptr, 0x80000000, 0x7, null, 3, 0x80, null) orelse return null;
     if (file == win.INVALID_HANDLE_VALUE) return null;
     defer win.CloseHandle(file);
-    var raw: [std.fs.max_path_bytes]u8 = undefined;
+    const raw = pa.alloc(u8, std.fs.max_path_bytes) catch return null;
+    defer pa.free(raw);
     var got: win.DWORD = 0;
-    if (!win.ReadFile(file, &raw, @intCast(raw.len), &got, null).toBool() or got == 0) return null;
+    if (!win.ReadFile(file, raw.ptr, @intCast(raw.len), &got, null).toBool() or got == 0) return null;
     var text = raw[0..@intCast(got)];
     while (text.len > 0 and (text[text.len - 1] == '\r' or text[text.len - 1] == '\n' or text[text.len - 1] == 0))
         text = text[0 .. text.len - 1];
@@ -827,29 +813,40 @@ pub fn readCwd(io: Io, handle: Handle, child: ProcessId, buf: []u8) ?usize {
     const curdir_off: usize = if (is64) 0x38 else 0x24;
     const buffer_off: usize = if (is64) 0x40 else 0x28;
 
+    const peb_addr = @intFromPtr(peb);
+    const params_addr = checkedAdd(peb_addr, params_off) orelse return null;
     var params: usize = 0;
-    if (!win.ReadProcessMemory(process, @ptrFromInt(@intFromPtr(peb) + params_off), &params, @sizeOf(usize), null).toBool())
+    if (!win.ReadProcessMemory(process, @ptrFromInt(params_addr), &params, @sizeOf(usize), null).toBool())
         return null;
     if (params == 0) return null;
+    const curdir_addr = checkedAdd(params, curdir_off) orelse return null;
+    const buffer_addr = checkedAdd(params, buffer_off) orelse return null;
 
     var raw_len: [2]u8 = undefined;
-    if (!win.ReadProcessMemory(process, @ptrFromInt(params + curdir_off), &raw_len, 2, null).toBool())
+    if (!win.ReadProcessMemory(process, @ptrFromInt(curdir_addr), &raw_len, 2, null).toBool())
         return null;
     var len: u16 = 0;
     @memcpy(std.mem.asBytes(&len), &raw_len);
     if (len == 0 or len > std.fs.max_path_bytes * 2 or (len & 1) != 0) return null;
 
     var path_ptr: usize = 0;
-    if (!win.ReadProcessMemory(process, @ptrFromInt(params + buffer_off), &path_ptr, @sizeOf(usize), null).toBool())
+    if (!win.ReadProcessMemory(process, @ptrFromInt(buffer_addr), &path_ptr, @sizeOf(usize), null).toBool())
         return null;
     if (path_ptr == 0) return null;
 
-    var wide: [std.fs.max_path_bytes]u16 = undefined;
+    const wide = std.heap.page_allocator.alloc(u16, std.fs.max_path_bytes) catch return null;
+    defer std.heap.page_allocator.free(wide);
     // UNICODE_STRING.Length 是字节数，不是 UTF-16 码元数。
     const nbytes: usize = len;
-    if (!win.ReadProcessMemory(process, @ptrFromInt(path_ptr), &wide, nbytes, null).toBool())
+    if (!win.ReadProcessMemory(process, @ptrFromInt(path_ptr), wide.ptr, nbytes, null).toBool())
         return null;
     const utf8 = std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, wide[0 .. nbytes / 2]) catch return null;
     defer std.heap.page_allocator.free(utf8);
     return canonicalVirtualPath(utf8, buf);
+}
+
+fn checkedAdd(a: usize, b: usize) ?usize {
+    const r = @addWithOverflow(a, b);
+    if (r[1] != 0) return null;
+    return r[0];
 }

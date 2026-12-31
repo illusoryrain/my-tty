@@ -132,13 +132,17 @@ pub fn handleTest(
         return api_response.respondStatic(request, .bad_request, "{\"error\":\"bad_body\"}\n");
     const body = reader.allocRemaining(gpa, .limited(8 * 1024)) catch
         return api_response.respondStatic(request, .bad_request, "{\"error\":\"bad_body\"}\n");
-    defer gpa.free(body);
+    defer {
+        std.crypto.secureZero(u8, @constCast(body));
+        gpa.free(body);
+    }
     if (!http_request.bodyComplete(request))
         return api_response.respondStatic(request, .bad_request, "{\"error\":\"bad_body\"}\n");
 
     var parsed = std.json.parseFromSlice(TestRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch
         return api_response.respondStatic(request, .bad_request, "{\"error\":\"bad_body\"}\n");
     defer parsed.deinit();
+    defer std.crypto.secureZero(u8, @constCast(parsed.value.password));
 
     const req = parsed.value;
     if (req.host.len == 0)

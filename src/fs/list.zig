@@ -43,12 +43,14 @@ pub fn list(io: Io, arena: Allocator, request: *http.Server.Request) !void {
         defer dir.close(io);
 
         var it = dir.iterate();
+        var seen: usize = 0;
         while (it.next(io) catch |err| return respond.failMapped(request, arena, err)) |entry| {
-            // 目录可能非常大；先截断再排序，避免一次请求吃光内存。
-            if (entries.items.len >= limits.max_list_entries) {
+            // 目录可能非常大；计数包含被跳过的非 UTF-8 名字，避免扫描无界增长。
+            if (seen >= limits.max_list_entries) {
                 truncated = true;
                 break;
             }
+            seen += 1;
             // 前端用 JSON 字符串展示/操作文件名；非 UTF-8 名字会被 JSON 编码成
             // 数字数组，可能被字符串化成另一个路径。直接跳过，避免误操作别的文件。
             if (!std.unicode.utf8ValidateSlice(entry.name)) {
@@ -127,16 +129,18 @@ fn listWindowsDirectory(
     }
     defer _ = win.FindClose(found);
 
+    var seen: usize = 0;
     while (true) {
         const name_w_len = std.mem.indexOfScalar(u16, &fd.cFileName, 0) orelse fd.cFileName.len;
         const name_w = fd.cFileName[0..name_w_len];
         const dot = name_w.len == 1 and name_w[0] == '.';
         const dotdot = name_w.len == 2 and name_w[0] == '.' and name_w[1] == '.';
         if (!dot and !dotdot) {
-            if (entries.items.len >= limits.max_list_entries) {
+            if (seen >= limits.max_list_entries) {
                 truncated.* = true;
                 return;
             }
+            seen += 1;
             var name_buf: [3 * 260]u8 = undefined;
             const name_len = std.unicode.wtf16LeToWtf8(&name_buf, name_w);
             const name_raw = name_buf[0..name_len];

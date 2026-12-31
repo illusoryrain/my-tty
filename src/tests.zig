@@ -31,6 +31,7 @@ test {
     _ = @import("http/connection_pool.zig");
     _ = @import("compression.zig");
     _ = @import("content_hash.zig");
+    _ = @import("file_io.zig");
     _ = @import("auth.zig");
     _ = @import("fs/api.zig");
     _ = @import("fs/paths.zig");

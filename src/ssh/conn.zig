@@ -68,6 +68,10 @@ pub const sftp_chunk_size: usize = max_packet - 256;
 /// 收到这么多终端/SFTP 数据后再批量发一次 CHANNEL_WINDOW_ADJUST；初始窗口
 /// 2 MiB，远大于阈值，不会因为延迟补充而把对端卡住。
 const window_adjust_threshold: u32 = 512 * 1024;
+/// 远端到本地管道/终端或 SFTP 解析器的待消费缓冲上限，避免对端不遵守
+/// 流控或持续发送未请求的数据时把进程内存吃光。
+const max_term_output_buffer: usize = 4 * 1024 * 1024;
+const max_sftp_buffer: usize = 4 * 1024 * 1024;
 pub const OpenError = error{
     ConnectFailed,
     BadIdentification,
@@ -153,7 +157,8 @@ pub const Conn = struct {
     keepalive_pending: u32 = 0,
     last_keepalive: i96 = 0,
     /// 远端 exec/通道请求携带的退出码（如果服务器发送了 exit-status）。
-    exit_status: ?u32 = null,
+    /// owner 线程写入、pump 线程读取，用原子量保存；maxInt(u64) 表示尚未收到。
+    exit_status: std.atomic.Value(u64) = std.atomic.Value(u64).init(std.math.maxInt(u64)),
 
     /// ProxyJump：跳板机连接与它的转发线程。
     jump: ?*Conn = null,
@@ -184,10 +189,26 @@ pub const Conn = struct {
         errdefer self.deinit();
         self.v_c = try std.fmt.allocPrint(alloc, "SSH-2.0-{s}", .{version});
         self.host_name = try alloc.dupe(u8, host);
+        if (is_windows) self.t.startReader() catch return error.ConnectFailed;
         const banner = try std.fmt.allocPrint(alloc, "SSH-2.0-{s}\r\n", .{version});
         defer alloc.free(banner);
-        self.v_s = self.t.handshakeStrings(alloc, banner) catch return error.BadIdentification;
+        self.t.setReadTimeout(setup_timeout_s);
+        self.v_s = self.t.handshakeStrings(alloc, banner) catch {
+            self.t.setDeadline(0);
+            return error.BadIdentification;
+        };
+        self.t.setDeadline(0);
         return self;
+    }
+
+    pub const setup_timeout_s: i32 = 60;
+
+    pub fn setReadTimeout(self: *Conn, seconds: i32) void {
+        self.t.setReadTimeout(seconds);
+    }
+
+    pub fn clearReadTimeout(self: *Conn) void {
+        self.t.setDeadline(0);
     }
 
     pub fn deinit(self: *Conn) void {
@@ -236,7 +257,10 @@ pub const Conn = struct {
     }
 
     /// 忽略认证阶段允许穿插的 banner/debug/ignore，返回下一个有意义的包类型。
+    /// 整体等待受 setup_timeout_s 限制，不能靠周期性 IGNORE 无限续命。
     pub fn readAuthReply(self: *Conn, payload: *std.ArrayList(u8)) !u8 {
+        self.setReadTimeout(setup_timeout_s);
+        defer self.clearReadTimeout();
         while (true) {
             const typ = try self.readPacket(payload);
             switch (typ) {
@@ -334,6 +358,8 @@ pub const Conn = struct {
     }
 
     fn openChannel(self: *Conn, out_local: *u32, out_remote: *u32, out_window: *u32) !void {
+        self.setReadTimeout(setup_timeout_s);
+        defer self.clearReadTimeout();
         const sender = self.local_id;
         self.local_id += 1;
         out_local.* = sender;
@@ -369,6 +395,8 @@ pub const Conn = struct {
     }
 
     fn expectChannelSuccess(self: *Conn) !void {
+        self.setReadTimeout(setup_timeout_s);
+        defer self.clearReadTimeout();
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(self.alloc);
         while (true) {
@@ -505,9 +533,19 @@ pub const Conn = struct {
         }
     }
 
-    fn writeOutput(self: *Conn, data: []const u8) void {
+    fn writeOutput(self: *Conn, data: []const u8) !void {
         if (!pty.isValid(self.out_handle)) return;
-        self.term_out.appendSlice(self.alloc, data) catch return;
+        if (self.term_out.items.len >= max_term_output_buffer or
+            data.len > max_term_output_buffer - self.term_out.items.len)
+            return error.ProtocolError;
+        try self.term_out.appendSlice(self.alloc, data);
+    }
+
+    fn appendSftpData(self: *Conn, data: []const u8) !void {
+        if (self.sftp_in.items.len >= max_sftp_buffer or
+            data.len > max_sftp_buffer - self.sftp_in.items.len)
+            return error.ProtocolError;
+        try self.sftp_in.appendSlice(self.alloc, data);
     }
 
     pub fn flushOutput(self: *Conn) void {
@@ -548,10 +586,10 @@ pub const Conn = struct {
                 const channel = try c.u32be();
                 const data = try c.string();
                 if (channel == self.term_local) {
-                    self.writeOutput(data);
+                    try self.writeOutput(data);
                     try self.queueWindowAdjust(channel, @intCast(data.len));
                 } else if (channel == self.sftp_local) {
-                    try self.sftp_in.appendSlice(self.alloc, data);
+                    try self.appendSftpData(data);
                     try self.queueWindowAdjust(channel, @intCast(data.len));
                 }
             },
@@ -561,10 +599,10 @@ pub const Conn = struct {
                 _ = try c.u32be(); // data_type_code (stderr)
                 const data = try c.string();
                 if (channel == self.term_local) {
-                    self.writeOutput(data);
+                    try self.writeOutput(data);
                     try self.queueWindowAdjust(channel, @intCast(data.len));
                 } else if (channel == self.sftp_local) {
-                    try self.sftp_in.appendSlice(self.alloc, data);
+                    try self.appendSftpData(data);
                     try self.queueWindowAdjust(channel, @intCast(data.len));
                 }
             },
@@ -594,7 +632,7 @@ pub const Conn = struct {
                 const request = try c.string();
                 const want_reply = try c.boolean();
                 if (std.mem.eql(u8, request, "exit-status")) {
-                    self.exit_status = c.u32be() catch null;
+                    if (c.u32be()) |code| self.exit_status.store(code, .release) else |_| {}
                     if (want_reply) {
                         if (self.remoteChannel(channel)) |remote| {
                             var w = wire.Writer.init(self.alloc);
@@ -869,6 +907,12 @@ pub const Conn = struct {
         return sftp_client.sftpSetMode(self, path, mode);
     }
 
+    pub fn getExitStatus(self: *const Conn) ?u32 {
+        const code = self.exit_status.load(.acquire);
+        if (code == std.math.maxInt(u64)) return null;
+        return @intCast(code);
+    }
+
     pub fn setKeepalive(self: *Conn, interval_s: u32, count_max: u32) void {
         self.keepalive_interval = interval_s;
         self.keepalive_count_max = if (count_max == 0) 3 else count_max;
@@ -876,8 +920,9 @@ pub const Conn = struct {
     }
 
     pub fn setPidFile(self: *Conn, path: []const u8) !void {
+        const next = try self.alloc.dupe(u8, path);
         if (self.pid_file) |p| self.alloc.free(p);
-        self.pid_file = try self.alloc.dupe(u8, path);
+        self.pid_file = next;
         self.remote_pid = null;
     }
 
@@ -1079,6 +1124,8 @@ test "sftp chunk negotiation respects packet and server limits" {
     try std.testing.expectEqual(@as(usize, 34000 - 512), sftp_client.negotiatedSftpChunk(261120, 34000));
     try std.testing.expectEqual(@as(usize, 261120), sftp_client.negotiatedSftpChunk(261120, 262144));
     try std.testing.expectEqual(@as(usize, 256 * 1024 - 64), sftp_client.negotiatedSftpChunk(1024 * 1024, 1024 * 1024));
+    // 恶意服务器把 max_read/write 报成 1 时，流水线深度也不能变成数百万。
+    try std.testing.expect(sftp_client.sftpPipelineDepth(1) <= 256);
 }
 
 test "algorithm negotiation picks client preference" {

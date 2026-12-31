@@ -14,8 +14,12 @@ const win = platform.win;
 const posix = std.posix;
 const linux = std.os.linux;
 const wire = @import("wire.zig");
+const net_connect = @import("connect.zig");
 
 const is_windows = builtin.os.tag == .windows;
+/// 读线程在 owner 来得及消费前的缓冲上限。SSH 通道窗口只有 2 MiB，正常
+/// 情况下不会接近这个值；超过说明对端不遵守窗口或本地消费已卡死，直接断开。
+const max_rx_buffer: usize = 4 * 1024 * 1024;
 
 pub const ConnectError = error{
     UnknownHost,
@@ -41,7 +45,9 @@ pub const Transport = struct {
     stream: ?net.Stream = null,
     fd: (if (is_windows) void else posix.fd_t) = if (is_windows) {} else -1,
     local: (if (is_windows) ?pty.Handle else void) = if (is_windows) null else {},
-    rx: Rx = .{},
+    /// Windows 读线程状态放在堆上：Transport/Conn 在握手前可能按值移动，
+    /// 线程持有固定地址，不能指向栈上的临时副本。
+    rx: if (is_windows) ?*Rx else Rx = if (is_windows) null else .{},
     chacha: ?wire.Chacha = null,
     /// 未消费的字节；start 之前是已经消费的前缀。
     in: std.ArrayList(u8) = .empty,
@@ -51,30 +57,25 @@ pub const Transport = struct {
     /// 明文阶段的包序号；不支持 strict KEX 的服务器会在加密后继续沿用。
     plain_send_seq: u32 = 0,
     plain_recv_seq: u32 = 0,
+    /// 0 表示不限制；握手/协议等待阶段设置绝对截止时间（单调时钟纳秒），
+    /// 避免对端持续发送 IGNORE/banner 让每次读超时不断续命。
+    deadline_ns: i96 = 0,
+
+    pub fn setDeadline(self: *Transport, deadline_ns: i96) void {
+        self.deadline_ns = deadline_ns;
+    }
+
+    pub fn setReadTimeout(self: *Transport, seconds: i32) void {
+        self.deadline_ns = if (seconds <= 0)
+            0
+        else
+            Io.Clock.awake.now(self.io).nanoseconds + @as(i96, seconds) * std.time.ns_per_s;
+    }
 
     pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, timeout_ms: u32) ConnectError!Transport {
-        // Zig 0.17 的 std.Io.Threaded 在 POSIX 和 Windows 上对带 timeout 的
-        // connect 都是 @panic TODO，这里始终按阻塞 connect 处理。
-        _ = timeout_ms;
-        const options: net.IpAddress.ConnectOptions = .{
-            .mode = .stream,
-            .protocol = .tcp,
-            .timeout = .none,
-        };
-
-        // 先按字面地址处理（含带 zone 的 IPv6），不要把 IP 当域名走 DNS。
-        if (net.IpAddress.resolve(io, host, port)) |addr| {
-            const stream = addr.connect(io, options) catch return error.ConnectFailed;
-            return make(io, gpa, stream, null);
-        } else |_| {}
-
-        // 域名：用 HostName.connect 解析全部 A/AAAA 并逐个尝试，和系统 ssh
-        // 一样会在 IPv6 失败后回退 IPv4；只调 IpAddress.resolve 只能解析字面
-        // 地址，任何域名都会在这里变成“连接失败”。
-        const host_name = net.HostName.init(host) catch return error.UnknownHost;
-        const stream = host_name.connect(io, port, options) catch |err| switch (err) {
-            error.UnknownHostName, error.NoAddressReturned => return error.UnknownHost,
-            else => return error.ConnectFailed,
+        const stream = net_connect.connect(io, host, port, timeout_ms) catch |err| switch (err) {
+            error.UnknownHost => return error.UnknownHost,
+            error.ConnectFailed => return error.ConnectFailed,
         };
         return make(io, gpa, stream, null);
     }
@@ -100,49 +101,65 @@ pub const Transport = struct {
 
     pub fn startReader(self: *Transport) !void {
         if (!is_windows) return;
+        if (self.rx) |rx| {
+            if (rx.thread != null) return;
+            if (rx.event) |ev| win.CloseHandle(ev);
+            rx.buf.deinit(self.gpa);
+            self.gpa.destroy(rx);
+            self.rx = null;
+        }
         if (self.stream == null and self.local == null) return;
         const ev = win.CreateEventW(null, .TRUE, .FALSE, null) orelse return error.SystemResources;
-        self.rx.event = ev;
-        self.rx.io = self.io;
-        self.rx.gpa = self.gpa;
-        self.rx.stream = self.stream;
-        self.rx.local = self.local;
-        self.rx.eof = false;
-        self.rx.buf = .empty;
-        const th = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, rxLoop, .{&self.rx}) catch {
+        const rx = self.gpa.create(Rx) catch {
             win.CloseHandle(ev);
-            self.rx.event = null;
             return error.SystemResources;
         };
-        self.rx.thread_handle = th.getHandle();
-        self.rx.thread = th;
+        rx.* = .{
+            .io = self.io,
+            .gpa = self.gpa,
+            .stream = self.stream,
+            .local = self.local,
+            .event = ev,
+        };
+        const th = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, rxLoop, .{rx}) catch {
+            win.CloseHandle(ev);
+            self.gpa.destroy(rx);
+            return error.SystemResources;
+        };
+        rx.thread_handle = th.getHandle();
+        rx.thread = th;
+        self.rx = rx;
     }
 
     pub fn stopReader(self: *Transport) void {
         if (!is_windows) return;
-        if (self.rx.thread) |t| {
+        const rx = self.rx orelse return;
+        if (rx.thread) |t| {
             if (self.stream) |s| {
                 s.shutdown(self.io, .both) catch {};
                 t.join();
             } else {
                 // 本地管道（ProxyJump 桥接）没有 shutdown；取消阻塞中的 ReadFile。
-                const h = self.rx.thread_handle orelse t.getHandle();
+                const h = rx.thread_handle orelse t.getHandle();
                 while (win.WaitForSingleObject(h, 10) != win.WAIT_OBJECT_0) {
                     _ = win.CancelSynchronousIo(h);
                 }
                 t.join();
             }
-            self.rx.thread = null;
-            self.rx.thread_handle = null;
+            rx.thread = null;
+            rx.thread_handle = null;
         }
     }
 
     pub fn deinit(self: *Transport) void {
         self.stopReader();
         if (is_windows) {
-            if (self.rx.event) |ev| win.CloseHandle(ev);
-            self.rx.event = null;
-            self.rx.buf.deinit(self.gpa);
+            if (self.rx) |rx| {
+                if (rx.event) |ev| win.CloseHandle(ev);
+                rx.buf.deinit(self.gpa);
+                self.gpa.destroy(rx);
+                self.rx = null;
+            }
         }
         self.in.deinit(self.gpa);
         self.send_out.deinit(self.gpa);
@@ -183,6 +200,12 @@ pub const Transport = struct {
                 return;
             }
             rx.mutex.lockUncancelable(rx.io);
+            if (rx.buf.items.len >= max_rx_buffer or n > max_rx_buffer - rx.buf.items.len) {
+                rx.eof = true;
+                if (rx.event) |ev| _ = win.SetEvent(ev);
+                rx.mutex.unlock(rx.io);
+                return;
+            }
             rx.buf.appendSlice(rx.gpa, buf[0..n]) catch {
                 rx.eof = true;
                 if (rx.event) |ev| _ = win.SetEvent(ev);
@@ -197,49 +220,56 @@ pub const Transport = struct {
     /// 非阻塞取走读线程已缓冲的字节。
     fn drainRx(self: *Transport) bool {
         if (!is_windows) return false;
-        if (self.rx.thread == null) return false;
-        self.rx.mutex.lockUncancelable(self.io);
-        if (self.rx.buf.items.len > 0) {
-            self.in.appendSlice(self.gpa, self.rx.buf.items) catch {
-                self.rx.mutex.unlock(self.io);
+        const rx = self.rx orelse return false;
+        if (rx.thread == null) return false;
+        rx.mutex.lockUncancelable(self.io);
+        if (rx.buf.items.len > 0) {
+            self.in.appendSlice(self.gpa, rx.buf.items) catch {
+                rx.mutex.unlock(self.io);
                 return false;
             };
-            self.rx.buf.clearRetainingCapacity();
-            if (!self.rx.eof) {
-                if (self.rx.event) |ev| _ = win.ResetEvent(ev);
+            rx.buf.clearRetainingCapacity();
+            if (!rx.eof) {
+                if (rx.event) |ev| _ = win.ResetEvent(ev);
             }
         }
         const got = self.in.items.len > 0;
-        self.rx.mutex.unlock(self.io);
+        rx.mutex.unlock(self.io);
         return got;
     }
 
-    fn pullRx(self: *Transport) !void {
+    fn pullRx(self: *Transport, timeout_ms: i32) !void {
         if (!is_windows) return;
-        if (self.rx.thread == null) return;
+        const rx = self.rx orelse return;
+        if (rx.thread == null) return;
         while (true) {
-            self.rx.mutex.lockUncancelable(self.io);
-            if (self.rx.buf.items.len > 0) {
-                self.in.appendSlice(self.gpa, self.rx.buf.items) catch {
-                    self.rx.mutex.unlock(self.io);
+            rx.mutex.lockUncancelable(self.io);
+            if (rx.buf.items.len > 0) {
+                self.in.appendSlice(self.gpa, rx.buf.items) catch {
+                    rx.mutex.unlock(self.io);
                     return error.OutOfMemory;
                 };
-                self.rx.buf.clearRetainingCapacity();
-                if (!self.rx.eof) {
-                    if (self.rx.event) |ev| _ = win.ResetEvent(ev);
+                rx.buf.clearRetainingCapacity();
+                if (!rx.eof) {
+                    if (rx.event) |ev| _ = win.ResetEvent(ev);
                 }
-                self.rx.mutex.unlock(self.io);
+                rx.mutex.unlock(self.io);
                 return;
             }
-            if (self.rx.eof) {
-                self.rx.mutex.unlock(self.io);
+            if (rx.eof) {
+                rx.mutex.unlock(self.io);
                 return error.ConnectionClosed;
             }
-            if (self.rx.event) |ev| _ = win.ResetEvent(ev);
-            self.rx.mutex.unlock(self.io);
-            const ev = self.rx.event orelse return error.ConnectionClosed;
-            const rc = win.WaitForSingleObject(ev, win.INFINITE);
-            if (rc != win.WAIT_OBJECT_0 and rc != win.WAIT_TIMEOUT) return error.ConnectionClosed;
+            if (rx.event) |ev| _ = win.ResetEvent(ev);
+            rx.mutex.unlock(self.io);
+            const ev = rx.event orelse return error.ConnectionClosed;
+            const wait_ms: win.DWORD = if (timeout_ms < 0)
+                win.INFINITE
+            else
+                @intCast(timeout_ms);
+            const rc = win.WaitForSingleObject(ev, wait_ms);
+            if (rc == win.WAIT_TIMEOUT) return error.ReadTimeout;
+            if (rc != win.WAIT_OBJECT_0) return error.ConnectionClosed;
         }
     }
 
@@ -247,7 +277,8 @@ pub const Transport = struct {
 
     pub fn rxEventHandle(self: *Transport) RxEvent {
         if (!is_windows) return {};
-        return self.rx.event;
+        const rx = self.rx orelse return null;
+        return rx.event;
     }
 
     fn readRawBlocking(self: *Transport, dest: []u8) anyerror!usize {
@@ -302,18 +333,29 @@ pub const Transport = struct {
         self.in_start = 0;
     }
 
+    fn readWaitMs(self: *Transport) !i32 {
+        var ms: i32 = 30_000;
+        if (self.deadline_ns != 0) {
+            const rem = self.deadline_ns - Io.Clock.awake.now(self.io).nanoseconds;
+            if (rem <= 0) return error.ReadTimeout;
+            const rem_ms = @divTrunc(rem + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+            ms = @min(ms, @as(i32, @intCast(@min(rem_ms, std.math.maxInt(i32)))));
+        }
+        return ms;
+    }
+
     fn fill(self: *Transport) !void {
         const read_chunk = 64 * 1024;
         try self.in.ensureUnusedCapacity(self.gpa, read_chunk);
-        if (is_windows and self.rx.thread != null) {
-            try self.pullRx();
+        const wait_ms = try self.readWaitMs();
+        if (is_windows) {
+            if (self.rx == null) self.startReader() catch return error.ConnectFailed;
+            try self.pullRx(wait_ms);
             return;
         }
-        if (!is_windows) {
-            var pfd = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
-            const ready = posix.poll(&pfd, 30_000) catch return error.ConnectFailed;
-            if (ready == 0) return error.ReadTimeout;
-        }
+        var pfd = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+        const ready = posix.poll(&pfd, wait_ms) catch return error.ConnectFailed;
+        if (ready == 0) return error.ReadTimeout;
         const dest = self.in.unusedCapacitySlice();
         const n = self.readRawBlocking(dest[0..read_chunk]) catch |err| switch (err) {
             error.WouldBlock => return error.ReadTimeout,

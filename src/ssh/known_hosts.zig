@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const file_io = @import("../file_io.zig");
 const crypto = std.crypto;
 const Sha1 = crypto.hash.Sha1;
 const HmacSha1 = crypto.auth.hmac.HmacSha1;
@@ -71,7 +72,7 @@ fn matchesHashed(alloc: std.mem.Allocator, field: []const u8, names: []const []c
 
 /// 检查一份 known_hosts 文件。revoked 也按 changed 处理。
 fn checkFile(io: Io, alloc: std.mem.Allocator, path: []const u8, names: []const []const u8, blob: []const u8) !?Verdict {
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+    const data = file_io.readAlloc(io, alloc, path, true, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -157,7 +158,7 @@ pub fn checkAuthority(
     const names = [_][]const u8{name};
 
     for (files) |path| {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        const data = file_io.readAlloc(io, alloc, path, true, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
@@ -255,7 +256,7 @@ fn replaceLine(io: Io, alloc: std.mem.Allocator, path: []const u8, host: []const
         target = resolved;
     } else |_| {}
 
-    const old = std.Io.Dir.cwd().readFileAlloc(io, target, alloc, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+    const old = file_io.readAlloc(io, alloc, target, true, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => try alloc.dupe(u8, ""),
         else => return err,
     };
@@ -375,7 +376,7 @@ test "changed host key replaces the old entry" {
     defer alloc.free(path);
 
     try replace(io, alloc, path, "changed.example", 22, new_blob);
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
+    const data = try file_io.readAlloc(io, alloc, path, true, .limited(4096));
     defer alloc.free(data);
 
     var new_b64_buf: [128]u8 = undefined;
@@ -431,7 +432,7 @@ test "append adds a newline before the new entry" {
 
     const blob = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x02key";
     try append(io, alloc, path, "new.example", 22, blob);
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
+    const data = try file_io.readAlloc(io, alloc, path, true, .limited(4096));
     defer alloc.free(data);
     try std.testing.expect(std.mem.startsWith(u8, data, "existing.example ssh-ed25519 AAAA\nnew.example "));
 }

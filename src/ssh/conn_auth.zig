@@ -37,6 +37,8 @@ pub const mac_algs = [_][]const u8{"hmac-sha2-256"};
 pub const comp_algs = [_][]const u8{"none"};
 
 pub fn kex(self: *Conn) !void {
+    self.setReadTimeout(Conn.setup_timeout_s);
+    defer self.clearReadTimeout();
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(self.alloc);
 
@@ -62,6 +64,8 @@ pub fn kex(self: *Conn) !void {
 
 /// 服务器在会话中发起重协商（例如达到 RekeyLimit 后）。
 pub fn rekey(self: *Conn, server_payload: []const u8) !void {
+    self.setReadTimeout(Conn.setup_timeout_s);
+    defer self.clearReadTimeout();
     const i_c = try sendKexInit(self);
     defer self.alloc.free(i_c);
     try finishKex(self, server_payload, i_c);

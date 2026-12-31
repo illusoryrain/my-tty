@@ -106,15 +106,16 @@ pub fn failClose(request: *http.Server.Request, alloc: Allocator, status: http.S
 
 pub fn failMapped(request: *http.Server.Request, alloc: Allocator, err: anyerror) anyerror!void {
     return switch (err) {
-        error.InvalidPath, error.BadPathName => fail(request, alloc, .bad_request, "invalid_path"),
+        error.InvalidPath, error.BadPathName, error.SymLinkLoop => fail(request, alloc, .bad_request, "invalid_path"),
         error.NameTooLong => fail(request, alloc, .bad_request, "path_too_long"),
+        error.NotRegular => fail(request, alloc, .bad_request, "not_a_file"),
         error.FileNotFound => fail(request, alloc, .not_found, "not_found"),
         error.PathAlreadyExists => fail(request, alloc, .conflict, "already_exists"),
         error.DirNotEmpty => fail(request, alloc, .conflict, "not_empty"),
         error.CrossDevice => fail(request, alloc, .conflict, "cross_device"),
         error.NotDir => fail(request, alloc, .conflict, "not_a_directory"),
         error.IsDir => fail(request, alloc, .conflict, "is_a_directory"),
-        error.AccessDenied => fail(request, alloc, .forbidden, "access_denied"),
+        error.AccessDenied, error.PermissionDenied => fail(request, alloc, .forbidden, "access_denied"),
         error.OutOfMemory => fail(request, alloc, .internal_server_error, "out_of_memory"),
         else => {
             log.err("fs", "unexpected I/O error error={t}", .{err});

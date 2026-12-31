@@ -72,6 +72,9 @@ pub const Manager = struct {
     /// 直接 shutdown，避免旧连接永久占着 socket，也保证 attach 不必等它。
     retire_mutex: Io.Mutex = .init,
     retiring: std.ArrayList(Retired) = .empty,
+    /// 已完成 WebSocket 握手、但还没 attach 的前端（等密码、SSH 握手/确认）。
+    /// 它们同样属于一个登录会话，注销/过期时由 revokeSessions 立即关闭。
+    pending: std.ArrayList(*Attachment) = .empty,
     /// 当前还挂着的 WebSocket 前端数量；退出时用来判断是否可以安全释放会话。
     live_attachments: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     pub fn init(io: Io, gpa: Allocator, cfg: *const config.Config) Manager {
@@ -83,8 +86,31 @@ pub const Manager = struct {
     /// 只释放列表本身；会话应当在 shutdown() 里清理干净。
     pub fn deinit(self: *Manager) void {
         self.retiring.deinit(self.gpa);
+        self.pending.deinit(self.gpa);
         self.sessions.deinit(self.gpa);
         self.session_map.deinit();
+    }
+
+    /// 把尚未 attach 的 WebSocket 纳入登录会话管理；失败说明会话已失效。
+    pub fn registerPending(self: *Manager, att: *Attachment) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.auth_state) |a| {
+            if (!a.sessionValid(&att.auth_session)) return error.Unauthorized;
+        }
+        try self.pending.append(self.gpa, att);
+    }
+
+    pub fn unregisterPending(self: *Manager, att: *Attachment) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.pending.items.len) : (i += 1) {
+            if (self.pending.items[i] == att) {
+                _ = self.pending.swapRemove(i);
+                return;
+            }
+        }
     }
 
     fn retire(self: *Manager, att: *Attachment) void {
@@ -185,6 +211,13 @@ pub const Manager = struct {
                 self.release(s);
             };
         }
+        for (self.pending.items) |att| {
+            const revoke = if (owner) |id|
+                std.mem.eql(u8, &att.auth_session, &id)
+            else
+                !(auth_state orelse unreachable).sessionValid(&att.auth_session);
+            if (revoke) self.shutAttachment(att);
+        }
         self.mutex.unlock(self.io);
 
         // 所有待停止会话只扫一遍 /proc；真正的 join 也在 manager 锁外完成。
@@ -265,7 +298,14 @@ pub const Manager = struct {
         try self.attachSessionLocked(att, session, offset);
     }
 
+    fn destroyConn(conn: *ssh_conn.Conn) void {
+        const alloc = conn.alloc;
+        conn.deinit();
+        alloc.destroy(conn);
+    }
+
     /// 接管一条已经完成认证、打开 PTY 通道的 SSH 连接。
+    /// 成功或失败都会接管 conn 的所有权：失败时由这里销毁，调用方不要重复释放。
     pub fn attachRemote(
         self: *Manager,
         att: *Attachment,
@@ -275,7 +315,19 @@ pub const Manager = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const session = try self.createRemoteLocked(att.auth_session, conn);
+        // SSH 建连/认证/用户确认可能耗时；期间登录会话可能已注销或过期。
+        // 和本地 attach 一样，拿到 manager 锁后再确认一次。
+        if (self.auth_state) |a| {
+            if (!a.sessionValid(&att.auth_session)) {
+                destroyConn(conn);
+                return error.Unauthorized;
+            }
+        }
+
+        const session = self.createRemoteLocked(att.auth_session, conn) catch |err| {
+            destroyConn(conn);
+            return err;
+        };
         errdefer self.destroyLocked(session);
         try self.attachSessionLocked(att, session, offset);
     }
@@ -388,20 +440,27 @@ pub const Manager = struct {
         att.stream.shutdown(self.io, .both) catch {};
 
         var release_list = false;
+        var owned = false;
         self.mutex.lockUncancelable(self.io);
         if (self.containsLocked(session)) {
             session.mutex.lockUncancelable(self.io);
-            if (session.attachment == att) session.attachment = null;
-            session.lifecycle = .closing;
+            if (session.attachment == att) {
+                session.attachment = null;
+                session.lifecycle = .closing;
+                owned = true;
+            }
             session.mutex.unlock(self.io);
-            release_list = self.removeLocked(session);
+            if (owned) release_list = self.removeLocked(session);
         }
         self.mutex.unlock(self.io);
         _ = self.live_attachments.fetchSub(1, .acq_rel);
 
-        // 先把 shell/pump 停掉；结构体由引用计数保住，最后一次 release 才回收。
-        self.stopSession(session, true);
-        if (release_list) self.release(session);
+        // 只有当前前端仍拥有这个会话时才停止 shell；若期间已被新前端接管，
+        // 旧连接发来的 close 不能结束新前端的会话，只需释放自己的引用。
+        if (owned) {
+            self.stopSession(session, true);
+            if (release_list) self.release(session);
+        }
         self.release(session);
     }
 
@@ -461,8 +520,8 @@ pub const Manager = struct {
             s.stopping.store(true, .release);
             if (s.remote) |r| {
                 r.stop(r.ctx);
-            } else {
-                pty.terminateHandle(s.master, s.child);
+            } else if (s.tryMasterSnapshot()) |master| {
+                pty.terminateHandle(master, s.child);
             }
         }
     }
@@ -494,7 +553,7 @@ pub const Manager = struct {
                 continue;
             }
             if (builtin.os.tag == .windows) {
-                pty.terminateHandle(s.master, s.child);
+                pty.terminateHandle(s.masterSnapshot(), s.child);
             } else {
                 _ = linux.kill(-s.child, .KILL);
                 _ = linux.kill(s.child, .KILL);
@@ -506,6 +565,7 @@ pub const Manager = struct {
     /// 超时仍有连接没退出时宁可不释放内存，也不冒 use-after-free 的风险。
     pub fn shutdown(self: *Manager) void {
         self.mutex.lockUncancelable(self.io);
+        for (self.pending.items) |att| self.shutAttachment(att);
         for (self.sessions.items) |s| {
             s.mutex.lockUncancelable(self.io);
             if (s.attachment) |att| {
@@ -533,7 +593,7 @@ pub const Manager = struct {
                     continue;
                 }
                 if (builtin.os.tag == .windows) {
-                    pty.terminateHandle(s.master, s.child);
+                    pty.terminateHandle(s.masterSnapshot(), s.child);
                 } else {
                     _ = linux.kill(-s.child, .KILL);
                 }
@@ -824,7 +884,7 @@ pub const Manager = struct {
                 // 关闭 SSH 通道；owner 线程收起本地管道，pump 读到 EOF。
                 r.stop(r.ctx);
             } else if (builtin.os.tag == .windows) {
-                pty.terminateHandle(s.master, s.child);
+                pty.terminateHandle(s.masterSnapshot(), s.child);
             } else {
                 // 后台作业会被 job control 拆到新的进程组，单杀 -pid 收不干净；
                 // 先按 session id 扫一遍 /proc，再 HUP shell。
@@ -892,6 +952,7 @@ pub const Manager = struct {
             pty.releaseHandle(s.master, s.child);
         }
         s.wake.close();
+        if (s.cwd_read_buf.len > 0) self.gpa.free(s.cwd_read_buf);
         self.gpa.free(s.buf);
         self.gpa.destroy(s);
     }

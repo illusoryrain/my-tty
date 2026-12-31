@@ -3,6 +3,7 @@ const http = std.http;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
+const file_io = @import("../file_io.zig");
 const limits = @import("limits.zig");
 const paths = @import("paths.zig");
 const respond = @import("api_response.zig");
@@ -65,12 +66,32 @@ pub fn archive(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     return body.end();
 }
 
+const max_skipped_bytes = 1024 * 1024;
+
 const TarState = struct {
     entries: usize = 0,
     bytes: u64 = 0,
+    skipped_bytes: usize = 0,
     truncated: bool = false,
     skipped_names: std.ArrayList([]const u8) = .empty,
 };
+
+fn entryPath(alloc: Allocator, prefix: []const u8, name: []const u8) ![]const u8 {
+    if (prefix.len == 0) return alloc.dupe(u8, name);
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, name });
+}
+
+fn recordSkipped(alloc: Allocator, state: *TarState, name: []const u8) !void {
+    if (state.skipped_names.items.len >= limits.max_tar_entries or
+        state.skipped_bytes + name.len > max_skipped_bytes)
+    {
+        state.truncated = true;
+        return;
+    }
+    const copy = try alloc.dupe(u8, name);
+    try state.skipped_names.append(alloc, copy);
+    state.skipped_bytes += name.len;
+}
 
 fn walkTar(
     io: Io,
@@ -89,14 +110,14 @@ fn walkTar(
     }
 
     var dir = Dir.cwd().openDir(io, dir_abs, .{ .iterate = true, .follow_symlinks = false }) catch {
-        state.skipped_names.append(alloc, try alloc.dupe(u8, if (prefix.len == 0) "." else prefix)) catch {};
+        try recordSkipped(alloc, state, if (prefix.len == 0) "." else prefix);
         return;
     };
     defer dir.close(io);
 
     var it = dir.iterate();
     while (it.next(io) catch {
-        state.skipped_names.append(alloc, try alloc.dupe(u8, if (prefix.len == 0) "." else prefix)) catch {};
+        try recordSkipped(alloc, state, if (prefix.len == 0) "." else prefix);
         return;
     }) |entry| {
         if (state.truncated) return;
@@ -104,38 +125,32 @@ fn walkTar(
             state.truncated = true;
             return;
         }
-
-        const sub = if (prefix.len == 0)
-            try alloc.dupe(u8, entry.name)
-        else
-            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, entry.name });
+        // 所有目录项都计入上限，包括稍后跳过的符号链接、特殊文件、不可读项。
+        state.entries += 1;
 
         switch (entry.kind) {
             .directory => {
-                state.entries += 1;
+                const sub = try entryPath(alloc, prefix, entry.name);
                 tw.writeDir(sub, .{}) catch return error.WriteFailed;
                 const child_abs = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_abs, entry.name });
                 try walkTar(io, alloc, tw, state, child_abs, sub, depth + 1, file_buf);
             },
             .file => {
-                var file = dir.openFile(io, entry.name, .{ .follow_symlinks = false }) catch {
-                    state.skipped_names.append(alloc, sub) catch {};
+                var rf = file_io.openRegularInDir(io, dir, entry.name, false) catch {
+                    try recordSkipped(alloc, state, try entryPath(alloc, prefix, entry.name));
                     continue;
                 };
-                defer file.close(io);
-                const st = file.stat(io) catch {
-                    state.skipped_names.append(alloc, sub) catch {};
-                    continue;
-                };
+                defer rf.file.close(io);
+                const st = rf.meta;
                 // 流式 tar 的头部要预先写长度，不能一边超限一边回头改。
                 // tar 的八进制 size 字段最大只能表示 limits.max_tar_bytes - 1。
                 if (st.size > limits.max_tar_bytes - 1 - state.bytes) {
                     state.truncated = true;
                     return;
                 }
-                state.entries += 1;
+                const sub = try entryPath(alloc, prefix, entry.name);
                 state.bytes += st.size;
-                var fr = file.reader(io, file_buf[0..]);
+                var fr = rf.file.reader(io, file_buf[0..]);
                 // 这里一旦开始写 tar 头，读失败就不能再 continue：否则后续
                 // 内容会错位，finish/end 甚至可能触发 unreachable。直接让
                 // 连接关闭，客户端看到的是截断的 HTTP 响应而不是损坏的 tar。

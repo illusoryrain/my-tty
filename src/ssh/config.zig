@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const file_io = @import("../file_io.zig");
 const pty = @import("../pty.zig");
 const platform = @import("../platform.zig");
 const glob = @import("glob.zig");
@@ -114,7 +115,7 @@ pub fn resolve(
 
 fn parseFile(st: *State, path: []const u8) Error!void {
     if (st.depth > 16) return error.ConfigUnreadable;
-    const data = Io.Dir.cwd().readFileAlloc(st.io, path, st.alloc, .limited(1024 * 1024)) catch |err| switch (err) {
+    const data = file_io.readAlloc(st.io, st.alloc, path, true, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return error.ConfigUnreadable,
     };
@@ -254,9 +255,10 @@ fn matchCondition(st: *State, value: []const u8) Error!bool {
 
 fn setOnceStr(st: *State, seen: *bool, target: *[]u8, value: []const u8) Error!void {
     if (seen.*) return;
-    seen.* = true;
+    const next = try st.alloc.dupe(u8, value);
     st.alloc.free(target.*);
-    target.* = try st.alloc.dupe(u8, value);
+    target.* = next;
+    seen.* = true;
 }
 
 fn applyKeyword(st: *State, key: []const u8, value: []const u8) Error!void {

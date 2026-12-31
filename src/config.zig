@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const file_io = @import("file_io.zig");
 const net = std.Io.net;
 
 pub const default_config_path = "my-tty.json";
@@ -225,7 +226,7 @@ fn loadConfigFile(
     cfg: *Config,
     required: bool,
 ) Config.ParseError!bool {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024)) catch |err| {
+    const bytes = file_io.readAlloc(io, alloc, path, true, .limited(64 * 1024)) catch |err| {
         if (!required and err == error.FileNotFound) return false;
         return error.ConfigReadFailed;
     };

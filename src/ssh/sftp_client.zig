@@ -3,6 +3,7 @@
 //! 所有函数都以 `*Conn` 作为第一个参数，复用同一个 SSH 通道与窗口控制。
 
 const std = @import("std");
+const Io = std.Io;
 const wire = @import("wire.zig");
 const sftp = @import("sftp.zig");
 const conn_mod = @import("conn.zig");
@@ -56,9 +57,17 @@ const PendingEntry = struct { id: u32, index: usize };
 
 /// 按 SSH 通道窗口和当前协商块大小推导 SFTP 同时挂起请求数，
 /// 不再用固定的小窗口限制高延迟链路吞吐。
+/// 同时挂起的 SFTP 请求数上限。对端可以把 limits@openssh.com 的
+/// max_read/max_write 报得很小；如果直接按 window_size/chunk 计算，
+/// 一个恶意服务器就能让我们为一条流水线分配数百万个 pending 项。
+const max_sftp_pipeline_depth: usize = 256;
+/// SFTP 等待窗口/响应没有进展的最长时间；防止恶意服务器让 owner 线程
+/// 无限空转、HTTP 线程永远卡在 submit。
+const sftp_wait_timeout_ns: i96 = 120 * std.time.ns_per_s;
+
 pub fn sftpPipelineDepth(chunk: usize) usize {
     if (chunk == 0) return 1;
-    return @max(1, @as(usize, window_size) / chunk);
+    return @max(1, @min(@as(usize, window_size) / chunk, max_sftp_pipeline_depth));
 }
 
 pub fn pendingIndex(comptime T: type, items: []const T, id: u32) ?usize {
@@ -89,6 +98,7 @@ pub fn sftpConsume(self: *Conn, n: usize) void {
 pub fn sftpReadView(self: *Conn) !SftpView {
     // 帧读取失败（断链、畸形长度等）后流已经不可继续解析，整个通道失效。
     errdefer self.sftp_failed = true;
+    const wait_start = Io.Clock.awake.now(self.io).nanoseconds;
     while (true) {
         const pending = self.sftp_in.items[self.sftp_in_start..];
         if (pending.len >= 4) {
@@ -100,6 +110,10 @@ pub fn sftpReadView(self: *Conn) !SftpView {
         }
         if (self.sftp_failed) return error.ChannelFailed;
         if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
+        if (Io.Clock.awake.now(self.io).nanoseconds - wait_start >= sftp_wait_timeout_ns) {
+            self.sftp_failed = true;
+            return error.ChannelFailed;
+        }
         try self.pumpOnceFiltered(200, false);
         self.flushOutput();
     }
@@ -128,13 +142,25 @@ pub fn sftpSendParts(self: *Conn, parts: []const []const u8) !void {
     var sent: usize = 0;
     var seg_index: usize = 0;
     var seg_off: usize = 0;
+    var stall_start: ?i96 = null;
     while (sent < total) {
         while (self.sftp_window == 0) {
+            if (self.sftp_failed) return error.ChannelFailed;
             if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
+            const now = Io.Clock.awake.now(self.io).nanoseconds;
+            const started = stall_start orelse blk: {
+                stall_start = now;
+                break :blk now;
+            };
+            if (now - started >= sftp_wait_timeout_ns) {
+                self.sftp_failed = true;
+                return error.ChannelFailed;
+            }
             try self.pumpOnceFiltered(200, false);
             if (!self.running.load(.acquire) or self.closed) return error.ConnectionClosed;
             self.flushOutput();
         }
+        stall_start = null;
         const n = @min(@min(@as(usize, self.sftp_window), @as(usize, max_packet)), total - sent);
         self.send_writer.clearRetainingCapacity();
         try self.send_writer.byte(Msg.CHANNEL_DATA);
@@ -397,8 +423,14 @@ pub fn sftpOpenReadWithStat(self: *Conn, path: []const u8, alloc: std.mem.Alloca
 
     var attrs: sftp.Attrs = .{};
     var handle: ?[]u8 = null;
+    errdefer if (handle) |h| {
+        sftpCloseHandle(self, h) catch {};
+        alloc.free(h);
+    };
     var stat_err: ?anyerror = null;
     var open_err: ?anyerror = null;
+    var got_stat = false;
+    var got_open = false;
     var pending: usize = 2;
     while (pending > 0) : (pending -= 1) {
         const view = try sftpReadView(self);
@@ -408,12 +440,16 @@ pub fn sftpOpenReadWithStat(self: *Conn, path: []const u8, alloc: std.mem.Alloca
         var c = wire.Cursor.init(r[1..]);
         const id = c.u32be() catch return sftpProtocolError(self);
         if (id == stat_id) {
+            if (got_stat) return sftpProtocolError(self);
+            got_stat = true;
             if (r[0] == sftp.FXP.ATTRS) {
                 attrs = sftp.getAttrs(&c) catch return sftpProtocolError(self);
             } else if (r[0] == sftp.FXP.STATUS) {
                 stat_err = sftpError(r);
             } else return sftpProtocolError(self);
         } else if (id == open_id) {
+            if (got_open) return sftpProtocolError(self);
+            got_open = true;
             if (r[0] == sftp.FXP.HANDLE) {
                 const raw_handle = c.string() catch return sftpProtocolError(self);
                 handle = try alloc.dupe(u8, raw_handle);
@@ -423,15 +459,7 @@ pub fn sftpOpenReadWithStat(self: *Conn, path: []const u8, alloc: std.mem.Alloca
         } else return sftpProtocolError(self);
     }
     if (handle) |h| {
-        if (stat_err) |err| {
-            sftpCloseHandle(self, h) catch {};
-            alloc.free(h);
-            return err;
-        }
-        if (open_err) |err| {
-            alloc.free(h);
-            return err;
-        }
+        if (stat_err) |err| return err;
         return .{ .handle = h, .attrs = attrs };
     }
     if (open_err) |err| return err;

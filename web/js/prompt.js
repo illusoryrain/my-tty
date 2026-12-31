@@ -31,6 +31,8 @@ function showPrompt({ title, message = "", value = null, okLabel = t("确定"), 
     if (isInput) promptInput.select();
 
     const finish = (result) => {
+      // 输入值（尤其是密码/口令）不能留在隐藏的 DOM 输入框里。
+      promptInput.value = "";
       promptOverlay.hidden = true;
       promptForm.removeEventListener("submit", onSubmit);
       promptForm.removeEventListener("keydown", onKey);

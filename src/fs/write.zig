@@ -6,7 +6,7 @@ const log_text = @import("../log_text.zig");
 const http = std.http;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Dir = std.Io.Dir;
+const file_io = @import("../file_io.zig");
 const limits = @import("limits.zig");
 const paths = @import("paths.zig");
 const respond = @import("api_response.zig");
@@ -18,7 +18,7 @@ const query = @import("query_param.zig");
 /// 由 HTTP 层返回对应状态，不要伪装成“文件已被修改”。
 fn baseMatches(io: Io, arena: Allocator, abs: []const u8, base: []const u8) !bool {
     if (base.len == 0) return true;
-    const current = Dir.cwd().readFileAlloc(io, abs, arena, .limited(limits.max_read + 1)) catch |err| switch (err) {
+    const current = file_io.readAlloc(io, arena, abs, false, .limited(limits.max_read + 1)) catch |err| switch (err) {
         error.FileNotFound, error.StreamTooLong => return false,
         else => return err,
     };

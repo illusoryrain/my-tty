@@ -22,6 +22,9 @@ pub const Auth = struct {
     ttl_days: u32,
     idle_hours: u32,
     mutex: Io.Mutex = .init,
+    /// Argon2id 每次验证需要约 8 MiB 工作内存；串行化密码哈希，避免未认证
+    /// 请求并发打爆进程内存（登录失败限速仍交给外部反向代理）。
+    kdf_mutex: Io.Mutex = .init,
     sessions: [max_sessions]Session = @splat(.{}),
     /// 固定容量开放寻址索引；256 个会话放在 512 槽里。
     session_index: [index_size]IndexEntry = @splat(.{}),
@@ -139,6 +142,8 @@ pub const Auth = struct {
     }
 
     fn hashCode(self: *Auth, candidate: []const u8) ?[32]u8 {
+        self.kdf_mutex.lockUncancelable(self.io);
+        defer self.kdf_mutex.unlock(self.io);
         var digest: [32]u8 = undefined;
         std.crypto.pwhash.argon2.kdf(self.gpa, &digest, candidate, &self.password_salt, argon_params, .argon2id, self.io) catch return null;
         return digest;

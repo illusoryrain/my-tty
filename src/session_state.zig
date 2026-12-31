@@ -281,6 +281,24 @@ pub const Session = struct {
     cwd: [std.fs.max_path_bytes]u8 = undefined,
     cwd_len: usize = 0,
     cwd_valid: bool = false,
+    /// 读取 cwd 的临时缓冲放堆上，避免在泵线程/连接线程栈上放
+    /// max_path_bytes（Windows 约 96 KiB）的大数组；串行化并发刷新。
+    cwd_read_mutex: Io.Mutex = .init,
+    cwd_read_buf: []u8 = &.{},
+
+    /// 跨线程读 Handle 时在会话锁内复制，避免和 pump 退出时清空 hpc
+    /// 构成非原子数据竞争。返回值只用于不访问 hpc 的只读字段。
+    pub fn masterSnapshot(self: *Session) pty.Handle {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.master;
+    }
+
+    pub fn tryMasterSnapshot(self: *Session) ?pty.Handle {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock(self.io);
+        return self.master;
+    }
 
     fn now(self: *Session) i96 {
         return Io.Clock.awake.now(self.io).nanoseconds;
@@ -380,10 +398,11 @@ fn relativeCwd(abs_raw: []const u8) ?[]const u8 {
 
 pub fn sendCwd(att: *Attachment, abs_raw: []const u8) !void {
     const rel = relativeCwd(abs_raw) orelse return;
-    // JSON 会把每个控制字节转义成 6 个字符（`\u00XX`），按 6 倍预留，
-    // 否则合法的控制字符目录名会让序列化失败并误关整个终端连接。
-    var buf: [std.fs.max_path_bytes * 6 + 64]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
+    // JSON 会把每个控制字节转义成 6 个字符（`\u00XX`），按实际路径长度
+    // 动态分配，不把 max_path_bytes*6（Windows 约 590 KiB）压在栈上。
+    const buf = try att.gpa.alloc(u8, rel.len * 6 + 64);
+    defer att.gpa.free(buf);
+    var w: std.Io.Writer = .fixed(buf);
     const Payload = struct {
         t: []const u8 = "cwd",
         path: []const u8,
@@ -392,13 +411,18 @@ pub fn sendCwd(att: *Attachment, abs_raw: []const u8) !void {
     try att.sendText(w.buffered());
 }
 
-/// 读取 shell 的 /proc/<pid>/cwd，变了才发；force 用于客户端主动请求。
+/// 读取 shell 的 cwd，变了才发；force 用于客户端主动请求。
 pub fn refreshCwd(s: *Session, force: bool) void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    s.cwd_read_mutex.lockUncancelable(s.io);
+    defer s.cwd_read_mutex.unlock(s.io);
+    if (s.cwd_read_buf.len == 0) {
+        s.cwd_read_buf = s.gpa.alloc(u8, std.fs.max_path_bytes) catch return;
+    }
+    const buf = s.cwd_read_buf;
     const n = if (s.remote) |r|
-        r.cwd(r.ctx, &buf) orelse return
+        r.cwd(r.ctx, buf) orelse return
     else
-        readProcCwd(s.io, s.master, s.child, &buf) orelse return;
+        readProcCwd(s.io, s.masterSnapshot(), s.child, buf) orelse return;
     const abs = buf[0..n];
     if (!std.unicode.utf8ValidateSlice(abs)) return;
 

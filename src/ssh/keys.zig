@@ -185,6 +185,11 @@ const openssh_magic = "openssh-key-v1\x00";
 const pem_begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
 const pem_end = "-----END OPENSSH PRIVATE KEY-----";
 
+test "malformed pem with END before newline is rejected" {
+    const data = "-----BEGIN OPENSSH PRIVATE KEY----------END OPENSSH PRIVATE KEY-----\n";
+    try std.testing.expectError(error.UnsupportedPrivateKey, parsePrivate(std.testing.allocator, data, null));
+}
+
 /// 解析 OpenSSH 私钥文件。加密私钥支持 bcrypt KDF + aes*-ctr / chacha20-poly1305。
 pub fn parsePrivate(alloc: std.mem.Allocator, data: []const u8, passphrase: ?[]const u8) !PrivateKey {
     var owned: ?[]u8 = null;
@@ -195,7 +200,10 @@ pub fn parsePrivate(alloc: std.mem.Allocator, data: []const u8, passphrase: ?[]c
     var raw = data;
     if (std.mem.startsWith(u8, data, pem_begin)) {
         const body_start = std.mem.indexOfScalar(u8, data, '\n') orelse return error.UnsupportedPrivateKey;
-        const body_end = std.mem.indexOf(u8, data, pem_end) orelse return error.UnsupportedPrivateKey;
+        // END 必须在 BEGIN 行之后；从 body_start 开始找，避免畸形输入让切片
+        // 起点大于终点触发越界/panic。
+        const body_end = std.mem.indexOfPos(u8, data, body_start, pem_end) orelse
+            return error.UnsupportedPrivateKey;
         var b64: std.ArrayList(u8) = .empty;
         defer b64.deinit(alloc);
         for (data[body_start..body_end]) |ch| {

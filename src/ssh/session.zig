@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const state = @import("../session_state.zig");
+const limits = @import("../fs/limits.zig");
 const sftp = @import("sftp.zig");
 const conn_mod = @import("conn.zig");
 
@@ -56,7 +57,7 @@ fn resize(ctx: *anyopaque, cols: u16, rows: u16) void {
 
 fn exitStatus(ctx: *anyopaque) ?u32 {
     const c: *conn_mod.Conn = @ptrCast(@alignCast(ctx));
-    return c.exit_status;
+    return c.getExitStatus();
 }
 
 fn stop(ctx: *anyopaque) void {
@@ -187,15 +188,35 @@ pub const DeleteTreeCmd = struct {
     }
 };
 
+const max_delete_depth: usize = 64;
+
 fn deleteTree(c: *conn_mod.Conn, path: []const u8, arena: std.mem.Allocator) anyerror!void {
+    var remaining: usize = limits.max_list_entries;
+    return deleteTreeAt(c, path, arena, 0, &remaining);
+}
+
+/// 递归删除远端目录。限制深度和总条目数，避免恶意/异常目录树把服务端
+/// 栈或内存撑爆；同时用 max_entries+1 区分“刚好删完”和“被截断”。
+fn deleteTreeAt(
+    c: *conn_mod.Conn,
+    path: []const u8,
+    arena: std.mem.Allocator,
+    depth: usize,
+    remaining: *usize,
+) anyerror!void {
+    if (depth > max_delete_depth) return error.TooManyEntries;
     const st = try c.sftpLstat(path);
     if ((st.perms & 0o170000) != 0o040000) return c.sftpOp(sftp.FXP.REMOVE, path);
-    const entries = try c.sftpList(path, arena, 0);
+    if (remaining.* == 0) return error.TooManyEntries;
+    const entries = try c.sftpList(path, arena, remaining.* + 1);
+    if (entries.len > remaining.*) return error.TooManyEntries;
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.filename, ".") or std.mem.eql(u8, entry.filename, "..")) continue;
+        if (remaining.* == 0) return error.TooManyEntries;
+        remaining.* -= 1;
         const child = try std.fmt.allocPrint(arena, "{s}/{s}", .{ path, entry.filename });
         if ((entry.attrs.perms & 0o170000) == 0o040000) {
-            try deleteTree(c, child, arena);
+            try deleteTreeAt(c, child, arena, depth + 1, remaining);
         } else {
             try c.sftpOp(sftp.FXP.REMOVE, child);
         }

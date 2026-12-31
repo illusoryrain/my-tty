@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const file_io = @import("file_io.zig");
 const pty = @import("pty.zig");
 
 pub const max_hosts = 256;
@@ -175,7 +176,7 @@ fn findHostBlock(data: []const u8, alias: []const u8) ?Block {
 fn readConfig(io: Io, gpa: std.mem.Allocator, environ: std.process.Environ) !?[]u8 {
     const path = try configPath(io, gpa, environ);
     defer gpa.free(path);
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
+    return file_io.readAlloc(io, gpa, path, true, .limited(max_config_bytes)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
@@ -263,7 +264,7 @@ pub fn listHostsFromPath(
     path: []const u8,
     out: *std.ArrayList([]const u8),
 ) !void {
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
+    const data = file_io.readAlloc(io, gpa, path, true, .limited(max_config_bytes)) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -284,7 +285,7 @@ pub fn appendHost(
     const path = try configPath(io, gpa, environ);
     defer gpa.free(path);
 
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
+    const existing = file_io.readAlloc(io, gpa, path, true, .limited(max_config_bytes)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return error.ConfigUnreadable,
     };

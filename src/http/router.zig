@@ -77,6 +77,10 @@ pub fn handle(
             }
             return respond.deny(request);
         };
+        // 已认证 API 默认给整个请求一个总时限；上传/大文件分支在下面按体积
+        // 覆盖成更长的截止时间，避免慢速客户端永久占住连接线程。
+        conn.connSetDeadline(io, conn_token, 30);
+        defer conn.connClearDeadline(conn_token);
         if (std.mem.eql(u8, path, "/api/auth/logout")) {
             var pb: [64]u8 = undefined;
             log.info("auth", "logout peer={s}", .{peer_mod.peerText(&pb, peer)});

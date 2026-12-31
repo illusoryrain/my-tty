@@ -38,13 +38,17 @@ pub fn handleLogin(
         return respond.respondClose(request, "{\"error\":\"bad_body\"}\n", .bad_request);
     const body = reader.allocRemaining(gpa, .limited(4096)) catch
         return respond.respondClose(request, "{\"error\":\"bad_body\"}\n", .bad_request);
-    defer gpa.free(body);
+    defer {
+        std.crypto.secureZero(u8, @constCast(body));
+        gpa.free(body);
+    }
     if (!http_request.bodyComplete(request))
         return respond.respondClose(request, "{\"error\":\"bad_body\"}\n", .bad_request);
 
     var parsed = std.json.parseFromSlice(LoginRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch
         return respond.respond(request, "{\"error\":\"bad_body\"}\n", .bad_request);
     defer parsed.deinit();
+    defer std.crypto.secureZero(u8, @constCast(parsed.value.password));
 
     const login = auth_state.login(parsed.value.password) orelse {
         var pb: [64]u8 = undefined;

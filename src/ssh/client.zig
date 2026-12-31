@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const file_io = @import("../file_io.zig");
 const log = @import("../log.zig");
 const pty = @import("../pty.zig");
 const platform = @import("../platform.zig");
@@ -550,7 +551,7 @@ fn authenticateIdentities(
     if (cfg.identities_only and paths.items.len == 0) return .rejected;
 
     for (paths.items) |path| {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
+        const data = file_io.readAlloc(io, arena, path, true, .limited(1024 * 1024)) catch continue;
         defer std.crypto.secureZero(u8, data);
         const key = keys.parsePrivate(arena, data, null) catch |err| switch (err) {
             error.EncryptedPrivateKey => blk: {
@@ -597,7 +598,7 @@ fn authWithCert(
     try candidates.append(arena, default);
 
     for (candidates.items) |path| {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch continue;
+        const data = file_io.readAlloc(io, arena, path, true, .limited(256 * 1024)) catch continue;
         const cert_blob = keys.fileKeyBlob(arena, data) catch continue;
         const embedded = keys.certKeyBlob(arena, cert_blob) catch continue;
         if (!std.mem.eql(u8, embedded, key.blob)) continue;
@@ -737,7 +738,7 @@ fn hasEncryptedIdentity(
     defer paths.deinit(arena);
     collectIdentityPaths(arena, io, alloc, environ, cfg, &paths) catch return false;
     for (paths.items) |path| {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
+        const data = file_io.readAlloc(io, arena, path, true, .limited(1024 * 1024)) catch continue;
         defer std.crypto.secureZero(u8, data);
         _ = keys.parsePrivate(arena, data, null) catch |err| switch (err) {
             error.EncryptedPrivateKey => return true,
