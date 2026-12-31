@@ -407,8 +407,10 @@ starts at 64 KiB and grows to 512 KiB as output accumulates.
 
 ## Logs
 
-Logs go to **stderr** and land in the journal under systemd. Only key events are
-logged:
+Logs go to **stderr** and land in the journal under systemd. Each line has a UTC
+timestamp, level, component and `key=value` fields, for example:
+`2026-12-31T02:58:04.123Z INFO  server: listening version=0.1.8 address=http://127.0.0.1:7387 ...`
+Only key events are logged:
 
 - startup, exit, `accept` failures;
 - login success/failure (source IP only, never the password);

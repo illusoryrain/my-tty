@@ -10,6 +10,7 @@ const std = @import("std");
 
 test {
     _ = @import("config.zig");
+    _ = @import("log.zig");
     _ = @import("pty.zig");
     _ = @import("ssh.zig");
     _ = @import("ssh/wire.zig");

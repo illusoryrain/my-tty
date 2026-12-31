@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const log = @import("../log.zig");
 const pty = @import("../pty.zig");
 const platform = @import("../platform.zig");
 const conn_mod = @import("conn.zig");
@@ -397,11 +398,11 @@ fn verifyHostKey(
                 return if (is_cert) error.HostKeyRejected else error.HostKeyChanged;
             if (is_cert) {
                 appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca) catch |err|
-                    std.debug.print("failed to write known_hosts: {t}\n", .{err});
+                    log.warn("ssh", "failed to write known_hosts error={t}", .{err});
             } else {
                 // 用户确认后必须把新 key 写回去，否则每次连接都会拿旧 key 比对；
                 replaceKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
-                    std.debug.print("failed to update known_hosts: {t}\n", .{err});
+                    log.warn("ssh", "failed to update known_hosts error={t}", .{err});
             }
         },
         .unknown => {
@@ -413,10 +414,10 @@ fn verifyHostKey(
             if (!prompt.hostKey(prompt.ctx, cfg.host_name, fp, false)) return error.HostKeyRejected;
             if (is_cert) {
                 appendAuthority(io, alloc, environ, cfg, name, port, c.host_ca) catch |err|
-                    std.debug.print("failed to write known_hosts: {t}\n", .{err});
+                    log.warn("ssh", "failed to write known_hosts error={t}", .{err});
             } else {
                 appendKnownHost(io, alloc, environ, cfg, name, port, c.host_key) catch |err|
-                    std.debug.print("failed to write known_hosts: {t}\n", .{err});
+                    log.warn("ssh", "failed to write known_hosts error={t}", .{err});
             }
         },
     }

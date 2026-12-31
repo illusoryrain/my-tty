@@ -6,6 +6,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const auth = @import("../auth.zig");
 const config = @import("../config.zig");
+const log = @import("../log.zig");
 const session = @import("../session_manager.zig");
 const websocket = @import("../term/websocket.zig");
 const ids = @import("../term/protocol_ids.zig");
@@ -60,7 +61,7 @@ pub fn main(
                 const auth_session = auth_routes.wsAuthorized(auth_state, &request) orelse {
                     if (peer_mod.shouldLogAuthFailure(io, peer_addr)) {
                         var pb: [64]u8 = undefined;
-                        std.debug.print("unauthenticated ws peer={s} cookie={s}\n", .{
+                        log.warn("http", "unauthenticated websocket request peer={s} cookie={s}", .{
                             peer_mod.peerText(&pb, peer_addr),
                             if (auth.cookieFromRequest(&request) == null) "no" else "yes",
                         });
@@ -94,11 +95,11 @@ pub fn main(
                 var ws = request.respondWebSocket(.{ .key = key }) catch return;
                 var peer_buf: [64]u8 = undefined;
                 const peer_name = peer_mod.peerText(&peer_buf, peer_addr);
-                std.debug.print("ws connected peer={s}\n", .{peer_name});
+                log.info("http", "websocket connected peer={s}", .{peer_name});
                 if (websocket.serve(io, manager, &ws, &stream, auth_session, sid, resume_offset, ssh_target, remote_only, initial_size)) |_| {
-                    std.debug.print("ws disconnected peer={s}\n", .{peer_name});
+                    log.info("http", "websocket disconnected peer={s}", .{peer_name});
                 } else |err| {
-                    std.debug.print("ws disconnected peer={s}: {t}\n", .{ peer_name, err });
+                    log.warn("http", "websocket disconnected peer={s} error={t}", .{ peer_name, err });
                 }
                 return;
             },

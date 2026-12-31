@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Dir = std.Io.Dir;
+const log = @import("log.zig");
 const win = @import("platform/win.zig");
 const Waker = @import("platform/waker.zig").Waker;
 
@@ -363,7 +364,7 @@ fn buildEnvironmentBlock(alloc: std.mem.Allocator, shell: []const u8, home: []co
 
 pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty {
     ensureConpty(io, gpa) catch |err| {
-        std.debug.print("conpty init failed: {t}\n", .{err});
+        log.err("conpty", "initialization failed error={t}", .{err});
         return error.OpenPtyFailed;
     };
     var input_read: win.HANDLE = undefined;
@@ -455,7 +456,7 @@ pub fn spawn(io: Io, gpa: std.mem.Allocator, opts: SpawnOptions) SpawnError!Pty 
             );
             job = j;
         } else {
-            std.debug.print("AssignProcessToJobObject failed: {d}\n", .{@backingInt(win.GetLastError())});
+            log.warn("conpty", "assign process to job object failed win32_error={d}", .{@backingInt(win.GetLastError())});
             win.CloseHandle(j);
         }
     }

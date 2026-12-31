@@ -5,6 +5,7 @@ const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const auth = @import("../auth.zig");
 const config = @import("../config.zig");
+const log = @import("../log.zig");
 const session = @import("../session_manager.zig");
 const peer_mod = @import("peer.zig");
 const respond = @import("reply.zig");
@@ -47,12 +48,12 @@ pub fn handleLogin(
 
     const login = auth_state.login(parsed.value.password) orelse {
         var pb: [64]u8 = undefined;
-        std.debug.print("login failed peer={s}\n", .{peer_mod.peerText(&pb, peer)});
+        log.warn("auth", "login failed peer={s}", .{peer_mod.peerText(&pb, peer)});
         return respond.respond(request, "{\"error\":\"invalid_password\"}\n", .unauthorized);
     };
     {
         var pb: [64]u8 = undefined;
-        std.debug.print("login succeeded peer={s}\n", .{peer_mod.peerText(&pb, peer)});
+        log.info("auth", "login succeeded peer={s}", .{peer_mod.peerText(&pb, peer)});
     }
 
     const ttl_seconds: i64 = @as(i64, @intCast(cfg.session_ttl_days)) * 86400;

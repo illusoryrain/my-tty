@@ -1,5 +1,6 @@
 const std = @import("std");
 const http_request = @import("../http_request.zig");
+const log = @import("../log.zig");
 const log_text = @import("../log_text.zig");
 const http = std.http;
 const Io = std.Io;
@@ -49,7 +50,7 @@ pub fn uploadSingle(io: Io, arena: Allocator, rel: []const u8, request: *http.Se
     staged.atomic.replace(io) catch |err| return respond.failMapped(request, arena, err);
 
     var pb: [256]u8 = undefined;
-    std.debug.print("upload /{s} ({d} B)\n", .{ log_text.logText(&pb, rel), total });
+    log.info("fs", "upload path=/{s} bytes={d}", .{ log_text.logText(&pb, rel), total });
 
     const Payload = struct { ok: bool, done: bool, path: []const u8, offset: u64 };
     return respond.respondJson(request, arena, .ok, Payload{ .ok = true, .done = true, .path = rel, .offset = total });

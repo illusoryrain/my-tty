@@ -336,7 +336,7 @@ echo "== graceful shutdown =="
 kill -TERM "$PID"
 wait "$PID" 2>/dev/null || true
 PID=""
-grep -c 'exited' "$LOG" >/dev/null
+grep -c 'shutdown complete' "$LOG" >/dev/null
 pass "graceful shutdown"
 
 echo

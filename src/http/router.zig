@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const auth = @import("../auth.zig");
 const config = @import("../config.zig");
+const log = @import("../log.zig");
 const session = @import("../session_manager.zig");
 const fsapi = @import("../fs/api.zig");
 const conn = @import("connection_pool.zig");
@@ -68,7 +69,7 @@ pub fn handle(
             if (peer_mod.shouldLogAuthFailure(io, peer)) {
                 var pb: [64]u8 = undefined;
                 var lb: [256]u8 = undefined;
-                std.debug.print("unauthenticated API path={s} peer={s} cookie={s}\n", .{
+                log.warn("http", "unauthenticated API request path={s} peer={s} cookie={s}", .{
                     log_text.logText(&lb, path),
                     peer_mod.peerText(&pb, peer),
                     if (auth.cookieFromRequest(request) == null) "no" else "yes",
@@ -78,7 +79,7 @@ pub fn handle(
         };
         if (std.mem.eql(u8, path, "/api/auth/logout")) {
             var pb: [64]u8 = undefined;
-            std.debug.print("logout peer={s}\n", .{peer_mod.peerText(&pb, peer)});
+            log.info("auth", "logout peer={s}", .{peer_mod.peerText(&pb, peer)});
             return auth_routes.handleLogout(auth_state, manager, trust_forwarded, request);
         }
         if (std.mem.eql(u8, path, "/api/auth/status")) return auth_routes.handleStatus(request);

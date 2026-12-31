@@ -6,12 +6,13 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const log = @import("log.zig");
 const server = @import("server.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = init.minimal.args.toSlice(arena) catch {
-        std.debug.print("failed to parse command-line arguments\n", .{});
+        log.err("main", "failed to parse command-line arguments", .{});
         std.process.exit(2);
     };
 
@@ -27,12 +28,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var cfg = config.Config.parse(arena, init) catch |err| {
-        std.debug.print("config error: {s}\n\n{s}", .{ describe(err), config.Config.usage });
+        log.err("config", "invalid configuration reason={s}", .{describe(err)});
+        std.debug.print("\n{s}", .{config.Config.usage});
         std.process.exit(2);
     };
 
     if (argsContain(args, "--check-config")) {
-        std.debug.print("config check passed: host={s} port={d} login={d}d/{d}h max_tcp_connections={d} max_terminals={d} pty_idle={d}m\n", .{
+        log.info("main", "config check passed host={s} port={d} session_ttl_days={d} session_idle_hours={d} max_tcp_connections={d} max_terminals={d} pty_idle_minutes={d}", .{
             cfg.host, cfg.port, cfg.session_ttl_days, cfg.session_idle_hours, cfg.max_tcp_connections, cfg.max_terminals, cfg.pty_idle_minutes,
         });
         return;
@@ -43,14 +45,14 @@ pub fn main(init: std.process.Init) !void {
         init.io.random(&raw);
         const hex = std.fmt.bytesToHex(raw, .lower);
         cfg.password = arena.dupe(u8, &hex) catch {
-            std.debug.print("failed to generate random password\n", .{});
+            log.err("main", "failed to generate random password", .{});
             std.process.exit(2);
         };
-        std.debug.print("no password configured; using a random password for this run: {s}\n(this changes on restart; use --password or a config file to keep it)\n", .{cfg.password.?});
+        log.warn("auth", "no password configured; using ephemeral password={s} (changes on restart; configure --password or a config file)", .{cfg.password.?});
     }
 
     server.run(init.io, init.gpa, &cfg) catch |err| {
-        std.debug.print("startup failed: {t}\n", .{err});
+        log.err("main", "startup failed error={t}", .{err});
         std.process.exit(1);
     };
 }

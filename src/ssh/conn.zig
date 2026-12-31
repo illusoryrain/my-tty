@@ -7,6 +7,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
+const log = @import("../log.zig");
+const log_text = @import("../log_text.zig");
 const platform = @import("../platform.zig");
 const pty = @import("../pty.zig");
 const win = platform.win;
@@ -632,8 +634,9 @@ pub const Conn = struct {
             Msg.DISCONNECT => {
                 var rc = wire.Cursor.init(body);
                 const code = rc.u32be() catch 0;
-                const desc = rc.string() catch "服务器断开连接";
-                std.debug.print("ssh disconnect code={d} desc={s}\n", .{ code, desc });
+                const desc = rc.string() catch "server disconnected";
+                var db: [256]u8 = undefined;
+                log.warn("ssh", "server disconnected code={d} description={s}", .{ code, log_text.logText(&db, desc) });
                 return error.ProtocolError;
             },
             else => {

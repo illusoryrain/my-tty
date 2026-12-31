@@ -17,6 +17,7 @@ const posix = std.posix;
 const assets = @import("embedded_assets.zig");
 const auth = @import("auth.zig");
 const config = @import("config.zig");
+const log = @import("log.zig");
 const session = @import("session_manager.zig");
 const conn = @import("http/connection_pool.zig");
 const connection = @import("http/connection.zig");
@@ -57,7 +58,7 @@ fn onConsoleCtrl(ctrl_type: win.DWORD) callconv(.winapi) win.BOOL {
         // 被卡住的子进程/连接拖住。
         const n = console_ctrl_count.fetchAdd(1, .acq_rel) +% 1;
         if (n >= 2) {
-            std.debug.print("Ctrl+C repeated, exiting immediately\n", .{});
+            log.warn("server", "repeated console interrupt; exiting immediately", .{});
             std.process.exit(130);
         }
     }
@@ -129,7 +130,7 @@ fn acceptConnections(ctx: *AcceptCtx) void {
             switch (err) {
                 error.Canceled => break,
                 else => {
-                    std.debug.print("accept failed: {t}\n", .{err});
+                    log.warn("server", "accept failed error={t}", .{err});
                     Io.sleep(io, Io.Duration.fromMilliseconds(100), .real) catch {};
                     continue;
                 },
@@ -191,7 +192,8 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
 
     const maint = std.Thread.spawn(.{ .stack_size = maint_stack }, maintenance, .{ io, &auth_state, &manager }) catch return error.SystemResources;
 
-    std.debug.print("my-tty listening on http://{s}:{d}  shell={s}  login={d}d/{d}h  max_tcp_connections={d}  max_terminals={d}  pty_idle={d}m (0=reap on disconnect)\n", .{
+    log.info("server", "listening version={s} address=http://{s}:{d} shell={s} session_ttl_days={d} session_idle_hours={d} max_tcp_connections={d} max_terminals={d} pty_idle_minutes={d}", .{
+        config.version,
         cfg.host,
         cfg.port,
         cfg.shell,
@@ -220,11 +222,12 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     }
 
     shutting_down.store(true, .release);
+    log.info("server", "shutdown requested", .{});
     if (builtin.os.tag == .windows) {
         // Windows 不等待连接/泵线程 join，避免慢客户端或卡住的 ConPTY 拖住退出；
         // 直接终止本地 shell 进程树后退出，Job Object 的 KILL_ON_JOB_CLOSE 兜底。
-        std.debug.print("shutting down (Windows): terminating shells...\n", .{});
         manager.killChildrenForExit();
+        log.info("server", "shutdown complete", .{});
         std.process.exit(0);
     }
     // 必须先唤醒连接，再 join 维护线程：维护线程可能在 sweep() 里等一个
@@ -232,7 +235,7 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     conn.shutdownAllConnections(io);
     maint.join();
 
-    std.debug.print("shutting down: reaping shells...\n", .{});
+    log.info("server", "reaping sessions", .{});
     // auth_state/manager 都在本函数的栈上，绝不能在线程还在使用时返回。
     var waited: u32 = 0;
     while (conn.active() > 0 and waited < 500) : (waited += 1) {
@@ -244,10 +247,10 @@ pub fn run(io: Io, gpa: Allocator, cfg: *const config.Config) !void {
     } else {
         // 还有连接卡在慢速传输里：不释放会话结构，只杀 shell 后直接退出。
         manager.killChildren();
-        std.debug.print("{d} connections still active, exiting anyway\n", .{conn.active()});
+        log.warn("server", "shutdown timeout active_connections={d}; forcing exit", .{conn.active()});
         std.process.exit(0);
     }
-    std.debug.print("exited\n", .{});
+    log.info("server", "shutdown complete", .{});
     if (builtin.os.tag == .windows) std.process.exit(0);
 }
 
@@ -256,7 +259,7 @@ fn maintenance(io: Io, auth_state: *auth.Auth, manager: *session.Manager) void {
     // 1 秒一跳，便于 SIGTERM 时尽快 join；每 60 跳做一次清理。
     while (!shutting_down.load(.acquire)) {
         Io.sleep(io, Io.Duration.fromSeconds(1), .real) catch |err| {
-            std.debug.print("maintenance sleep failed: {t}, stopping cleanup\n", .{err});
+            log.err("server", "maintenance sleep failed error={t}; stopping cleanup", .{err});
             return;
         };
         if (shutting_down.load(.acquire)) break;

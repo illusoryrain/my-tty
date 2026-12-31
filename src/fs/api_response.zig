@@ -2,6 +2,7 @@ const std = @import("std");
 const compression = @import("../compression.zig");
 const http_request = @import("../http_request.zig");
 const http_security = @import("../http_security.zig");
+const log = @import("../log.zig");
 const http = std.http;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -116,7 +117,7 @@ pub fn failMapped(request: *http.Server.Request, alloc: Allocator, err: anyerror
         error.AccessDenied => fail(request, alloc, .forbidden, "access_denied"),
         error.OutOfMemory => fail(request, alloc, .internal_server_error, "out_of_memory"),
         else => {
-            std.debug.print("fs io error: {t}\n", .{err});
+            log.err("fs", "unexpected I/O error error={t}", .{err});
             return fail(request, alloc, .internal_server_error, "io_error");
         },
     };

@@ -7,6 +7,8 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 const Io = std.Io;
+const log = @import("log.zig");
+const log_text = @import("log_text.zig");
 const winsize = posix.winsize;
 
 pub const Handle = posix.fd_t;
@@ -348,7 +350,8 @@ fn chooseHome(io: Io, gpa: std.mem.Allocator, account: ?Account, environ: std.pr
             if (std.Io.Dir.accessAbsolute(io, value, .{ .execute = true })) |_| {
                 return gpa.dupeSentinel(u8, value, 0);
             } else |_| {
-                std.debug.print("HOME={s} not accessible, using account home directory\n", .{value});
+                var hb: [256]u8 = undefined;
+                log.warn("pty", "home directory inaccessible path={s}; using account home directory", .{log_text.logText(&hb, value)});
             }
         }
         break;

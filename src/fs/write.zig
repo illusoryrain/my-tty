@@ -1,6 +1,7 @@
 const std = @import("std");
 const content_hash = @import("../content_hash.zig");
 const http_request = @import("../http_request.zig");
+const log = @import("../log.zig");
 const log_text = @import("../log_text.zig");
 const http = std.http;
 const Io = std.Io;
@@ -75,7 +76,7 @@ pub fn write(io: Io, gpa: Allocator, arena: Allocator, request: *http.Server.Req
     }
 
     var pb: [256]u8 = undefined;
-    std.debug.print("write /{s} ({d} B)\n", .{ log_text.logText(&pb, rel), body.len });
+    log.info("fs", "write path=/{s} bytes={d}", .{ log_text.logText(&pb, rel), body.len });
 
     const Payload = struct { ok: bool, path: []const u8, size: usize, version: []const u8 };
     const version = content_hash.contentVersion(body);

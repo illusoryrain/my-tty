@@ -26,6 +26,7 @@ const linux = std.os.linux;
 const Io = std.Io;
 
 const platform = @import("platform.zig");
+const log = @import("log.zig");
 const pty = @import("pty.zig");
 const ssh_conn = @import("ssh/conn.zig");
 const ssh_session = @import("ssh/session.zig");
@@ -690,7 +691,7 @@ pub const Manager = struct {
         };
 
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
-        std.debug.print("session created sid={s} pid={d}\n", .{ sid[0..], s.child });
+        log.info("session", "created session={s} pid={d}", .{ sid[0..], s.child });
         return s;
     }
 
@@ -794,7 +795,7 @@ pub const Manager = struct {
         };
 
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
-        std.debug.print("remote session created sid={s}\n", .{sid[0..]});
+        log.info("session", "created session={s} remote=true", .{sid[0..]});
         return s;
     }
 
@@ -880,7 +881,7 @@ pub const Manager = struct {
 
     fn destroySession(self: *Manager, s: *Session) void {
         const sid = std.fmt.bytesToHex(s.id[0..4].*, .lower);
-        std.debug.print("session reaped sid={s} pid={d}\n", .{ sid[0..], s.child });
+        log.info("session", "reaped session={s} pid={d}", .{ sid[0..], s.child });
         self.stopSession(s, true);
         s.reader.close(self.io);
         if (s.remote) |r| {

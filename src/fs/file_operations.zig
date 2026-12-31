@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig");
 const log_text = @import("../log_text.zig");
 const http = std.http;
 const Io = std.Io;
@@ -17,7 +18,7 @@ pub fn makeDir(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     Dir.cwd().createDirPath(io, abs) catch |err| return respond.failMapped(request, arena, err);
 
     var pb: [256]u8 = undefined;
-    std.debug.print("mkdir /{s}\n", .{log_text.logText(&pb, rel)});
+    log.info("fs", "mkdir path=/{s}", .{log_text.logText(&pb, rel)});
 
     const Payload = struct { ok: bool };
     return respond.respondJson(request, arena, .ok, Payload{ .ok = true });
@@ -46,7 +47,7 @@ pub fn rename(io: Io, arena: Allocator, request: *http.Server.Request) !void {
 
     var fb: [256]u8 = undefined;
     var tb: [256]u8 = undefined;
-    std.debug.print("rename /{s} -> /{s}\n", .{ log_text.logText(&fb, from_rel), log_text.logText(&tb, to_rel) });
+    log.info("fs", "rename from=/{s} to=/{s}", .{ log_text.logText(&fb, from_rel), log_text.logText(&tb, to_rel) });
 
     const Payload = struct { ok: bool };
     return respond.respondJson(request, arena, .ok, Payload{ .ok = true });
@@ -68,7 +69,7 @@ pub fn delete(io: Io, arena: Allocator, request: *http.Server.Request) !void {
     }
 
     var pb: [256]u8 = undefined;
-    std.debug.print("delete /{s}\n", .{log_text.logText(&pb, rel)});
+    log.info("fs", "delete path=/{s}", .{log_text.logText(&pb, rel)});
 
     const Payload = struct { ok: bool };
     return respond.respondJson(request, arena, .ok, Payload{ .ok = true });
