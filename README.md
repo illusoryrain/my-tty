@@ -32,6 +32,7 @@ zig test src/tests.zig
 ./scripts/build-release.sh                # 发布：ReleaseSafe + strip，约 3.9 MiB
 ./scripts/build-release.sh aarch64-linux  # 交叉编译到 ARM64
 zig build -Dtarget=x86_64-windows -Doptimize=safe  # Windows x64（ConPTY）
+zig build -Dtarget=aarch64-windows -Doptimize=safe # Windows ARM64（ConPTY）
 ```
 
 `build-release.sh` 等价于 `zig build -Doptimize=safe -Dstrip=true`，可以带一个
@@ -40,10 +41,11 @@ Zig target 参数交叉编译（`aarch64-linux`、`arm-linux-musleabihf` 等）�
 的 Debug 版本。
 
 正式 release 由 GitHub Actions 在打 `v*` tag 时构建：x86_64 和 aarch64 两个 Linux
-静态二进制，以及一个 `x86_64-windows` 的 zip 包；Linux 包在对应的原生 runner 上
-编译并直接跑一次 `--check-config`，再自动创建 release。CI 里显式传 `-Dtarget`，
-用的是该架构的 CPU baseline，避免把 runner 的指令集特性带进发布包。32 位 ARM
-没有原生 runner，需要的话可以用上面的交叉编译参数自行构建。
+静态二进制，以及 `windows-x86_64`、`windows-aarch64` 两个 zip 包；Linux 包在对应的
+原生 runner 上编译并直接跑一次 `--check-config`，Windows 包在 Ubuntu runner 上交叉
+编译，再自动创建 release。CI 里显式传 `-Dtarget`，用的是该架构的 CPU baseline，
+避免把 runner 的指令集特性带进发布包。32 位 ARM 没有原生 runner，需要的话可以用
+上面的交叉编译参数自行构建。
 
 前端资源在编译期嵌入，启动时把可压缩资源预压缩成 gzip；WOFF2 字体已经压缩，按原样内嵌，并生成
 本进程唯一的 ETag。入口脚本、样式和字体的引用会带上内容哈希（`/app.js?v=…`），
@@ -102,12 +104,15 @@ ETag，命中回 304，重启后自动失效。
 
 ## 验证发布包
 
-从 GitHub Releases 下载对应架构的 `my-tty-<version>-<arch>-linux.tar.gz` 和
-`SHA256SUMS`，先校验再解压：
+从 GitHub Releases 下载对应架构的归档和 `SHA256SUMS`：Linux 为
+`my-tty-<version>-<arch>-linux.tar.gz`，Windows 为
+`my-tty-<version>-windows-<arch>.zip`（`arch` 为 `x86_64` 或 `aarch64`），
+先校验再解压：
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf my-tty-<version>-<arch>-linux.tar.gz
+tar -xzf my-tty-<version>-<arch>-linux.tar.gz   # Linux
+unzip my-tty-<version>-windows-<arch>.zip       # Windows
 ```
 
 `my-tty --version` 应输出与 tag 一致的版本号。

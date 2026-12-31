@@ -33,6 +33,7 @@ zig test src/tests.zig
 ./scripts/build-release.sh                # release: ReleaseSafe + strip, ~3.9 MiB
 ./scripts/build-release.sh aarch64-linux  # cross-compile for ARM64
 zig build -Dtarget=x86_64-windows -Doptimize=safe  # Windows x64 (ConPTY)
+zig build -Dtarget=aarch64-windows -Doptimize=safe # Windows ARM64 (ConPTY)
 ```
 
 `build-release.sh` is equivalent to `zig build -Doptimize=safe -Dstrip=true` and
@@ -42,9 +43,10 @@ stripped binary; do not install the Debug build (tens of MiB).
 
 Official releases are built by GitHub Actions on `v*` tags: static x86_64 and
 aarch64 Linux binaries (each compiled on a native runner of that architecture
-and launched once with `--check-config`) plus an `x86_64-windows` zip, then
-published automatically. CI passes an explicit `-Dtarget` so the binaries use
-the architecture's baseline CPU, not the runner's instruction set. There is no
+and launched once with `--check-config`) plus `windows-x86_64` and
+`windows-aarch64` zips (cross-compiled on the Ubuntu runner), then published
+automatically. CI passes an explicit `-Dtarget` so the binaries use the
+architecture's baseline CPU, not the runner's instruction set. There is no
 32-bit ARM runner; use the cross-compile target above if you need one.
 
 Frontend assets are embedded at compile time, pre-compressed to gzip at startup
@@ -113,12 +115,15 @@ See `my-tty --help` for all options; the repo includes `my-tty.example.json`.
 
 ## Verify a release
 
-Download the archive for your architecture plus `SHA256SUMS` from GitHub Releases,
+Download the archive for your architecture plus `SHA256SUMS` from GitHub Releases
+(Linux: `my-tty-<version>-<arch>-linux.tar.gz`; Windows:
+`my-tty-<version>-windows-<arch>.zip`, where `arch` is `x86_64` or `aarch64`),
 then verify before extracting:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf my-tty-<version>-<arch>-linux.tar.gz
+tar -xzf my-tty-<version>-<arch>-linux.tar.gz   # Linux
+unzip my-tty-<version>-windows-<arch>.zip       # Windows
 ```
 
 `my-tty --version` must match the release tag.

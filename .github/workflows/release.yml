@@ -111,6 +111,14 @@ jobs:
 
   build-windows:
     needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-windows
+            arch: x86_64
+          - target: aarch64-windows
+            arch: aarch64
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -122,12 +130,12 @@ jobs:
         with:
           version: 0.17.1
       - name: build
-        run: ./scripts/build-release.sh x86_64-windows
+        run: ./scripts/build-release.sh ${{ matrix.target }}
       - name: package
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          pkg="my-tty-${version}-windows-x86_64"
+          pkg="my-tty-${version}-windows-${{ matrix.arch }}"
           mkdir -p "dist/$pkg/deploy" "dist/$pkg/licenses"
           cp zig-out/bin/my-tty.exe "dist/$pkg/my-tty.exe"
           cp README.md README.en.md my-tty.example.json LICENSE THIRD_PARTY_NOTICES.md "dist/$pkg/"
@@ -144,7 +152,7 @@ jobs:
           (cd dist && sha256sum "$pkg.zip" > "$pkg.zip.sha256")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: package-windows-x86_64
+          name: package-windows-${{ matrix.arch }}
           path: dist/*.zip*
           if-no-files-found: error
 
