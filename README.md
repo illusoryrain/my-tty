@@ -337,7 +337,7 @@ pane 标题栏改为固定在终端上方（不再悬浮遮挡内容）。
 
 日志写到 **stderr**，由 systemd 收进 journal。每行包含 UTC 时间、级别、组件和
 `key=value` 字段，例如：
-`2026-12-31T02:58:04.123Z INFO  server: listening version=0.1.8 address=http://127.0.0.1:7387 ...`
+`2026-12-31T02:58:04.123Z INFO  server: listening version=0.1.9 address=http://127.0.0.1:7387 ...`
 只记录关键事件：
 
 - 启动、退出、`accept` 失败；
