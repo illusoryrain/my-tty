@@ -145,8 +145,7 @@
 }
 
 #ssh-add-form[hidden],
-#ssh-connect-form[hidden],
-#ssh-password-row[hidden] {
+#ssh-connect-form[hidden] {
   display: none;
 }
 
@@ -170,26 +169,6 @@
 #ssh-add-port:focus,
 #ssh-password:focus {
   border-color: var(--accent);
-}
-
-.ssh-auth {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  color: var(--fg);
-  font-size: 13px;
-}
-
-.ssh-auth label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-}
-
-.ssh-auth input {
-  margin: 0;
-  accent-color: var(--accent);
 }
 
 .ssh-connect-title {

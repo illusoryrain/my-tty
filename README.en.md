@@ -320,9 +320,10 @@ source is the service user's `~/.ssh/config`, and it does not open on login.
   file editor; saving uses the editor's normal write path. The trash icon on a
   row deletes that Host block (for a multi-alias Host line, only the selected
   alias is removed).
-- Clicking a host opens a **Connect** popup. Password mode is the default;
-  **Test connection** and **Connect** stay disabled until a password is entered.
-  Key/agent auth is an explicit option.
+- Clicking a host opens a **Connect** popup. Leave the password blank to try an
+  available SSH private key / ssh-agent first (an encrypted key prompts for its
+  passphrase); enter a password to prefer password auth. No manual auth-mode
+  selection is needed.
 - **Test connection** performs a full SSH handshake, host-key check and
   authentication in-process (runs `true` remotely) and reports password, port or
   host-key problems in the popup. **Connect** runs the same test first and only

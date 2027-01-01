@@ -1,7 +1,7 @@
 // Remote SSH: add a host in the popup, then open the connect popup from the
 // sidebar. The host points at 127.0.0.1:1 so ssh fails immediately; this
-// checks the add flow, the password requirement, the test button and that a
-// failed test never opens a terminal tab.
+// checks the add flow, empty-password auto key/agent mode, the test button
+// and that a failed test never opens a terminal tab.
 const fs = require("fs");
 const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs");
 
@@ -47,19 +47,35 @@ const { BASE, launch, login, watchErrors, assert } = require("./test-harness.cjs
 
   await page.click(".remote-host");
   await page.waitForSelector("#ssh-connect-form:not([hidden])");
-  assert(await page.locator("#ssh-connect").isDisabled(), "connect must be disabled without a password");
-  assert(await page.locator("#ssh-test").isDisabled(), "test must be disabled without a password");
+  assert((await page.inputValue("#ssh-password")) === "", "password starts empty");
+  assert(!(await page.locator("#ssh-connect").isDisabled()), "connect enabled without a password (auto key/agent)");
+  assert(!(await page.locator("#ssh-test").isDisabled()), "test enabled without a password (auto key/agent)");
 
-  await page.fill("#ssh-password", "wrong");
-  assert(!(await page.locator("#ssh-connect").isDisabled()), "connect enabled after password");
-
+  const firstTest = page.waitForRequest((req) => req.url().includes("/api/ssh/test"));
   await page.click("#ssh-test");
+  const firstReq = await firstTest;
+  assert(JSON.parse(firstReq.postData() || "{}").password === "", "empty password probes key/agent");
   await page.waitForFunction(
     () => document.getElementById("ssh-connect-error").textContent.includes("连接失败"),
     null,
     { timeout: 15000 }
   );
   assert((await page.locator(".tab-label").count()) === 1, "failed test must not open a tab");
+
+  await page.fill("#ssh-password", "wrong");
+  assert(!(await page.locator("#ssh-connect").isDisabled()), "connect stays enabled after password");
+  await page.evaluate(() => {
+    document.getElementById("ssh-connect-error").textContent = "";
+  });
+  const secondTest = page.waitForRequest((req) => req.url().includes("/api/ssh/test"));
+  await page.click("#ssh-test");
+  const secondReq = await secondTest;
+  assert(JSON.parse(secondReq.postData() || "{}").password === "wrong", "typed password is sent");
+  await page.waitForFunction(
+    () => document.getElementById("ssh-connect-error").textContent.includes("连接失败"),
+    null,
+    { timeout: 15000 }
+  );
 
   await page.click("#ssh-connect");
   await page.waitForTimeout(1000);

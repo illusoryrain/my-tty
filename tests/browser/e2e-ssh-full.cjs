@@ -377,7 +377,6 @@ async function promptValue(page, value) {
     if (await page.locator("#remote").isHidden()) await page.click("#ssh-hosts");
     await page.locator(".remote-host", { hasText: "keytest" }).click();
     await page.waitForSelector("#ssh-connect-form:not([hidden])");
-    await page.check("#ssh-auth-key");
     await page.click("#ssh-test");
     await page.waitForFunction(
       () => document.getElementById("ssh-connect-error").textContent.includes("私钥已加密"),

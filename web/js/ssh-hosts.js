@@ -15,8 +15,6 @@ import {
   sshAddPort,
   sshAddSave,
   sshAddUser,
-  sshAuthKey,
-  sshAuthPassword,
   sshCancel,
   sshConnect,
   sshConnectError,
@@ -25,7 +23,6 @@ import {
   sshHostsBtn,
   sshOverlay,
   sshPassword,
-  sshPasswordRow,
   sshTest,
   sshTitle,
   iconNode,
@@ -127,17 +124,9 @@ function closeSidebar() {
 }
 
 function updateConnectButtons() {
-  const keyAuth = sshAuthKey.checked;
-  const ready = keyAuth || sshPassword.value.length > 0;
-  sshTest.disabled = busy || !ready;
-  sshConnect.disabled = busy || !ready;
-}
-
-function updatePasswordMode() {
-  const keyAuth = sshAuthKey.checked;
-  sshPasswordRow.hidden = keyAuth;
-  if (keyAuth) sshPassword.value = "";
-  updateConnectButtons();
+  // 密码留空时由服务端自动尝试私钥 / ssh-agent；输入密码则优先密码认证。
+  sshTest.disabled = busy;
+  sshConnect.disabled = busy;
 }
 
 function showAdd() {
@@ -173,12 +162,11 @@ function showConnect(host, pane = null) {
   sshTest.hidden = false;
   sshConnect.hidden = false;
   sshOverlay.hidden = false;
-  sshAuthPassword.checked = true;
   sshPassword.value = "";
   sshConnectError.textContent = "";
   sshConnectStatus.textContent = "";
   sshConnectStatus.className = "ssh-status";
-  updatePasswordMode();
+  updateConnectButtons();
   sshPassword.focus();
 }
 
@@ -251,12 +239,7 @@ async function saveAdd(event) {
 async function testConnection() {
   if (busy || !selectedHost) return "failed";
   const epoch = modalEpoch;
-  const keyAuth = sshAuthKey.checked;
-  const password = keyAuth ? "" : sshPassword.value;
-  if (!keyAuth && password.length === 0) {
-    sshConnectError.textContent = t("请输入密码。");
-    return "failed";
-  }
+  const password = sshPassword.value;
 
   busy = true;
   updateConnectButtons();
@@ -286,7 +269,7 @@ async function testConnection() {
     if (data && data.ok === true) {
       sshConnectStatus.textContent = t("连接成功");
       sshConnectStatus.className = "ssh-status ok";
-      testedKey = `${selectedHost}\0${keyAuth ? "" : password}`;
+      testedKey = `${selectedHost}\0${password}`;
       return "ok";
     }
     sshConnectStatus.textContent = "";
@@ -323,7 +306,7 @@ async function connect(event) {
   const epoch = modalEpoch;
   const host = selectedHost;
   const pane = reconnectPane;
-  const password = sshAuthKey.checked ? "" : sshPassword.value;
+  const password = sshPassword.value;
   const key = `${host}\0${password}`;
   if (testedKey !== key && (await testConnection()) === "failed") return;
   if (epoch !== modalEpoch) return;
@@ -353,14 +336,6 @@ sshCancel.addEventListener("click", closeModal);
 sshAddForm.addEventListener("submit", saveAdd);
 sshConnectForm.addEventListener("submit", connect);
 sshTest.addEventListener("click", testConnection);
-sshAuthPassword.addEventListener("change", () => {
-  testedKey = "";
-  updatePasswordMode();
-});
-sshAuthKey.addEventListener("change", () => {
-  testedKey = "";
-  updatePasswordMode();
-});
 sshPassword.addEventListener("input", () => {
   testedKey = "";
   updateConnectButtons();

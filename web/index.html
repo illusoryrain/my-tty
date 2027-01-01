@@ -117,13 +117,7 @@
         </form>
 
         <form id="ssh-connect-form" hidden autocomplete="off">
-          <div class="ssh-auth" role="radiogroup" aria-label="认证方式">
-            <label><input id="ssh-auth-password" type="radio" name="ssh-auth" value="password" checked />密码</label>
-            <label><input id="ssh-auth-key" type="radio" name="ssh-auth" value="key" />密钥 / agent</label>
-          </div>
-          <div id="ssh-password-row">
-            <input id="ssh-password" type="password" placeholder="密码" autocomplete="off" aria-label="密码" />
-          </div>
+          <input id="ssh-password" type="password" placeholder="密码（留空使用密钥 / agent）" autocomplete="off" aria-label="SSH 密码" />
           <p id="ssh-connect-error" class="ssh-error"></p>
           <p id="ssh-connect-status" class="ssh-status"></p>
         </form>

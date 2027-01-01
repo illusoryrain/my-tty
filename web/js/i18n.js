@@ -157,6 +157,7 @@ const messages = {
   "SSH 主机": "SSH hosts",
   "没有可用的 SSH 主机。": "No SSH hosts available.",
   "密码": "Password",
+  "密码（留空使用密钥 / agent）": "Password (leave blank to use key / agent)",
   "密钥 / agent": "Key / agent",
   "新建": "New",
   "取消": "Cancel",
