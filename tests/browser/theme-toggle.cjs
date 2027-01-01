@@ -13,18 +13,18 @@ const { launch, login, waitConnected, watchErrors, assert } = require("./test-ha
   const termBg = () => page.evaluate(() => getComputedStyle(document.querySelector(".pane .xterm")).backgroundColor);
 
   assert((await theme()) === "dark", "default theme is dark");
-  assert((await bodyBg()) === "rgb(16, 19, 25)", "dark page background");
-  assert((await termBg()) === "rgb(16, 19, 25)", "dark terminal background");
+  assert((await bodyBg()) === "rgb(32, 33, 36)", "dark page background");
+  assert((await termBg()) === "rgb(32, 33, 36)", "dark terminal background");
 
   await page.click("#toggle-theme");
   await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
-  assert((await bodyBg()) === "rgb(246, 245, 242)", "light page background");
-  assert((await termBg()) === "rgb(251, 250, 248)", "light terminal background");
+  assert((await bodyBg()) === "rgb(248, 249, 250)", "light page background");
+  assert((await termBg()) === "rgb(255, 255, 255)", "light terminal background");
 
   await page.reload();
   await waitConnected(page);
   assert((await theme()) === "light", "light theme survives reload");
-  assert((await termBg()) === "rgb(251, 250, 248)", "light terminal theme survives reload");
+  assert((await termBg()) === "rgb(255, 255, 255)", "light terminal theme survives reload");
 
   await page.click("#toggle-theme");
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
